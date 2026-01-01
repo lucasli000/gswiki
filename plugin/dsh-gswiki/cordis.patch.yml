@@ -1,0 +1,4 @@
+# dsh-gswiki 装载行：Host 启动 Rust 服务并注册 gswiki 工具；Client 由 dsh.client 清单加载。
+- insert:
+    - id: gswiki
+      name: 'dsh-gswiki'

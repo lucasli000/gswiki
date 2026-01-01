@@ -1,0 +1,26 @@
+[package]
+name = "gswiki"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gswiki"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gswiki-domain = { path = "../domain" }
+gswiki-adapter = { path = "../adapter" }
+gswiki-engine = { path = "../engine" }
+gswiki-scene = { path = "../scene" }
+chrono.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

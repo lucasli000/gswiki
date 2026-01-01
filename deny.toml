@@ -1,0 +1,45 @@
+# cargo-deny configuration (optional local gate; run scripts/deny.sh).
+[graph]
+# Check the workspace as built on the current host; CI runners override with --target.
+all-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+# Allowlist is explicit so a new license never slips in silently. Git dependencies
+# are not used by this project; crates.io only.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "Unlicense",
+    "MIT-0",
+    "BSL-1.0",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+# Duplicate versions are checked separately by scripts/check-dependencies.sh with an
+# explicit allowlist, because `multiple-versions = deny` trips on transitive
+# ecosystem splits (base64 across reqwest/hyper-util) that cannot be fixed here.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

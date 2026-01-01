@@ -1,0 +1,25 @@
+{
+  "name": "dsh-gswiki",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "GS Wiki 高斯泼溅知识宇宙的 DSH 插件封装",
+  "exports": {
+    ".": "./host.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "meta": {
+    "title": "GS Wiki 知识宇宙",
+    "description": "在 DSH 内打开高斯泼溅知识宇宙：本地 Canonical Graph、真实关系涌现、审计与 SM2 复习。"
+  },
+  "license": "MIT"
+}

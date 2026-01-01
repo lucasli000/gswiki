@@ -1,0 +1,13 @@
+{
+  "name": "gswiki-mcp-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "gswiki-mcp-adapter": "index.js"
+  },
+  "description": "stdio MCP adapter over the GS Wiki HTTP service (single DB owner)",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

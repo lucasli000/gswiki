@@ -1,0 +1,16 @@
+{
+  "name": "dsh-gswiki-memory",
+  "version": "2.0.0",
+  "private": true,
+  "description": "GS Wiki 记忆桥：会话开场从 gswiki recall 注入先验与 SM2 到期项，收尾提示沉淀；shadow 模式只记录不注入，用于与记忆宫殿双跑",
+  "type": "module",
+  "main": "host.js",
+  "exports": {
+    ".": "./host.js",
+    "./package.json": "./package.json"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/bridge.test.mjs"
+  }
+}

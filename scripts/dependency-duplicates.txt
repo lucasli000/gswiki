@@ -1,0 +1,18 @@
+# Duplicate crate versions accepted by scripts/check-dependencies.sh.
+# Format: one crate name per line, "#" starts a comment.
+# Add a reason; remove an entry when the duplicate disappears (the checker notes it).
+
+# reqwest 0.12 uses base64 0.22 while hyper-util/axum use 0.23. Both are transitive
+# and maintained; unifying requires an upstream reqwest release.
+base64
+
+# macOS system-configuration binds core-foundation 0.9 while security-framework uses
+# 0.10. Platform bindings only; no shared state between them.
+core-foundation
+
+# flate2 instances resolve different miniz_oxide minor versions through the zip stack.
+miniz_oxide
+
+# proc-macro ecosystem mid-transition: some derive crates are on syn 2, newer ones on
+# syn 3. Build-time only, not linked into the runtime binary.
+syn

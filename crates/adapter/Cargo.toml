@@ -1,0 +1,26 @@
+[package]
+name = "gswiki-adapter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+anyhow.workspace = true
+axum.workspace = true
+futures-util = "0.3"
+gswiki-domain = { path = "../domain" }
+gswiki-engine = { path = "../engine" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+tower.workspace = true
+tower-http.workspace = true
+
+[dev-dependencies]
+reqwest = { version = "0.12", features = ["json"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
