@@ -408,10 +408,12 @@ fn due_for_hits(store: &Store, hit_ids: &HashSet<String>, limit: usize) -> Resul
          FROM canonical_memory_state ms
          JOIN knowledge_object ko ON ko.knowledge_id = ms.knowledge_id AND ko.state = 'active'
          JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-         WHERE ms.due_at <= datetime('now') AND ms.knowledge_id IN ({placeholders})
+         WHERE ms.due_at <= ?1 AND ms.knowledge_id IN ({placeholders})
          ORDER BY ms.due_at LIMIT ?"
     );
+    let now = chrono::Utc::now().to_rfc3339();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    params.push(Box::new(now));
     for id in hit_ids {
         params.push(Box::new(id.clone()));
     }
@@ -896,5 +898,49 @@ mod tests {
         assert!(text.contains("✅"));
         assert!(text.contains("会话记忆"));
         assert!(text.contains("Agent 提示"));
+    }
+
+    #[test]
+    fn context_due_includes_rfc3339_access_due_at() {
+        let (_d, mut store) = make_store();
+        use crate::{record_access, CanonicalEngine, CommandControl};
+        use gswiki_domain::{CanonicalPayload, KnowledgeId};
+
+        let id = KnowledgeId::new();
+        CanonicalEngine::new(&mut store)
+            .publish(
+                id.clone(),
+                CanonicalPayload::Concept {
+                    name: "ContextDueToken".into(),
+                    aliases: vec![],
+                    summary: "same-day context review fixture".into(),
+                },
+                None,
+                CommandControl::new("due-test", "publish", "context-due-token"),
+            )
+            .unwrap();
+        record_access(&mut store, std::slice::from_ref(&id), "context-test").unwrap();
+
+        let response = build_context(
+            &mut store,
+            MemoryContextRequest {
+                prompt: "ContextDueToken unique query".into(),
+                agent_id: None,
+                session_id: None,
+                task_type: None,
+                budget: None,
+                memory_limit: None,
+                allowlist: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            response
+                .due
+                .iter()
+                .any(|item| item.knowledge_id == id.as_str()),
+            "RFC3339 due_at must appear in memory context due list, got {:?}",
+            response.due
+        );
     }
 }

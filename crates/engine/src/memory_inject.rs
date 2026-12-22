@@ -480,13 +480,15 @@ fn due_for_hits(store: &Store, hit_ids: &HashSet<String>, limit: usize) -> Resul
          FROM canonical_memory_state ms
          JOIN knowledge_object ko ON ko.knowledge_id = ms.knowledge_id AND ko.state = 'active'
          JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-         WHERE ms.due_at <= datetime('now')
+         WHERE ms.due_at <= ?1
            AND ms.knowledge_id IN ({placeholders})
          ORDER BY ms.due_at, ms.importance DESC
          LIMIT ?"
     );
 
+    let now = chrono::Utc::now().to_rfc3339();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    params.push(Box::new(now));
     for id in hit_ids {
         params.push(Box::new(id.clone()));
     }
@@ -763,6 +765,38 @@ mod tests {
         let (_d, store) = make_store();
         let result = due_for_hits(&store, &HashSet::new(), 5).unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn inject_due_includes_rfc3339_access_due_at() {
+        let (_d, mut store) = make_store();
+        use crate::{record_access, CanonicalEngine, CommandControl};
+        use gswiki_domain::{CanonicalPayload, KnowledgeId};
+
+        let id = KnowledgeId::new();
+        CanonicalEngine::new(&mut store)
+            .publish(
+                id.clone(),
+                CanonicalPayload::Concept {
+                    name: "DueReviewToken".into(),
+                    aliases: vec![],
+                    summary: "same-day review fixture".into(),
+                },
+                None,
+                CommandControl::new("due-test", "publish", "due-review-token"),
+            )
+            .unwrap();
+        record_access(&mut store, std::slice::from_ref(&id), "inject-test").unwrap();
+
+        let result = inject(&mut store, make_request("DueReviewToken")).unwrap();
+        assert!(
+            result
+                .due
+                .iter()
+                .any(|item| item.knowledge_id == id.as_str()),
+            "RFC3339 due_at written by record_access must compare as due now, got {:?}",
+            result.due
+        );
     }
 
     // ── 集成测试（真实 DB）────────────────────────────────────────────

@@ -390,7 +390,9 @@ pub fn classify(raw: &str) -> PredicateSpec {
     let predicate = raw.trim().to_ascii_uppercase();
     let mut spec = match predicate.as_str() {
         // ---- layout -------------------------------------------------------
-        "CO_OCCURS" | "MENTIONS" => spec(vec![RelationType::primary(F::Layout, "co-occurrence")]),
+        "CO_OCCURS" => spec(vec![RelationType::primary(F::Layout, "co-occurrence")]),
+        // Entity-link MENTIONS is a knowledge edge: the claim names this concept.
+        "MENTIONS" => spec(vec![RelationType::primary(F::Semantic, "entity-mention")]),
         // Provenance: which document a claim came from. That is knowledge about
         // the claim, not layout adjacency, so it carries an evidential facet and
         // stays a semantic relation in the signal layer.
@@ -1227,7 +1229,11 @@ mod tests {
             classify("CO_OCCURS").families(),
             vec![RelationFamily::Layout]
         );
-        assert_eq!(classify("MENTIONS").knowledge_types().len(), 0);
+        assert_eq!(classify("CO_OCCURS").knowledge_types().len(), 0);
+        assert_eq!(
+            classify("MENTIONS").families(),
+            vec![RelationFamily::Semantic]
+        );
     }
 
     #[test]

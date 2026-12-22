@@ -6,6 +6,11 @@
 
 use crate::model::{Chat, ChatMessage, Embedder};
 use crate::store::Store;
+use crate::{CanonicalEngine, CommandControl};
+use gswiki_domain::{
+    AssertionForm, AssertionPayload, CanonicalPayload, KnowledgeId, ParticipantTarget,
+    RelationPayload, RoleParticipant, ValidInterval,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -95,35 +100,96 @@ fn align_concept(store: &Store, entity: &str, embedder: Option<&dyn Embedder>) -
     best.map(|(id, _)| id)
 }
 
-/// Create a new concept (state='active') for an unaligned entity, return its knowledge_id.
-fn create_concept(store: &Store, entity: &str) -> Option<String> {
+fn normalize_entity(entity: &str) -> String {
+    entity.trim().to_ascii_lowercase()
+}
+
+/// Create a new concept through Canonical publish, returning its knowledge_id.
+fn create_concept(store: &mut Store, entity: &str) -> crate::Result<String> {
     // Defensive lookup keeps direct callers idempotent as well as the main linking loop.
     if let Some(existing) = align_concept(store, entity, None) {
-        return Some(existing);
+        return Ok(existing);
     }
-    let knowledge_id = format!("kno_{}", uuid::Uuid::new_v4().simple());
-    let revision_id = format!("rev_{}", uuid::Uuid::new_v4().simple());
-    let now = chrono::Utc::now().to_rfc3339();
-    let payload_json = serde_json::json!({
-        "payload": "concept",
-        "value": {"name": entity, "aliases": [], "summary": ""}
-    })
-    .to_string();
-    let content_hash = gswiki_domain::ContentHash::from_bytes(payload_json.as_bytes())
-        .as_str()
-        .to_string();
-    let conn = store.connection();
-    conn.execute(
-        "INSERT INTO knowledge_object(knowledge_id, kind, state, head_revision, revision_no, created_at, updated_at)
-         VALUES (?1, 'concept', 'active', ?2, 1, ?3, ?3)",
-        [&knowledge_id, &revision_id, &now],
-    ).ok()?;
-    conn.execute(
-        "INSERT INTO knowledge_revision(revision_id, knowledge_id, revision_no, payload_json, content_hash, recorded_from, recorded_to)
-         VALUES (?1, ?2, 1, ?3, ?4, ?5, NULL)",
-        [&revision_id, &knowledge_id, &payload_json, &content_hash, &now],
-    ).ok()?;
-    Some(knowledge_id)
+    let knowledge_id = KnowledgeId::new();
+    let key = format!("entity-concept:{}", normalize_entity(entity));
+    CanonicalEngine::new(store).publish(
+        knowledge_id.clone(),
+        CanonicalPayload::Concept {
+            name: entity.trim().to_owned(),
+            aliases: vec![],
+            summary: String::new(),
+        },
+        None,
+        CommandControl::new("entity-link", "publish extracted concept", &key),
+    )?;
+    Ok(knowledge_id.as_str().to_owned())
+}
+
+fn mentions_exists(store: &Store, assertion_id: &str, concept_id: &str) -> crate::Result<bool> {
+    let exists: bool = store.connection().query_row(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM knowledge_object ko
+            JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+            JOIN relation_participant assertion_end
+              ON assertion_end.revision_id = kr.revision_id AND assertion_end.target_id = ?1
+            JOIN relation_participant concept_end
+              ON concept_end.revision_id = kr.revision_id AND concept_end.target_id = ?2
+            WHERE ko.state = 'active'
+              AND ko.kind = 'assertion'
+              AND json_extract(kr.payload_json, '$.value.form') = 'relation'
+              AND UPPER(json_extract(kr.payload_json, '$.value.relation.predicate_id')) = 'MENTIONS'
+         )",
+        [assertion_id, concept_id],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Publish a Canonical MENTIONS relation from an assertion to a concept.
+fn publish_mentions(store: &mut Store, assertion_id: &str, concept_id: &str) -> crate::Result<()> {
+    if mentions_exists(store, assertion_id, concept_id)? {
+        return Ok(());
+    }
+    let assertion =
+        KnowledgeId::from_value(assertion_id).map_err(crate::EngineError::InvalidData)?;
+    let concept = KnowledgeId::from_value(concept_id).map_err(crate::EngineError::InvalidData)?;
+    let payload = CanonicalPayload::Assertion(AssertionPayload {
+        form: AssertionForm::Relation,
+        claim_text: None,
+        relation: Some(RelationPayload {
+            predicate_id: "MENTIONS".into(),
+            participants: vec![
+                RoleParticipant {
+                    role_id: "subject".into(),
+                    ordinal: 0,
+                    target: ParticipantTarget::Knowledge {
+                        id: assertion,
+                        basis_revision: None,
+                    },
+                },
+                RoleParticipant {
+                    role_id: "object".into(),
+                    ordinal: 1,
+                    target: ParticipantTarget::Knowledge {
+                        id: concept,
+                        basis_revision: None,
+                    },
+                },
+            ],
+            strength: None,
+            distribution: None,
+        }),
+        valid: ValidInterval::unknown(),
+    });
+    let key = format!("entity-link:mentions:{assertion_id}:{concept_id}");
+    CanonicalEngine::new(store).publish(
+        KnowledgeId::new(),
+        payload,
+        None,
+        CommandControl::new("entity-link", "publish MENTIONS relation", &key),
+    )?;
+    Ok(())
 }
 
 /// Cosine similarity between two f32 vectors.
@@ -142,7 +208,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 /// Run entity linking over form=claim assertions (dry-run predicts, real run writes).
 pub fn entity_link(
-    store: &Store,
+    store: &mut Store,
     chat: Option<&dyn Chat>,
     embedder: Option<&dyn Embedder>,
     limit: usize,
@@ -184,54 +250,17 @@ pub fn entity_link(
                 continue;
             }
             if let Some(concept_id) = align_concept(store, entity, embedder) {
-                // Build MENTIONS relation (assertion → concept) via relation_participant
-                // on the assertion's current head revision (idempotent: skip if exists).
+                // MENTIONS is a Canonical relation object so graph expansion can
+                // classify it as semantic after signal rebuild.
                 if !dry_run {
-                    let exists: bool = store.connection().query_row(
-                        "SELECT EXISTS(SELECT 1 FROM relation_participant rp
-                         JOIN knowledge_revision kr ON kr.revision_id = rp.revision_id
-                         WHERE kr.knowledge_id = ?1 AND rp.target_id = ?2 AND rp.role_id = 'mentions')",
-                        [&assertion_id, &concept_id],
-                        |row| row.get(0),
-                    ).unwrap_or(false);
-                    if !exists {
-                        let head_revision: Option<String> = store.connection().query_row(
-                            "SELECT head_revision FROM knowledge_object WHERE knowledge_id = ?1",
-                            [&assertion_id],
-                            |row| row.get(0),
-                        ).ok();
-                        if let Some(revision_id) = head_revision {
-                            let _ = store.connection().execute(
-                                "INSERT INTO relation_participant(
-                                    revision_id, role_id, ordinal, target_id, basis_revision
-                                 ) VALUES (?1, 'mentions', 0, ?2, NULL)",
-                                [&revision_id, &concept_id],
-                            );
-                        }
-                    }
+                    publish_mentions(store, &assertion_id, &concept_id)?;
                 }
                 report.linked += 1;
             } else if !dry_run {
-                // Unaligned entity: create new concept (state='active') and link.
-                if let Some(concept_id) = create_concept(store, entity) {
-                    let head_revision: Option<String> = store
-                        .connection()
-                        .query_row(
-                            "SELECT head_revision FROM knowledge_object WHERE knowledge_id = ?1",
-                            [&assertion_id],
-                            |row| row.get(0),
-                        )
-                        .ok();
-                    if let Some(revision_id) = head_revision {
-                        let _ = store.connection().execute(
-                            "INSERT INTO relation_participant(
-                                revision_id, role_id, ordinal, target_id, basis_revision
-                             ) VALUES (?1, 'mentions', 0, ?2, NULL)",
-                            [&revision_id, &concept_id],
-                        );
-                    }
-                    report.new_concepts += 1;
-                }
+                // Unaligned entity: publish a concept and a MENTIONS relation.
+                let concept_id = create_concept(store, entity)?;
+                publish_mentions(store, &assertion_id, &concept_id)?;
+                report.new_concepts += 1;
             } else {
                 // A real run would create once and align later occurrences to it.
                 // Mirror that behavior without writing so dry-run counts stay faithful.
@@ -242,6 +271,9 @@ pub fn entity_link(
                 }
             }
         }
+    }
+    if !dry_run {
+        crate::rebuild_signals(store)?;
     }
     Ok(report)
 }
@@ -276,10 +308,10 @@ mod tests {
     #[test]
     fn create_concept_reuses_the_same_normalized_name() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::open(directory.path()).unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
 
-        let first = create_concept(&store, "  Interest Rate Swap ").unwrap();
-        let second = create_concept(&store, "interest rate swap").unwrap();
+        let first = create_concept(&mut store, "  Interest Rate Swap ").unwrap();
+        let second = create_concept(&mut store, "interest rate swap").unwrap();
 
         assert_eq!(first, second);
         let count: i64 = store
@@ -311,9 +343,163 @@ mod tests {
             )
             .unwrap();
 
-        let report = entity_link(&store, Some(&RepeatedEntityChat), None, 10, true).unwrap();
+        let report = entity_link(&mut store, Some(&RepeatedEntityChat), None, 10, true).unwrap();
 
         assert_eq!(report.new_concepts, 1);
         assert_eq!(report.linked, 1);
+    }
+
+    struct SecretEntityChat;
+
+    impl Chat for SecretEntityChat {
+        fn complete(&self, _messages: &[ChatMessage], _max_tokens: u32) -> crate::Result<String> {
+            Ok(r#"["SecretConcept"]"#.into())
+        }
+
+        fn model(&self) -> &str {
+            "test"
+        }
+    }
+
+    fn publish_claim(store: &mut Store, text: &str, key: &str) -> KnowledgeId {
+        let id = KnowledgeId::new();
+        CanonicalEngine::new(store)
+            .publish(
+                id.clone(),
+                CanonicalPayload::Assertion(AssertionPayload {
+                    form: AssertionForm::Claim,
+                    claim_text: Some(text.into()),
+                    relation: None,
+                    valid: ValidInterval::unknown(),
+                }),
+                None,
+                CommandControl::new("entity-test", "fixture", key),
+            )
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn entity_link_writes_concepts_through_canonical_changesets() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let claim_id = publish_claim(
+            &mut store,
+            "Rates moved after the policy meeting.",
+            "canon-claim",
+        );
+        let claim_revision: String = store
+            .connection()
+            .query_row(
+                "SELECT head_revision FROM knowledge_object WHERE knowledge_id=?1",
+                [claim_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        entity_link(&mut store, Some(&SecretEntityChat), None, 10, false).unwrap();
+
+        let concept_id: String = store
+            .connection()
+            .query_row(
+                "SELECT ko.knowledge_id FROM knowledge_object ko
+                 JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+                 WHERE ko.kind='concept' AND ko.state='active'
+                   AND json_extract(kr.payload_json,'$.value.name')='SecretConcept'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let changeset_count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM cleaning_changeset WHERE status='committed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            changeset_count >= 2,
+            "concept and relation publishes must leave Canonical changesets, got {changeset_count}"
+        );
+        let claim_head: String = store
+            .connection()
+            .query_row(
+                "SELECT head_revision FROM knowledge_object WHERE knowledge_id=?1",
+                [claim_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            claim_head, claim_revision,
+            "entity linking must not mutate the claim revision in place"
+        );
+        let claim_mentions: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM relation_participant
+                 WHERE revision_id=?1 AND role_id='mentions'",
+                [&claim_revision],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            claim_mentions, 0,
+            "MENTIONS must live on a relation object, not on the claim revision"
+        );
+        let relation_objects: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM knowledge_object ko
+                 JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+                 WHERE ko.kind='assertion' AND ko.state='active'
+                   AND json_extract(kr.payload_json,'$.value.form')='relation'
+                   AND UPPER(json_extract(kr.payload_json,'$.value.relation.predicate_id'))='MENTIONS'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(relation_objects, 1);
+        let _ = concept_id;
+    }
+
+    #[test]
+    fn entity_link_mentions_are_visible_to_default_graph_expansion() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let claim_id = publish_claim(
+            &mut store,
+            "Policy meetings change funding costs.",
+            "graph-claim",
+        );
+        entity_link(&mut store, Some(&SecretEntityChat), None, 10, false).unwrap();
+        crate::rebuild_signals(&mut store).unwrap();
+
+        let concept_id: String = store
+            .connection()
+            .query_row(
+                "SELECT ko.knowledge_id FROM knowledge_object ko
+                 JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+                 WHERE ko.kind='concept' AND ko.state='active'
+                   AND json_extract(kr.payload_json,'$.value.name')='SecretConcept'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let mut query = gswiki_domain::QuerySpec::for_text("Policy meetings", 10);
+        query.max_depth = 1;
+        let outcome = crate::SearchService::new(&mut store).search(query).unwrap();
+        let found: Vec<_> = outcome
+            .slice
+            .items
+            .iter()
+            .map(|item| item.knowledge_id.as_str().to_owned())
+            .collect();
+        assert!(found.iter().any(|id| id == claim_id.as_str()));
+        assert!(
+            found.iter().any(|id| id == &concept_id),
+            "default graph expansion must reach the mentioned concept, got {found:?}"
+        );
     }
 }

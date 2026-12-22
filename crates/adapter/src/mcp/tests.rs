@@ -379,3 +379,60 @@ fn tool_failures_are_explicit() {
         .unwrap();
     assert_eq!(method["error"]["code"], -32601);
 }
+
+#[test]
+fn write_proposal_cannot_promote_memory_into_canonical() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let token = gswiki_engine::access::AccessToken {
+        token_id: "tok_write".into(),
+        label: "proposal".into(),
+        scopes: vec!["read".into(), "search".into(), "write-proposal".into()],
+        created_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: None,
+        last_used_at: None,
+        revoked_at: None,
+    };
+    let mut service =
+        McpService::new(&mut store).with_principal(crate::security::Principal::from_token(&token));
+    let written = service
+        .handle(request(
+            1,
+            "tools/call",
+            json!({
+                "name": "memory_write",
+                "arguments": {"content": "proposal token must not publish", "type": "knowledge"}
+            }),
+        ))
+        .unwrap();
+    assert_eq!(written["result"]["isError"], true);
+    let consolidated = service
+        .handle(request(
+            2,
+            "tools/call",
+            json!({"name": "memory_consolidate", "arguments": {"dry_run": false}}),
+        ))
+        .unwrap();
+    assert_eq!(consolidated["result"]["isError"], true);
+    let imported = service
+        .handle(request(
+            3,
+            "tools/call",
+            json!({
+                "name": "memory_batch_import",
+                "arguments": {
+                    "items": [{"content": "batch import must not publish", "type": "knowledge"}]
+                }
+            }),
+        ))
+        .unwrap();
+    assert_eq!(imported["result"]["isError"], true);
+    let captures: i64 = service
+        .store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM canonical_capture", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(captures, 0, "denied write must not stage a capture");
+}

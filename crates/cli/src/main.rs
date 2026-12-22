@@ -1452,7 +1452,7 @@ fn main() -> Result<()> {
         } => {
             // Batch writes take the maintenance writer lock so two entity-link runs
             // cannot both pass the name lookup and create the same concept.
-            let store = if dry_run {
+            let mut store = if dry_run {
                 Store::open_read_only(&root)?
             } else {
                 Store::open_exclusive(&root)?
@@ -1460,7 +1460,7 @@ fn main() -> Result<()> {
             let config = gswiki_engine::model::load_config(&root)?;
             let registry = gswiki_engine::model::ModelRegistry::build(config, &root);
             let report = gswiki_engine::entity_link::entity_link(
-                &store,
+                &mut store,
                 registry.chat.as_deref(),
                 registry.embedder.as_deref(),
                 limit,

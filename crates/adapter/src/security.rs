@@ -1142,4 +1142,12 @@ mod tests {
         assert_eq!(tool_capability("knowledge_apply"), Capability::Admin);
         assert_eq!(tool_capability("unknown_tool"), Capability::Admin);
     }
+
+    #[test]
+    fn memory_promotion_tools_require_publish() {
+        assert_eq!(tool_capability("memory_write"), Capability::Publish);
+        assert_eq!(tool_capability("memory_consolidate"), Capability::Publish);
+        assert_eq!(tool_capability("memory_batch_import"), Capability::Publish);
+        assert_eq!(tool_capability("memory_capture"), Capability::WriteProposal);
+    }
 }
