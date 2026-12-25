@@ -728,8 +728,10 @@ mod tests {
 
     #[test]
     fn denied_paths_are_excluded() {
-        assert!(denied(Path::new("/Users/x/.trae-cn/hooks.json.md")));
-        assert!(!denied(Path::new("/Users/x/knowledge/a.md")));
+        assert!(denied(Path::new(
+            "/home/example-user/.trae-cn/hooks.json.md"
+        )));
+        assert!(!denied(Path::new("/home/example-user/knowledge/a.md")));
     }
 
     #[test]

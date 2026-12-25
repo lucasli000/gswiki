@@ -1849,7 +1849,7 @@ mod tests {
 
     #[test]
     fn extracts_absolute_file_references_only() {
-        let body = "见 `/Users/x/notes/a.md` 和 docs/relative.md";
+        let body = "见 `/home/example-user/notes/a.md` 和 docs/relative.md";
         let refs = extract_file_refs(body);
         assert!(refs.iter().any(|value| value.ends_with("a.md")));
         assert!(!refs.iter().any(|value| value.contains("relative")));
@@ -1907,13 +1907,13 @@ mod tests {
 
     #[test]
     fn strips_line_number_suffixes() {
-        let refs = extract_file_refs("见 /Users/x/src/citrix.ts:45-54");
-        assert_eq!(refs, vec!["/Users/x/src/citrix.ts".to_owned()]);
+        let refs = extract_file_refs("见 /home/example-user/src/citrix.ts:45-54");
+        assert_eq!(refs, vec!["/home/example-user/src/citrix.ts".to_owned()]);
     }
 
     #[test]
     fn keeps_real_document_paths() {
-        let refs = extract_file_refs("读取 ~/.dsh/AGENTS.md 与 /Users/x/notes/a.md。");
+        let refs = extract_file_refs("读取 ~/.dsh/AGENTS.md 与 /home/example-user/notes/a.md。");
         assert!(
             refs.iter().any(|value| value.ends_with("AGENTS.md")),
             "{refs:?}"
