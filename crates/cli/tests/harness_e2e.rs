@@ -240,7 +240,9 @@ fn c4_real_serve_sdk_host_and_mcp_stdio_e2e() {
         .unwrap()
         .canonicalize()
         .unwrap();
-    let web_root = repo_root.join("web/dist").canonicalize().unwrap();
+    let web_root = repo_root.join("web/dist").canonicalize().expect(
+        "web/dist missing: build web assets first (npm run build in web/, or use scripts/ci.sh)",
+    );
     let directory = tempfile::tempdir().unwrap();
     let root: &Path = directory.path();
 

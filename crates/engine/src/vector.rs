@@ -1,6 +1,6 @@
 //! [修改内容→影响范围→验证方式]
-//! 增加活动代际过滤、TEMP staging 原子发布与同事务 G 推进。
-//! 仅改向量索引路径；通过定向向量、故障注入与跨进程回归验证。
+//! 统一 staging/激活的有效 active-head 单元口径，非 staging 补齐后恢复 ready 身份。
+//! 仅改向量索引路径；通过 review_fixes_vector、vector_atomicity、vector_consistency 回归验证。
 //!
 //! Vector embeddings for semantic recall.
 //!
@@ -57,6 +57,13 @@ pub struct VectorIndex<'a> {
 /// Connection-local staging needs no main-schema migration and disappears on a
 /// real process crash, leaving the last committed active generation untouched.
 const STAGING_TABLE: &str = "temp.canonical_search_vector_staging";
+
+/// SQL fragment selecting unit rows that still represent the object's active head.
+const TARGET_UNITS_JOIN: &str = "JOIN knowledge_object ko ON ko.knowledge_id=u.knowledge_id
+     AND ko.head_revision=u.revision_id AND ko.state='active'";
+
+const ALL_UNITS_STALE_MESSAGE: &str =
+    "canonical vector units have no current active head; run rebuild_units before activating vectors";
 
 fn ensure_staging_table(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -325,6 +332,7 @@ impl<'a> VectorIndex<'a> {
         let sql = format!(
             "SELECT u.knowledge_id,u.revision_id,u.unit_kind,u.text
              FROM canonical_vector_unit u
+             {TARGET_UNITS_JOIN}
              LEFT JOIN {vector_table} v ON v.knowledge_id=u.knowledge_id
              WHERE v.knowledge_id IS NULL
                 OR v.content_hash<>u.content_hash
@@ -368,6 +376,7 @@ impl<'a> VectorIndex<'a> {
     fn remaining_for(&self, vector_table: &str, model: &str, dim: usize) -> Result<u64> {
         let sql = format!(
             "SELECT COUNT(*) FROM canonical_vector_unit u
+             {TARGET_UNITS_JOIN}
              LEFT JOIN {vector_table} v ON v.knowledge_id=u.knowledge_id
              WHERE v.knowledge_id IS NULL
                 OR v.content_hash<>u.content_hash
@@ -422,35 +431,11 @@ impl<'a> VectorIndex<'a> {
     }
 
     fn staging_complete_on(connection: &Connection, model: &str, dim: usize) -> Result<bool> {
-        let units: i64 =
-            connection.query_row("SELECT COUNT(*) FROM canonical_vector_unit", [], |row| {
-                row.get(0)
-            })?;
-        let staged: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM temp.canonical_search_vector_staging",
-            [],
-            |row| row.get(0),
-        )?;
-        let valid: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM canonical_vector_unit u
-             JOIN temp.canonical_search_vector_staging s ON s.knowledge_id=u.knowledge_id
-             WHERE s.revision_id=u.revision_id AND s.content_hash=u.content_hash
-               AND s.model=?1 AND s.dim=?2 AND LENGTH(s.embedding)=?2*4",
-            rusqlite::params![model, dim as i64],
-            |row| row.get(0),
-        )?;
-        if staged > units {
-            return Err(EngineError::InvalidState(format!(
-                "stale staged vector set contains {staged} rows for {units} current units"
-            )));
+        let (total_units, units, valid) = staged_generation_counts_on(connection, model, dim)?;
+        if total_units > 0 && units == 0 {
+            return Err(EngineError::InvalidState(ALL_UNITS_STALE_MESSAGE.into()));
         }
-        if staged == units && valid != units {
-            return Err(EngineError::InvalidData(
-                "staged vector generation failed revision, hash, model, or dimension validation"
-                    .into(),
-            ));
-        }
-        Ok(staged == units && valid == units)
+        Ok(units > 0 && valid == units)
     }
 
     fn activate_staging_in(connection: &Connection, model: &str, dim: usize) -> Result<()> {
@@ -459,19 +444,26 @@ impl<'a> VectorIndex<'a> {
                 "cannot activate an incomplete staged vector generation".into(),
             ));
         }
+        let target_join = TARGET_UNITS_JOIN;
         let expected: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM temp.canonical_search_vector_staging",
+            &format!("SELECT COUNT(*) FROM canonical_vector_unit u {target_join}"),
             [],
             |row| row.get(0),
         )?;
         connection.execute("DELETE FROM canonical_search_vector", [])?;
         connection.execute(
-            "INSERT INTO canonical_search_vector(
-                knowledge_id,revision_id,model,dim,embedding,content_hash,commit_seq,created_at
-             )
-             SELECT knowledge_id,revision_id,model,dim,embedding,content_hash,commit_seq,created_at
-             FROM temp.canonical_search_vector_staging",
-            [],
+            &format!(
+                "INSERT INTO canonical_search_vector(
+                    knowledge_id,revision_id,model,dim,embedding,content_hash,commit_seq,created_at
+                 )
+                 SELECT s.knowledge_id,s.revision_id,s.model,s.dim,s.embedding,s.content_hash,s.commit_seq,s.created_at
+                 FROM temp.canonical_search_vector_staging s
+                 JOIN canonical_vector_unit u ON u.knowledge_id=s.knowledge_id
+                   AND u.revision_id=s.revision_id AND u.content_hash=s.content_hash
+                 {target_join}
+                 WHERE s.model=?1 AND s.dim=?2"
+            ),
+            rusqlite::params![model, dim as i64],
         )?;
         let activated: i64 = connection.query_row(
             "SELECT COUNT(*) FROM canonical_search_vector WHERE model=?1 AND dim=?2",
@@ -480,12 +472,35 @@ impl<'a> VectorIndex<'a> {
         )?;
         if activated != expected {
             return Err(EngineError::InvalidState(format!(
-                "activated {activated} vectors but staged {expected}"
+                "activated {activated} vectors but expected {expected} target units"
             )));
         }
         record_validated_index_identity_on(connection, model, dim, expected.max(0) as u64)?;
         crate::retrieval::advance_retrieval_generation(connection)?;
         connection.execute("DELETE FROM temp.canonical_search_vector_staging", [])?;
+        Ok(())
+    }
+
+    fn restore_non_staging_identity_on(
+        connection: &Connection,
+        model: &str,
+        dim: usize,
+        embedded: u64,
+    ) -> Result<()> {
+        let (total_units, units, vectors, valid) =
+            active_generation_counts_on(connection, model, dim)?;
+        if total_units > 0 && units == 0 {
+            return Err(EngineError::InvalidState(ALL_UNITS_STALE_MESSAGE.into()));
+        }
+        let mut identity_changed = false;
+        if units > 0 && units == vectors && units == valid {
+            validate_active_generation_on(connection, model, dim)?;
+            identity_changed =
+                record_index_identity_on(connection, model, dim, vectors.max(0) as u64)?;
+        }
+        if embedded > 0 || identity_changed {
+            crate::retrieval::advance_retrieval_generation(connection)?;
+        }
         Ok(())
     }
 
@@ -516,28 +531,37 @@ impl<'a> VectorIndex<'a> {
         let mut embedded = 0_u64;
         let mut activated = false;
         if units.is_empty() {
-            // A previous activation may have failed after the final staging
-            // write. Retrying must be able to publish an already-complete stage.
-            let staged_rows = if staging {
-                self.store.connection().query_row(
+            if staging {
+                // A previous activation may have failed after the final staging
+                // write. Retrying must be able to publish an already-complete stage.
+                let staged_rows: i64 = self.store.connection().query_row(
                     "SELECT COUNT(*) FROM temp.canonical_search_vector_staging",
                     [],
-                    |row| row.get::<_, i64>(0),
-                )?
+                    |row| row.get(0),
+                )?;
+                if staged_rows > 0
+                    && Self::staging_complete_on(
+                        self.store.connection(),
+                        embedder.model(),
+                        embedder.dim(),
+                    )?
+                {
+                    let transaction = self.store.connection().unchecked_transaction()?;
+                    Self::activate_staging_in(&transaction, embedder.model(), embedder.dim())?;
+                    transaction.commit()?;
+                    activated = true;
+                }
             } else {
-                0
-            };
-            if staged_rows > 0
-                && Self::staging_complete_on(
-                    self.store.connection(),
+                // Vectors may already cover every target unit while identity metadata
+                // is missing or stale (e.g. after clear_vectors or legacy manual writes).
+                let transaction = self.store.connection().unchecked_transaction()?;
+                Self::restore_non_staging_identity_on(
+                    &transaction,
                     embedder.model(),
                     embedder.dim(),
-                )?
-            {
-                let transaction = self.store.connection().unchecked_transaction()?;
-                Self::activate_staging_in(&transaction, embedder.model(), embedder.dim())?;
+                    0,
+                )?;
                 transaction.commit()?;
-                activated = true;
             }
         } else {
             let texts: Vec<String> = units.iter().map(|unit| unit.text.clone()).collect();
@@ -571,8 +595,13 @@ impl<'a> VectorIndex<'a> {
                     Self::activate_staging_in(&transaction, embedder.model(), embedder.dim())?;
                     activated = true;
                 }
-            } else if embedded > 0 {
-                crate::retrieval::advance_retrieval_generation(&transaction)?;
+            } else {
+                Self::restore_non_staging_identity_on(
+                    &transaction,
+                    embedder.model(),
+                    embedder.dim(),
+                    embedded,
+                )?;
             }
             transaction.commit()?;
         }
@@ -948,25 +977,73 @@ pub fn record_index_identity(store: &Store, model: &str, dim: usize, inserted: u
     Ok(())
 }
 
-fn validate_active_generation_on(connection: &Connection, model: &str, dim: usize) -> Result<()> {
-    let units: i64 =
+/// Returns `(total_units, target_units, valid_staged_rows)`.
+fn staged_generation_counts_on(
+    connection: &Connection,
+    model: &str,
+    dim: usize,
+) -> Result<(i64, i64, i64)> {
+    let total_units: i64 =
         connection.query_row("SELECT COUNT(*) FROM canonical_vector_unit", [], |row| {
             row.get(0)
         })?;
+    let units: i64 = connection.query_row(
+        &format!("SELECT COUNT(*) FROM canonical_vector_unit u {TARGET_UNITS_JOIN}"),
+        [],
+        |row| row.get(0),
+    )?;
+    let valid: i64 = connection.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM canonical_vector_unit u
+             {TARGET_UNITS_JOIN}
+             JOIN temp.canonical_search_vector_staging s ON s.knowledge_id=u.knowledge_id
+             WHERE s.revision_id=u.revision_id AND s.content_hash=u.content_hash
+               AND s.model=?1 AND s.dim=?2 AND LENGTH(s.embedding)=?2*4"
+        ),
+        rusqlite::params![model, dim as i64],
+        |row| row.get(0),
+    )?;
+    Ok((total_units, units, valid))
+}
+
+/// Returns `(total_units, target_units, active_vectors, valid_active_vectors)`.
+fn active_generation_counts_on(
+    connection: &Connection,
+    model: &str,
+    dim: usize,
+) -> Result<(i64, i64, i64, i64)> {
+    let total_units: i64 =
+        connection.query_row("SELECT COUNT(*) FROM canonical_vector_unit", [], |row| {
+            row.get(0)
+        })?;
+    let units: i64 = connection.query_row(
+        &format!("SELECT COUNT(*) FROM canonical_vector_unit u {TARGET_UNITS_JOIN}"),
+        [],
+        |row| row.get(0),
+    )?;
     let vectors: i64 =
         connection.query_row("SELECT COUNT(*) FROM canonical_search_vector", [], |row| {
             row.get(0)
         })?;
     let valid: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM canonical_vector_unit u
-         JOIN knowledge_object ko ON ko.knowledge_id=u.knowledge_id
-           AND ko.head_revision=u.revision_id AND ko.state='active'
-         JOIN canonical_search_vector v ON v.knowledge_id=u.knowledge_id
-           AND v.revision_id=u.revision_id AND v.content_hash=u.content_hash
-         WHERE v.model=?1 AND v.dim=?2 AND LENGTH(v.embedding)=?2*4",
+        &format!(
+            "SELECT COUNT(*) FROM canonical_vector_unit u
+             {TARGET_UNITS_JOIN}
+             JOIN canonical_search_vector v ON v.knowledge_id=u.knowledge_id
+               AND v.revision_id=u.revision_id AND v.content_hash=u.content_hash
+             WHERE v.model=?1 AND v.dim=?2 AND LENGTH(v.embedding)=?2*4"
+        ),
         rusqlite::params![model, dim as i64],
         |row| row.get(0),
     )?;
+    Ok((total_units, units, vectors, valid))
+}
+
+fn validate_active_generation_on(connection: &Connection, model: &str, dim: usize) -> Result<()> {
+    let (total_units, units, vectors, valid) = active_generation_counts_on(connection, model, dim)?;
+    if total_units > 0 && units == 0 {
+        return Err(EngineError::InvalidState(ALL_UNITS_STALE_MESSAGE.into()));
+    }
     if units != vectors || units != valid {
         return Err(EngineError::InvalidState(format!(
             "incomplete active vector generation: units={units}, vectors={vectors}, valid={valid}"

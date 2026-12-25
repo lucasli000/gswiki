@@ -201,7 +201,7 @@ export function renderResults() {
       operationId: state.outcome?.operation_id,
       decisionId: state.outcome?.decision_id ?? null,
       ids: items.map((item) => item.knowledge_id),
-      memoryScope: state.memoryScope,
+      memoryScope: state.outcomeScope !== undefined ? state.outcomeScope : state.memoryScope,
     },
   }));
 }
@@ -318,6 +318,7 @@ export async function runSearch(cursor?: string) {
     return;
   }
   const sequence = ++state.requestSequence;
+  const requestedScope = state.memoryScope;
   setLoading(true);
   element('search-retry-button').classList.add('hidden');
   element('search-error-note').classList.add('hidden');
@@ -336,6 +337,7 @@ export async function runSearch(cursor?: string) {
       // 不清 selectedId/detail/evidence，也不隐藏常驻右栏。
     }
     state.outcome = outcome;
+    state.outcomeScope = requestedScope;
     state.operations.push(outcome);
     updateScene();
     showDrawer('results');
@@ -364,6 +366,7 @@ export function clearScene() {
   state.query = '';
   state.items = [];
   state.outcome = null;
+  state.outcomeScope = undefined;
   state.operations = [];
   state.scene = emptyScene();
   state.selectedId = null;

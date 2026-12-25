@@ -115,6 +115,7 @@ export class GSWiki {
   private readonly explicitToken?: string;
   private resolvedToken?: string;
   private tokenPromise?: Promise<string>;
+  private readonly autoOccurredAtByEventId = new Map<string, string>();
 
   constructor(harness: string, options: GSWikiOptions = {}) {
     this.harness = harness;
@@ -261,7 +262,11 @@ export class GSWiki {
     return this.send("lifecycle.end", {});
   }
 
-  /** 复习一条记忆；传固定 eventId + occurredAt 时重投请求体保持一致。 */
+  /**
+   * 复习一条记忆；传固定 eventId + occurredAt 时重投请求体保持一致。
+   * 只传 eventId 时，客户端在实例内有界缓存（最多 512 条，淘汰最旧项）首次自动生成的
+   * occurredAt，后续同一 eventId 复用该值，保证重投 JSON body 逐字节一致。
+   */
   async review(
     knowledgeId: string,
     quality: number,
@@ -286,7 +291,20 @@ export class GSWiki {
     if (scope) body.memory_scope = scope;
     if (options.eventId) {
       body.event_id = options.eventId;
-      body.occurred_at = options.occurredAt ?? new Date().toISOString();
+      if (options.occurredAt !== undefined) {
+        body.occurred_at = options.occurredAt;
+      } else {
+        let occurredAt = this.autoOccurredAtByEventId.get(options.eventId);
+        if (occurredAt === undefined) {
+          occurredAt = new Date().toISOString();
+          if (this.autoOccurredAtByEventId.size >= 512) {
+            const oldest = this.autoOccurredAtByEventId.keys().next().value;
+            if (oldest !== undefined) this.autoOccurredAtByEventId.delete(oldest);
+          }
+          this.autoOccurredAtByEventId.set(options.eventId, occurredAt);
+        }
+        body.occurred_at = occurredAt;
+      }
     }
     return this.request(
       "POST",

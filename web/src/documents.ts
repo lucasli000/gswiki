@@ -73,8 +73,8 @@ export function renderDocumentList() {
   });
 }
 
-export async function openDocument(documentId: string) {
-  const sequence = ++state.documentSequence;
+export async function openDocument(documentId: string, claimedSequence?: number) {
+  const sequence = claimedSequence ?? ++state.documentSequence;
   try {
     const detail = await api<DocumentDetail>(`/documents/${encodeURIComponent(documentId)}`);
     if (sequence !== state.documentSequence) return;
@@ -243,12 +243,15 @@ export function renderFrontmatter(entries: [string, string][]): HTMLElement {
 
 export async function locateInDocument(knowledgeId: string) {
   // Ask the backend where this knowledge object lives, then open that document.
+  const sequence = ++state.documentSequence;
   try {
     const detail = await api<{ document_id: string; section_index: number } | null>(
       `/knowledge/${encodeURIComponent(knowledgeId)}/document`,
     );
+    if (sequence !== state.documentSequence) return;
     if (!detail) { toast('该知识对象不在任何文档章节中'); return; }
-    await openDocument(detail.document_id);
+    await openDocument(detail.document_id, sequence);
+    if (sequence !== state.documentSequence) return;
     const anchor = element('reader-sections');
     if (anchor) {
       const heading = anchor.querySelectorAll('h2.section-anchor')[detail.section_index];

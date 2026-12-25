@@ -915,3 +915,60 @@ test("exposure failure still returns appended messages, consumes budget and logs
     );
   }
 });
+
+test("failed active exposure is retried before the next injection and dequeued once", async () => {
+  let contextIndex = 0;
+  let exposureAttempt = 0;
+  await withBridge(
+    {
+      config: { inject: { cooldownTurns: 0, memoryScope: { scope_type: "user", scope_id: "u-1" } } },
+      respond: () => {
+        contextIndex += 1;
+        return {
+          ...exposureBaseResult,
+          operation_id: `op-retry-${contextIndex}`,
+          decision_id: `dec-retry-${contextIndex}`,
+        };
+      },
+      fetchHook: async (url, init, body) => {
+        if (body.event !== "memory.access") return null;
+        exposureAttempt += 1;
+        if (exposureAttempt === 1) {
+          return { ok: false, status: 500, text: async () => "temporary failure" };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            result: { inserted: body.payload.knowledge_ids.length, duplicate: 0 },
+          }),
+        };
+      },
+    },
+    async ({ calls, runTurn, readLogs }) => {
+      const first = await runTurn(1);
+      assert.equal(first.messages.length, 2, "first injection still returns despite exposure 500");
+      assert.equal(exposureCalls(calls).length, 1);
+
+      const second = await runTurn(2);
+      assert.equal(second.messages.length, 2);
+      const afterSecond = exposureCalls(calls);
+      const firstOpCalls = afterSecond.filter(
+        (call) => call.body.payload.operation_id === "op-retry-1",
+      );
+      assert.equal(firstOpCalls.length, 2, "failed operation is retried once on the next pre-step");
+      assert.deepEqual(firstOpCalls[1].body.payload, firstOpCalls[0].body.payload);
+      assert.deepEqual(firstOpCalls[1].body.payload.knowledge_ids, ["kno_r1", "kno_r2"]);
+      assert.ok(
+        calls.indexOf(firstOpCalls[1]) < calls.indexOf(contextCalls(calls)[1]),
+        "pending exposure flushes before the next context.request",
+      );
+
+      await runTurn(3);
+      const allFirstOpCalls = exposureCalls(calls).filter(
+        (call) => call.body.payload.operation_id === "op-retry-1",
+      );
+      assert.equal(allFirstOpCalls.length, 2, "dequeued operation is not reported again");
+      assert.ok(readLogs().some((record) => record.ev === "exposure-recorded"));
+    },
+  );
+});

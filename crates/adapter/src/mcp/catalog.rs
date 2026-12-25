@@ -232,26 +232,27 @@ pub(crate) fn legacy_tools() -> Value {
         },
         {
             "name": "memory_access",
-            "description": "Record render feedback (`exposed`, `opened` or `applied`) for a prior render operation. `opened` and `applied` also require non-empty `event_id` and `occurred_at` (enforced by the engine). `rank_state_epoch`, when provided, must be a non-negative integer. Requires write-proposal permission; returns inserted/duplicate/ignored_unrendered counts.",
+            "description": "Record render feedback for a prior render operation: `action` is `exposed`, `opened` or `applied`; `operation_id` is the render operation id; `decision_id` is the non-empty decision id from recall/render; `knowledge_ids` is a non-empty array of target knowledge ids. `opened` and `applied` also require non-empty `event_id` and `occurred_at` (enforced by the engine). `rank_state_epoch`, when provided, must be a non-negative integer. Requires write-proposal permission; returns inserted/duplicate/ignored_unrendered counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["exposed", "opened", "applied"]},
                     "operation_id": {"type": "string", "minLength": 1},
-                    "decision_id": {"type": "string"},
+                    "decision_id": {"type": "string", "minLength": 1},
                     "rank_state_epoch": {"type": "integer", "minimum": 0},
                     "memory_scope": {
                         "type": "object",
                         "properties": {
                             "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
                             "scope_id": {"type": "string"}
-                        }
+                        },
+                        "required": ["scope_type", "scope_id"]
                     },
-                    "knowledge_ids": {"type": "array", "items": {"type": "string"}},
+                    "knowledge_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "event_id": {"type": "string"},
                     "occurred_at": {"type": "string"}
                 },
-                "required": ["action", "operation_id"],
+                "required": ["action", "operation_id", "decision_id", "knowledge_ids"],
                 "additionalProperties": false
             }
         },
@@ -314,7 +315,7 @@ pub(crate) fn legacy_tools() -> Value {
                     "harness_id": {"type": "string"},
                     "importance": {"type": "number", "minimum": 0, "maximum": 1},
                     "event_id": {"type": "string"},
-                    "occurred_at": {"type": "string"},
+                    "occurred_at": {"type": "string", "description": "RFC 3339 timestamp; when event_id is provided on retry, automatically aligns with the already persisted event's occurred_at"},
                     "memory_scope": {"type": "object"}
                 },
                 "required": ["knowledge_id", "quality"],

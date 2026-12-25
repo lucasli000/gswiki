@@ -284,6 +284,7 @@ const reviewCardErrors = new Map<string, string>();
 let reviewFeedbackNote = '';
 let reviewDeps: ReviewDeps | null = null;
 let reviewLoading = false;
+let dueRefreshSequence = 0;
 let cleanupScopeListener: (() => void) | null = null;
 
 function renderDueReviews(feedbackNote?: string): void {
@@ -415,13 +416,19 @@ export async function refreshDuePanel(deps?: ReviewDeps): Promise<void> {
   const activeDeps = deps ?? reviewDeps;
   if (!activeDeps) return;
   reviewDeps = activeDeps;
+  const seq = ++dueRefreshSequence;
+  const requestedScopePath = dueRequestPath(activeDeps.state.memoryScope ?? null);
   const note = docOf(activeDeps).getElementById('review-scope-note');
   reviewLoading = true;
   renderDueReviews();
   const existingRatings = docOf(activeDeps).getElementById('review-list')?.querySelectorAll('.review-quality') ?? [];
   existingRatings.forEach((button) => { (button as HTMLButtonElement).disabled = true; });
   try {
-    const raw = await activeDeps.api(dueRequestPath(activeDeps.state.memoryScope ?? null));
+    const raw = await activeDeps.api(requestedScopePath);
+    if (
+      seq !== dueRefreshSequence ||
+      dueRequestPath(activeDeps.state.memoryScope ?? null) !== requestedScopePath
+    ) return;
     const items = normalizeDueItems(raw);
     if (!reviewSession) reviewSession = new ReviewSession(items);
     else reviewSession.replaceItems(items);
@@ -429,6 +436,10 @@ export async function refreshDuePanel(deps?: ReviewDeps): Promise<void> {
     reviewLoading = false;
     renderDueReviews();
   } catch (error) {
+    if (
+      seq !== dueRefreshSequence ||
+      dueRequestPath(activeDeps.state.memoryScope ?? null) !== requestedScopePath
+    ) return;
     reviewLoading = false;
     renderDueReviews();
     if (note) note.textContent = `到期复习加载失败：${errorText(error)}`;

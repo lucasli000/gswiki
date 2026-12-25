@@ -23,6 +23,13 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web bundle for cross-process tests
+        run: cd web && npm ci && npm run build
       - name: Test
         run: cargo test --workspace
 

@@ -64,6 +64,7 @@ class GSWiki:
         self.timeout = timeout
         self.session_id: Optional[str] = None
         self.agent_id: Optional[str] = None
+        self._auto_occurred_at_by_event_id: Dict[str, str] = {}
 
     # ── 配置 ────────────────────────────────────────────────────────
 
@@ -212,7 +213,11 @@ class GSWiki:
         importance: Optional[float] = None,
         harness_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """复习一条记忆；传固定 ``event_id`` + ``occurred_at`` 时重投请求体一致。"""
+        """复习一条记忆；传固定 ``event_id`` + ``occurred_at`` 时重投请求体一致。
+
+        只传 ``event_id`` 时，实例内有界缓存（最多 512 条，超出淘汰最旧项）首次自动生成的
+        ``occurred_at``，同一 ``event_id`` 重投复用该值；显式传 ``occurred_at`` 时直接使用且不写缓存。
+        """
         scope_harness = (
             memory_scope.get("scope_id")
             if memory_scope and memory_scope.get("scope_type") == "harness"
@@ -228,7 +233,17 @@ class GSWiki:
             body["memory_scope"] = memory_scope
         if event_id:
             body["event_id"] = event_id
-            body["occurred_at"] = occurred_at or datetime.now(timezone.utc).isoformat()
+            if occurred_at:
+                body["occurred_at"] = occurred_at
+            else:
+                cached = self._auto_occurred_at_by_event_id.get(event_id)
+                if cached is None:
+                    cached = datetime.now(timezone.utc).isoformat()
+                    if len(self._auto_occurred_at_by_event_id) >= 512:
+                        oldest_key = next(iter(self._auto_occurred_at_by_event_id))
+                        self._auto_occurred_at_by_event_id.pop(oldest_key, None)
+                    self._auto_occurred_at_by_event_id[event_id] = cached
+                body["occurred_at"] = cached
         return self._request(
             "POST",
             f"/api/v1/memory/{urllib.parse.quote(knowledge_id, safe='')}/review",

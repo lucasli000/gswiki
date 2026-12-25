@@ -925,7 +925,7 @@ fn append_memory_event_inner(
     }
 }
 
-fn memory_event_replay_on_connection(
+pub(crate) fn memory_event_replay_on_connection(
     connection: &Connection,
     event: &NewMemoryEvent,
 ) -> Result<Option<MemoryEventWrite>> {

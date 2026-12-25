@@ -5,6 +5,7 @@
  */
 import { lineDiff } from './present';
 import { canonicalSummaryText, knowledgeIdString, emitSelectKnowledge } from './review-panel';
+import { payloadBody } from './payload';
 import type { ApiCall, PostJsonCall } from './review-panel';
 
 export interface GovernanceStateLike {
@@ -127,7 +128,7 @@ export function proposalRiskText(kind: string): string {
 }
 
 function objectTitle(detail: any, fallbackId: string): string {
-  const payload = detail?.payload ?? {};
+  const payload = payloadBody(detail);
   const summary = canonicalSummaryText(detail);
   return (
     detail?.title ||
@@ -143,7 +144,7 @@ function objectSummary(detail: any): string {
 }
 
 function currentSummaryFromObject(detail: any, proposal: any): string {
-  const payload = detail?.payload ?? {};
+  const payload = payloadBody(detail);
   if (typeof payload.summary === 'string') return payload.summary;
   if (typeof detail?.summary === 'string') return detail.summary;
   if (typeof proposal?.payload?.current_summary === 'string') return proposal.payload.current_summary;

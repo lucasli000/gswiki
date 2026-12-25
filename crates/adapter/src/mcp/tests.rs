@@ -601,6 +601,14 @@ fn memory_access_schema_and_capability_are_registered() {
     assert!(required.contains(&"action"));
     assert!(required.contains(&"operation_id"));
     assert_eq!(
+        schema["required"],
+        json!(["action", "operation_id", "decision_id", "knowledge_ids"])
+    );
+    assert_eq!(
+        schema["properties"]["memory_scope"]["required"],
+        json!(["scope_type", "scope_id"])
+    );
+    assert_eq!(
         schema["properties"]["action"]["enum"],
         json!(["exposed", "opened", "applied"])
     );
@@ -935,10 +943,11 @@ fn memory_access_rejects_non_u64_rank_state_epoch_without_events() {
                 1,
                 "tools/call",
                 json!({"name": "memory_access", "arguments": {
-                    "action": "exposed",
-                    "operation_id": "op-bad-epoch",
-                    "rank_state_epoch": bad,
-                    "knowledge_ids": ["kno_test"]
+                "action": "exposed",
+                "operation_id": "op-bad-epoch",
+                "decision_id": "dec-epoch",
+                "rank_state_epoch": bad,
+                "knowledge_ids": ["kno_test"]
                 }}),
             ))
             .unwrap();
@@ -962,4 +971,117 @@ fn memory_access_rejects_non_u64_rank_state_epoch_without_events() {
         )
         .unwrap();
     assert_eq!(before, after, "invalid epoch must not record any event");
+}
+
+#[test]
+fn memory_review_without_occurred_at_replay_reuses_persisted_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store);
+    let knowledge_id = KnowledgeId::new();
+    CanonicalEngine::new(service.store)
+        .publish(
+            knowledge_id.clone(),
+            CanonicalPayload::Concept {
+                name: "MCP Auto Time Review".into(),
+                aliases: vec![],
+                summary: "review without occurred_at replay".into(),
+            },
+            None,
+            CommandControl::new("mcp-test", "publish fixture", "mcp-auto-time-pub"),
+        )
+        .unwrap();
+
+    let args = json!({
+        "name": "memory_review",
+        "arguments": {
+            "knowledge_id": knowledge_id.as_str(),
+            "quality": 4,
+            "harness_id": "dsh",
+            "event_id": "mcp-review-auto-time-1"
+        }
+    });
+    let first = service
+        .handle(request(1, "tools/call", args.clone()))
+        .unwrap();
+    assert_ne!(first["result"]["isError"], true, "{first}");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = service.handle(request(2, "tools/call", args)).unwrap();
+    assert_ne!(second["result"]["isError"], true, "{second}");
+
+    let rows: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE event_kind='reviewed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "MCP replay without occurred_at must be idempotent");
+}
+
+#[test]
+fn memory_access_rejects_empty_knowledge_ids_and_missing_decision_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store);
+    let before: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for (bad, expected_field) in [
+        (
+            json!({"action": "exposed", "operation_id": "op-1", "decision_id": "dec-1", "knowledge_ids": []}),
+            "knowledge_ids",
+        ),
+        (
+            json!({"action": "exposed", "operation_id": "op-1", "decision_id": "dec-1"}),
+            "knowledge_ids",
+        ),
+        (
+            json!({"action": "exposed", "operation_id": "op-1", "knowledge_ids": ["k1"]}),
+            "decision_id",
+        ),
+        (
+            json!({"action": "exposed", "operation_id": "op-1", "decision_id": "", "knowledge_ids": ["k1"]}),
+            "decision_id",
+        ),
+        (
+            json!({"action": "exposed", "operation_id": "op-1", "decision_id": "   ", "knowledge_ids": ["k1"]}),
+            "decision_id",
+        ),
+    ] {
+        let response = service
+            .handle(request(
+                1,
+                "tools/call",
+                json!({"name": "memory_access", "arguments": bad}),
+            ))
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{bad}: {response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(expected_field),
+            "{bad} should fail on {expected_field}, got: {text}"
+        );
+    }
+    let after: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "rejected memory_access must not write events"
+    );
 }

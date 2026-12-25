@@ -561,6 +561,11 @@ fn review_memory_impl(
         EngineError::InvalidData("reviewed events require an explicit occurred_at".into())
     })?;
     let occurred = crate::memory_event::parse_event_time(occurred_at)?;
+    if occurred > Utc::now() + Duration::minutes(5) {
+        return Err(EngineError::InvalidData(
+            "review occurred_at must not be more than 5 minutes in the future".into(),
+        ));
+    }
     let normalized_harness = crate::memory_event::MemoryScope::harness(harness_id)?;
     let scope = match &meta.scope {
         Some(scope) => crate::memory_event::MemoryScope::new(scope.scope_type, &scope.scope_id)?,
@@ -1101,42 +1106,64 @@ fn write_recall_retirement(
             ))
         }
     };
+    let occurred_at = occurred_at.map(|value| value.trim().to_owned());
+    if let Some(value) = occurred_at.as_deref() {
+        crate::memory_event::parse_event_time(value)?;
+    }
     let (state, changed) = crate::memory_event::with_immediate_transaction(store, |connection| {
+        // 幂等预检先于 active head 校验：已提交事件在目标 merge 后仍可安全重放。
+        let existing_revision: Option<Option<String>> = connection
+            .query_row(
+                "SELECT revision_id FROM canonical_memory_event_log WHERE event_id=?1",
+                [&event_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_revision) = existing_revision {
+            let probe = recall_retirement_event(
+                &event_id,
+                knowledge_id,
+                event_kind,
+                existing_revision,
+                occurred_at.clone(),
+                &scope,
+            );
+            if crate::memory_event::memory_event_replay_on_connection(connection, &probe)?
+                == Some(crate::memory_event::MemoryEventWrite::Duplicate)
+            {
+                let state = replayed_recall_retirement_state(
+                    connection,
+                    knowledge_id,
+                    &scope,
+                    event_kind,
+                    &event_id,
+                )?;
+                return Ok((state, false));
+            }
+        }
+
         let revision_id = active_head_revision_on_connection(connection, knowledge_id)?;
-        let event = crate::memory_event::NewMemoryEvent {
-            event_id: event_id.clone(),
+        let event = recall_retirement_event(
+            &event_id,
+            knowledge_id,
             event_kind,
-            knowledge_id: Some(knowledge_id.as_str().into()),
-            revision_id: Some(revision_id),
-            capture_id: None,
-            occurred_at: occurred_at.map(str::to_owned),
-            scope: scope.clone(),
-            decision_id: None,
-            payload: serde_json::json!({"axis": "recall", "writer": "typed_recall_v1"}),
-        };
+            Some(revision_id),
+            occurred_at.clone(),
+            &scope,
+        );
         let outcome = crate::memory_event::append_memory_event_on_connection(connection, &event)?;
+        if outcome == crate::memory_event::MemoryEventWrite::Duplicate {
+            let state = replayed_recall_retirement_state(
+                connection,
+                knowledge_id,
+                &scope,
+                event_kind,
+                &event_id,
+            )?;
+            return Ok((state, false));
+        }
         let current =
             crate::memory_event::access_state_on_connection(connection, knowledge_id, &scope)?;
-        if outcome == crate::memory_event::MemoryEventWrite::Duplicate {
-            if let Some(current) = current {
-                return Ok((current, false));
-            }
-            let (original_kind, original_writer): (String, Option<String>) = connection.query_row(
-                "SELECT event_kind,json_extract(payload_json,'$.writer')
-                 FROM canonical_memory_event_log WHERE event_id=?1",
-                [&event_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if event_kind == MemoryEventKind::Restored
-                && original_kind == "restored"
-                && original_writer.as_deref() == Some("typed_recall_v1")
-            {
-                return Ok((empty_recall_access_state(knowledge_id, &scope), false));
-            }
-            return Err(EngineError::InvalidState(
-                "legacy recall event has no projection".into(),
-            ));
-        }
         let changed = match event_kind {
             MemoryEventKind::Retired => current
                 .as_ref()
@@ -1204,7 +1231,7 @@ pub fn set_recall_dormant(
     occurred_at: Option<&str>,
     dormant: bool,
 ) -> Result<crate::memory_event::MemoryAccessState> {
-    use crate::memory_event::{MemoryEventKind, RecallStatus};
+    use crate::memory_event::RecallStatus;
 
     let scope = crate::memory_event::MemoryScope::new(scope.scope_type, &scope.scope_id)?;
     let event_id = event_id.trim();
@@ -1220,23 +1247,53 @@ pub fn set_recall_dormant(
     };
     let action = if dormant { "dormant" } else { "resume" };
 
+    let occurred_at = occurred_at.map(|value| value.trim().to_owned());
+    if let Some(value) = occurred_at.as_deref() {
+        crate::memory_event::parse_event_time(value)?;
+    }
     let (state, changed) = crate::memory_event::with_immediate_transaction(store, |connection| {
+        let existing_revision: Option<Option<String>> = connection
+            .query_row(
+                "SELECT revision_id FROM canonical_memory_event_log WHERE event_id=?1",
+                [&event_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_revision) = existing_revision {
+            let probe = recall_dormant_event(
+                event_id,
+                knowledge_id,
+                existing_revision,
+                occurred_at.clone(),
+                &scope,
+                action,
+                target,
+            );
+            if crate::memory_event::memory_event_replay_on_connection(connection, &probe)?
+                == Some(crate::memory_event::MemoryEventWrite::Duplicate)
+            {
+                let current = crate::memory_event::access_state_on_connection(
+                    connection,
+                    knowledge_id,
+                    &scope,
+                )?;
+                return Ok((
+                    current.unwrap_or_else(|| empty_recall_access_state(knowledge_id, &scope)),
+                    false,
+                ));
+            }
+        }
+
         let revision_id = active_head_revision_on_connection(connection, knowledge_id)?;
-        let event = crate::memory_event::NewMemoryEvent {
-            event_id: event_id.to_owned(),
-            event_kind: MemoryEventKind::Observed,
-            knowledge_id: Some(knowledge_id.as_str().to_owned()),
-            revision_id: Some(revision_id),
-            capture_id: None,
-            occurred_at: occurred_at.map(str::to_owned),
-            scope: scope.clone(),
-            decision_id: None,
-            payload: serde_json::json!({
-                "axis": "recall",
-                "action": action,
-                "target_status": target.as_str(),
-            }),
-        };
+        let event = recall_dormant_event(
+            event_id,
+            knowledge_id,
+            Some(revision_id),
+            occurred_at.clone(),
+            &scope,
+            action,
+            target,
+        );
         let outcome = crate::memory_event::append_memory_event_on_connection(connection, &event)?;
         let current =
             crate::memory_event::access_state_on_connection(connection, knowledge_id, &scope)?;
@@ -1300,6 +1357,82 @@ pub fn set_recall_dormant(
         crate::store::note_write();
     }
     Ok(state)
+}
+
+fn recall_retirement_event(
+    event_id: &str,
+    knowledge_id: &KnowledgeId,
+    event_kind: crate::memory_event::MemoryEventKind,
+    revision_id: Option<String>,
+    occurred_at: Option<String>,
+    scope: &crate::memory_event::MemoryScope,
+) -> crate::memory_event::NewMemoryEvent {
+    crate::memory_event::NewMemoryEvent {
+        event_id: event_id.to_owned(),
+        event_kind,
+        knowledge_id: Some(knowledge_id.as_str().to_owned()),
+        revision_id,
+        capture_id: None,
+        occurred_at,
+        scope: scope.clone(),
+        decision_id: None,
+        payload: serde_json::json!({"axis": "recall", "writer": "typed_recall_v1"}),
+    }
+}
+
+fn replayed_recall_retirement_state(
+    connection: &rusqlite::Connection,
+    knowledge_id: &KnowledgeId,
+    scope: &crate::memory_event::MemoryScope,
+    event_kind: crate::memory_event::MemoryEventKind,
+    event_id: &str,
+) -> Result<crate::memory_event::MemoryAccessState> {
+    use crate::memory_event::MemoryEventKind;
+    let current = crate::memory_event::access_state_on_connection(connection, knowledge_id, scope)?;
+    if let Some(current) = current {
+        return Ok(current);
+    }
+    let (original_kind, original_writer): (String, Option<String>) = connection.query_row(
+        "SELECT event_kind,json_extract(payload_json,'$.writer')
+         FROM canonical_memory_event_log WHERE event_id=?1",
+        [event_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if event_kind == MemoryEventKind::Restored
+        && original_kind == "restored"
+        && original_writer.as_deref() == Some("typed_recall_v1")
+    {
+        return Ok(empty_recall_access_state(knowledge_id, scope));
+    }
+    Err(EngineError::InvalidState(
+        "legacy recall event has no projection".into(),
+    ))
+}
+
+fn recall_dormant_event(
+    event_id: &str,
+    knowledge_id: &KnowledgeId,
+    revision_id: Option<String>,
+    occurred_at: Option<String>,
+    scope: &crate::memory_event::MemoryScope,
+    action: &str,
+    target: crate::memory_event::RecallStatus,
+) -> crate::memory_event::NewMemoryEvent {
+    crate::memory_event::NewMemoryEvent {
+        event_id: event_id.to_owned(),
+        event_kind: crate::memory_event::MemoryEventKind::Observed,
+        knowledge_id: Some(knowledge_id.as_str().to_owned()),
+        revision_id,
+        capture_id: None,
+        occurred_at,
+        scope: scope.clone(),
+        decision_id: None,
+        payload: serde_json::json!({
+            "axis": "recall",
+            "action": action,
+            "target_status": target.as_str(),
+        }),
+    }
 }
 
 fn empty_recall_access_state(
@@ -1380,9 +1513,24 @@ fn write_review_retirement(
             ))
         }
     };
-    let effective_occurred_at = occurred_at.unwrap_or(&recorded_at);
+    // occurred_at=None 重投时复用首次已落库事件时间，保证 request_hash 不变走 Duplicate。
+    let existing_occurred_at: Option<Option<String>> = if occurred_at.is_none() {
+        transaction
+            .query_row(
+                "SELECT occurred_at FROM canonical_memory_event_log WHERE event_id=?1",
+                [&event_id],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        None
+    };
+    let effective_occurred_at = occurred_at
+        .map(str::to_owned)
+        .or_else(|| existing_occurred_at.flatten())
+        .unwrap_or_else(|| recorded_at.clone());
     let stale = is_stale_occurrence(
-        effective_occurred_at,
+        &effective_occurred_at,
         scoped_review_watermark_on_connection(&transaction, knowledge_id, &scope)?,
     )?;
     let outcome = if stale {
@@ -1403,7 +1551,7 @@ fn write_review_retirement(
         knowledge_id: Some(knowledge_id.as_str().to_owned()),
         revision_id: Some(revision_id),
         capture_id: None,
-        occurred_at: occurred_at.map(str::to_owned),
+        occurred_at: Some(effective_occurred_at.to_owned()),
         scope: scope.clone(),
         decision_id: None,
         payload,
@@ -1429,7 +1577,7 @@ fn write_review_retirement(
             crate::memory_event::ReviewWatermarkProjection::Scoped,
             knowledge_id.as_str(),
             &scope,
-            effective_occurred_at,
+            &effective_occurred_at,
             event_order,
         )?;
     }
@@ -1632,10 +1780,11 @@ pub fn apply_recall_decay(
         store,
         |connection: &Connection| {
             let mut statement = connection.prepare(
-                "SELECT knowledge_id,recall_status,created_at,last_opened_at,last_applied_at
-                 FROM canonical_memory_access_state
-                 WHERE scope_type=?1 AND scope_id=?2 AND recall_status IN ('active','cooling')
-                 ORDER BY updated_at ASC, knowledge_id ASC",
+                "SELECT s.knowledge_id,s.recall_status,s.created_at,s.last_opened_at,s.last_applied_at
+                 FROM canonical_memory_access_state s
+                 JOIN knowledge_object ko ON ko.knowledge_id = s.knowledge_id AND ko.state = 'active'
+                 WHERE s.scope_type=?1 AND s.scope_id=?2 AND s.recall_status IN ('active','cooling')
+                 ORDER BY s.updated_at ASC, s.knowledge_id ASC",
             )?;
             let candidates = statement
                 .query_map(params![scope.scope_type.as_str(), scope.scope_id], |row| {

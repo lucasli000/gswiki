@@ -14,6 +14,7 @@ import { api, setBearerToken, setCsrfToken, setUnauthorizedHandler, restoreBeare
 import { loadRenderer } from './lazy-renderer';
 import { switchLeftTab, applyListViewMode, memoryScopeForValue, WORKBENCH_TABS, type WorkbenchTab } from './workbench-layout';
 import { mountWorkbenchFeatures } from './workbench-features';
+import { dismissImportDialog } from './import-panel';
 
 // [修改内容→影响范围→验证方式] 绑定顶部查询/scope/导入入口、浮窗 tab、列表切换、移动端抽屉与
 // gswiki:select-knowledge 事件；Escape/rail 只收 overlay 与抽屉，不清 selectedId/query/drafts。
@@ -51,6 +52,12 @@ function bindEvents() {
   });
   element<HTMLSelectElement>('scope-select').addEventListener('change', (event) => {
     state.memoryScope = memoryScopeForValue((event.target as HTMLSelectElement).value);
+    state.requestSequence += 1;
+    if (state.query.trim()) void runSearch();
+    else {
+      element('loading').classList.add('hidden');
+      element<HTMLButtonElement>('search-submit').disabled = false;
+    }
     window.dispatchEvent(new CustomEvent('gswiki:scope-changed', { detail: { scope: state.memoryScope } }));
   });
   document.querySelectorAll<HTMLButtonElement>('[data-query]').forEach((button) => {
@@ -188,13 +195,13 @@ function bindEvents() {
     }
     if (event.key === 'Escape') {
       // 收起全部浮窗与导入弹窗，但不清 selectedId、query 或 reviewDrafts。
-      document.getElementById('import-dialog')?.classList.add('hidden');
+      dismissImportDialog();
       showDrawer(null);
     }
   });
   const importDialog = document.getElementById('import-dialog');
   importDialog?.addEventListener('click', (event) => {
-    if (event.target === importDialog) importDialog.classList.add('hidden');
+    if (event.target === importDialog) dismissImportDialog();
   });
   window.addEventListener('beforeunload', () => renderer?.dispose(), { once: true });
 }

@@ -268,6 +268,13 @@ impl<'a> McpService<'a> {
                     }
                 };
                 let operation_id = required_string(&arguments, "operation_id")?;
+                let decision_id = arguments
+                    .get("decision_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "decision_id is required and must be non-empty".to_owned())?
+                    .to_owned();
                 let memory_scope = match arguments
                     .get("memory_scope")
                     .filter(|value| !value.is_null())
@@ -298,13 +305,13 @@ impl<'a> McpService<'a> {
                         .collect::<std::result::Result<Vec<_>, _>>()?,
                     None => Vec::new(),
                 };
+                if knowledge_ids.is_empty() {
+                    return Err("knowledge_ids must be a non-empty array".to_owned());
+                }
                 let request = RenderFeedbackRequest {
                     action,
                     operation_id,
-                    decision_id: arguments
-                        .get("decision_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
+                    decision_id: Some(decision_id),
                     rank_state_epoch: match arguments
                         .get("rank_state_epoch")
                         .filter(|value| !value.is_null())
@@ -446,13 +453,26 @@ impl<'a> McpService<'a> {
                     };
                     let meta = gswiki_engine::ReviewMemoryMeta {
                         event_id: Some(event_id.to_owned()),
-                        occurred_at: Some(
-                            arguments
-                                .get("occurred_at")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
-                        ),
+                        occurred_at: Some(match arguments
+                            .get("occurred_at")
+                            .and_then(Value::as_str)
+                        {
+                            Some(value) => value.to_owned(),
+                            None => {
+                                use rusqlite::OptionalExtension;
+                                self.store
+                                    .connection()
+                                    .query_row(
+                                        "SELECT occurred_at FROM canonical_memory_event_log WHERE event_id=?1",
+                                        [event_id],
+                                        |row| row.get::<_, Option<String>>(0),
+                                    )
+                                    .optional()
+                                    .map_err(|error| error.to_string())?
+                                    .flatten()
+                                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
+                            }
+                        }),
                         scope: Some(scope),
                         decision_id: None,
                     };

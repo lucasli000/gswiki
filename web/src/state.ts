@@ -41,6 +41,7 @@ export const state = {
   query: '',
   items: [] as KnowledgeItem[],
   outcome: null as SearchOutcome | null,
+  outcomeScope: undefined as { scope_type: string; scope_id: string } | null | undefined,
   operations: [] as SearchOutcome[],
   scene: emptyScene(),
   kind: 'all',

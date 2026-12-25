@@ -405,6 +405,97 @@ async fn review_with_event_id_is_idempotent_and_legacy_review_still_works() {
 }
 
 #[tokio::test]
+async fn review_without_occurred_at_reuses_persisted_time_on_replay() {
+    let server = start_server(false).await;
+    let kid = {
+        let mut store = server.service.pool.writer();
+        publish_concept(&mut store, "Auto Timestamp Review", "review-auto-pub")
+    };
+    let client = reqwest::Client::new();
+    let body = json!({
+        "quality": 4,
+        "harness_id": "dsh",
+        "event_id": "review-auto-occurred-at-1"
+    });
+    let url = server.url(&format!("/api/v1/memory/{kid}/review"));
+    let first = client
+        .post(&url)
+        .bearer_auth(server.owner_token())
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let first_status = first.status();
+    let first_body: Value = first.json().await.unwrap();
+    assert_eq!(first_status, StatusCode::OK, "first review: {first_body}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let second = client
+        .post(&url)
+        .bearer_auth(server.owner_token())
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let second_status = second.status();
+    let second_body: Value = second.json().await.unwrap();
+    assert_eq!(
+        second_status,
+        StatusCode::OK,
+        "replay review: {second_body}"
+    );
+    assert_eq!(first_body["repetitions"], second_body["repetitions"]);
+    assert_eq!(first_body["review_count"], second_body["review_count"]);
+    assert_eq!(first_body["due_at"], second_body["due_at"]);
+
+    let store = server.service.pool.writer();
+    let reviewed_rows: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE event_kind='reviewed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reviewed_rows, 1, "replay must not append reviewed events");
+}
+
+#[tokio::test]
+async fn review_with_far_future_occurred_at_returns_400_without_state_change() {
+    let server = start_server(false).await;
+    let kid = {
+        let mut store = server.service.pool.writer();
+        publish_concept(&mut store, "Future Review", "review-future-pub")
+    };
+    let client = reqwest::Client::new();
+    let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let response = client
+        .post(server.url(&format!("/api/v1/memory/{kid}/review")))
+        .bearer_auth(server.owner_token())
+        .json(&json!({
+            "quality": 5,
+            "harness_id": "dsh",
+            "event_id": "review-future-evt-1",
+            "occurred_at": future
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let store = server.service.pool.writer();
+    let reviewed_rows: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE event_id='review-future-evt-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reviewed_rows, 0, "future review must not write an event");
+}
+
+#[tokio::test]
 async fn recall_retire_restore_is_scope_isolated_and_search_scope_filters_retired() {
     let server = start_server(false).await;
     let kid = {

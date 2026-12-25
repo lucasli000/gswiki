@@ -301,12 +301,23 @@ pub(super) async fn memory_review(
                 };
                 let meta = gswiki_engine::ReviewMemoryMeta {
                     event_id: Some(event_id.to_owned()),
-                    occurred_at: Some(
-                        request
-                            .occurred_at
-                            .clone()
-                            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
-                    ),
+                    occurred_at: Some(match request.occurred_at.clone() {
+                        Some(value) => value,
+                        None => {
+                            use rusqlite::OptionalExtension;
+                            store
+                                .connection()
+                                .query_row(
+                                    "SELECT occurred_at FROM canonical_memory_event_log WHERE event_id=?1",
+                                    [event_id],
+                                    |row| row.get::<_, Option<String>>(0),
+                                )
+                                .optional()
+                                .map_err(|error| search_error(EngineError::Sqlite(error)))?
+                                .flatten()
+                                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
+                        }
+                    }),
                     scope: Some(scope.clone()),
                     decision_id: None,
                 };

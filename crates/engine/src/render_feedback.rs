@@ -297,8 +297,15 @@ pub fn record_search_slice_exposed(
             .query_row(
                 "SELECT r.slice_json, r.snapshot_id, d.decision_id, d.chain_json
                  FROM canonical_search_run r
-                 LEFT JOIN canonical_recall_decision d ON d.query_hash = r.query_hash
-                 WHERE r.operation_id = ?1",
+                 LEFT JOIN canonical_recall_decision d
+                   ON d.query_hash = r.query_hash AND d.snapshot_id = r.snapshot_id
+                 WHERE r.operation_id = ?1
+                 ORDER BY CASE WHEN d.decision_id IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM audit_artifacts a
+                     WHERE a.operation_id = r.operation_id AND a.kind = 'fusion_root'
+                       AND a.hash = json_extract(d.fusion_root_json, '$.hash')
+                 ) THEN 0 ELSE 1 END, d.rowid DESC
+                 LIMIT 1",
                 [operation_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -329,17 +336,18 @@ pub fn record_search_slice_exposed(
                 .unwrap_or(0),
         )
         .map_err(|_| EngineError::InvalidData("rank_state_epoch exceeds i64".into()))?;
-        let decision_scope = match chain.get("memory_scope").filter(|value| !value.is_null()) {
-            Some(value) => {
-                let parsed: MemoryScope = serde_json::from_value(value.clone())?;
-                Some(MemoryScope::new(parsed.scope_type, &parsed.scope_id)?)
-            }
-            None => None,
-        };
-        let header_scope_type = decision_scope
-            .as_ref()
-            .map(|scope| scope.scope_type.as_str().to_owned());
-        let header_scope_id = decision_scope.as_ref().map(|scope| scope.scope_id.clone());
+        // header scope 取自本次曝光规范化后的 event_scope，使后续同 scope 的
+        // Opened/Applied 能通过 manifest_scope_matches。global 对应 manifest 的 (None, None)
+        //（manifest_scope_matches 约定 None scope_type 只匹配 request_scope=None）。
+        let (header_scope_type, header_scope_id) =
+            if event_scope.scope_type == MemoryScopeType::Global {
+                (None, None)
+            } else {
+                (
+                    Some(event_scope.scope_type.as_str().to_owned()),
+                    Some(event_scope.scope_id.clone()),
+                )
+            };
 
         let slice: gswiki_domain::KnowledgeSlice = serde_json::from_str(&slice_json)?;
         if slice.operation_id != operation_id || slice.snapshot_id.as_str() != snapshot_id {
@@ -390,13 +398,11 @@ pub fn record_search_slice_exposed(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((existing_decision, existing_epoch, existing_scope_type, existing_scope_id)) =
-            existing_header
-        {
+        if let Some((existing_decision, existing_epoch, _, _)) = existing_header {
+            // unscoped chain 允许在同一 operation 下对不同 scope 多次曝光；manifest header
+            // 保留首次写入的 scope，不覆盖、不因后续 scope 不同而整批失败。
             if existing_decision.as_deref() != Some(decision_id.as_str())
                 || existing_epoch != Some(rank_state_epoch)
-                || existing_scope_type != header_scope_type
-                || existing_scope_id != header_scope_id
             {
                 return Err(EngineError::InvalidData(format!(
                     "render manifest header conflict for operation {operation_id}"

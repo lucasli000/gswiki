@@ -258,6 +258,26 @@ test("review posts to the review endpoint with exact fields and stable replay bo
   }
 });
 
+test("review caches auto-generated occurredAt per eventId for byte-identical replay", async () => {
+  const server = await fakeServer(200, { repetitions: 1 });
+  try {
+    const wiki = new GSWiki("dsh", { url: server.url, token: "tk" });
+    await wiki.review("k1", 4, { eventId: "ev-auto-cache-1" });
+    const firstRaw = server.last().rawBody;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await wiki.review("k1", 4, { eventId: "ev-auto-cache-1" });
+    assert.equal(server.last().rawBody, firstRaw);
+
+    // Explicit occurredAt bypasses cache and is used verbatim every time.
+    await wiki.review("k1", 4, { eventId: "ev-auto-cache-1", occurredAt: "2026-01-01T00:00:00.000Z" });
+    assert.equal(server.last().body.occurred_at, "2026-01-01T00:00:00.000Z");
+    await wiki.review("k1", 4, { eventId: "ev-auto-cache-1", occurredAt: "2026-02-02T00:00:00.000Z" });
+    assert.equal(server.last().body.occurred_at, "2026-02-02T00:00:00.000Z");
+  } finally {
+    await server.close();
+  }
+});
+
 test("exposed/opened/applied send memory.access with fixed action and no absent fields", async () => {
   const server = await fakeServer(200, {
     result: { inserted: 1, duplicate: 0, ignored_unrendered: 0, operation_id: "op-1" },

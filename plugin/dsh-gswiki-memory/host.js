@@ -198,7 +198,7 @@ function loadAllowlist(config) {
 }
 
 /** Send one MSP event. */
-async function sendEvent(config, event, payload, extra = {}) {
+async function sendEvent(config, event, payload, extra = {}, timeoutMs = config.requestTimeoutMs) {
   const token = readOwnerToken(config);
   const headers = { "content-type": "application/json" };
   if (token) headers.authorization = `Bearer ${token}`;
@@ -213,7 +213,7 @@ async function sendEvent(config, event, payload, extra = {}) {
       event,
       payload: payload ?? {},
     }),
-    signal: AbortSignal.timeout(config.requestTimeoutMs),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     const body = await response.text().catch(() => "");
@@ -221,6 +221,20 @@ async function sendEvent(config, event, payload, extra = {}) {
   }
   const body = await response.json().catch(() => ({}));
   return body?.result ?? {};
+}
+
+function isConfirmedExposure(recorded) {
+  const inserted = recorded?.inserted;
+  const duplicate = recorded?.duplicate;
+  return Boolean(
+    recorded &&
+      typeof recorded === "object" &&
+      Number.isInteger(inserted) &&
+      inserted >= 0 &&
+      Number.isInteger(duplicate) &&
+      duplicate >= 0 &&
+      inserted + duplicate > 0,
+  );
 }
 
 /** A readable one-line description of an unknown error value. */
@@ -258,6 +272,75 @@ function apply(ctx, rawConfig = {}) {
   // 只影响 pre-step，session/disposed 与 agent/disposed 对称清理；由 bridge.test.mjs 验证。
   // recent IDs 仍是 FIFO（上限 memoryLimit*3），避免长期排除把相关记忆饿死。
   const injectionSessions = new Map();
+  // [修改内容→影响范围→验证方式] active 曝光失败进入实例级有界队列，后续 pre-step/dispose 短超时补报；
+  // 服务端 exposed 由 operation 派生幂等键（重投计 duplicate），不改注入预算与返回消息。
+  const pendingExposures = new Map();
+  const exposureScopeKey = JSON.stringify(config.inject.memoryScope ?? null);
+  let exposureFlushPromise = null;
+  const enqueueExposure = (item) => {
+    const key = `${exposureScopeKey}:${item.operationId}`;
+    if (pendingExposures.has(key)) return;
+    while (pendingExposures.size >= 64) {
+      const oldestKey = pendingExposures.keys().next().value;
+      const dropped = pendingExposures.get(oldestKey);
+      pendingExposures.delete(oldestKey);
+      log(config, {
+        ev: "exposure-queue-drop",
+        operationId: dropped?.operationId ?? null,
+        reason: "capacity",
+      });
+    }
+    pendingExposures.set(key, item);
+  };
+  const sendExposureItem = (item, timeoutMs) =>
+    sendEvent(
+      config,
+      "memory.access",
+      {
+        action: "exposed",
+        operation_id: item.operationId,
+        decision_id: item.decisionId,
+        rank_state_epoch: item.rankStateEpoch,
+        memory_scope: item.memoryScope ?? undefined,
+        knowledge_ids: item.ids,
+        occurred_at: undefined,
+      },
+      { sessionId: item.sessionId, agentId: item.agentId },
+      timeoutMs,
+    );
+  const flushExposures = () => {
+    if (exposureFlushPromise) return exposureFlushPromise;
+    exposureFlushPromise = (async () => {
+      for (const [key, item] of [...pendingExposures.entries()]) {
+        try {
+          const recorded = await sendExposureItem(
+            item,
+            Math.min(config.requestTimeoutMs, 1000),
+          );
+          if (!isConfirmedExposure(recorded)) throw new Error("unexpected exposure response");
+          if (pendingExposures.get(key) === item) pendingExposures.delete(key);
+          log(config, {
+            ev: "exposure-recorded",
+            mode: "active",
+            operationId: item.operationId,
+            count: recorded.inserted + recorded.duplicate,
+          });
+        } catch (error) {
+          log(config, {
+            ev: "exposure-error",
+            mode: "active",
+            operationId: item.operationId,
+            count: item.ids.length,
+            retry: true,
+            errorName: typeof error?.name === "string" ? error.name : "Error",
+          });
+        }
+      }
+    })().finally(() => {
+      exposureFlushPromise = null;
+    });
+    return exposureFlushPromise;
+  };
   const recentKey = (agent) =>
     agent?.session?.header?.id ?? agent?.id ?? "global";
   const recentCap = Math.max(config.inject.memoryLimit * 3, 3);
@@ -290,6 +373,7 @@ function apply(ctx, rawConfig = {}) {
     try {
       if (downstream?.kind !== "enter" || !Array.isArray(downstream.messages)) return downstream;
       if (step !== 1) return downstream;
+      if (pendingExposures.size > 0) await flushExposures();
       const agentId = agent?.id ?? "global";
       currentTurn.set(agentId, turn);
       const prompt = textOf(messages);
@@ -483,19 +567,9 @@ function apply(ctx, rawConfig = {}) {
             },
             { sessionId: agent?.session?.header?.id, agentId },
           );
-          const inserted = recorded?.inserted;
-          const duplicate = recorded?.duplicate;
-          if (
-            !recorded ||
-            typeof recorded !== "object" ||
-            !Number.isInteger(inserted) ||
-            inserted < 0 ||
-            !Number.isInteger(duplicate) ||
-            duplicate < 0 ||
-            inserted + duplicate === 0
-          ) {
-            throw new Error("unexpected exposure response");
-          }
+          if (!isConfirmedExposure(recorded)) throw new Error("unexpected exposure response");
+          const inserted = recorded.inserted;
+          const duplicate = recorded.duplicate;
           log(config, {
             ev: "exposure-recorded",
             mode: "active",
@@ -503,6 +577,15 @@ function apply(ctx, rawConfig = {}) {
             count: inserted + duplicate,
           });
         } catch (error) {
+          enqueueExposure({
+            operationId: result.operation_id,
+            decisionId: result.decision_id,
+            rankStateEpoch: result.rank_state_epoch,
+            ids: authoritativeRenderedIds,
+            memoryScope: config.inject.memoryScope ?? undefined,
+            sessionId: agent?.session?.header?.id,
+            agentId,
+          });
           log(config, {
             ev: "exposure-error",
             mode: config.mode,
@@ -632,6 +715,7 @@ function apply(ctx, rawConfig = {}) {
   ctx.on("session/disposed", (session) => {
     const sessionId = session?.agent?.session?.header?.id ?? session?.header?.id;
     if (typeof sessionId === "string") injectionSessions.delete(sessionId);
+    if (pendingExposures.size > 0) void flushExposures();
     void settle(session?.agent ?? null, "session-disposed");
   });
 

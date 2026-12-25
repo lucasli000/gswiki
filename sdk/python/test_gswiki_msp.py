@@ -264,6 +264,31 @@ class ErrorMappingTest(unittest.TestCase):
             wiki.send("context.request", {})
         self.assertEqual(ctx.exception.code, "ECONNECT")
 
+    def test_review_caches_auto_occurred_at_for_identical_replay_body(self):
+        import time
+
+        server = FakeServer()
+        self.addCleanup(server.close)
+        wiki = GSWiki("h", url=server.url, token="")
+        wiki.review("k1", 4, event_id="ev-auto-cache-py-1")
+        first_raw = server.last_request["raw_body"]
+        time.sleep(0.01)
+        wiki.review("k1", 4, event_id="ev-auto-cache-py-1")
+        self.assertEqual(server.last_request["raw_body"], first_raw)
+
+        wiki.review(
+            "k1", 4, event_id="ev-auto-cache-py-1", occurred_at="2026-01-01T00:00:00+00:00"
+        )
+        self.assertEqual(
+            server.last_request["body"]["occurred_at"], "2026-01-01T00:00:00+00:00"
+        )
+        wiki.review(
+            "k1", 4, event_id="ev-auto-cache-py-1", occurred_at="2026-02-02T00:00:00+00:00"
+        )
+        self.assertEqual(
+            server.last_request["body"]["occurred_at"], "2026-02-02T00:00:00+00:00"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -522,10 +522,14 @@ impl<'a> SearchService<'a> {
                 (ranker == Ranker::Activation).then(Utc::now),
             )?;
             query_hash = identity.request_hash.clone();
-            let cached = match self.find_chain(&snapshot_id, identity.storage_key())? {
-                Some(chain) if self.chain_is_active(&chain)? => Some(chain),
-                _ => None,
-            };
+            let expected_format = (identity.format_version
+                == Some(GENERATION_CHAIN_FORMAT_VERSION))
+            .then_some(ChainFormat::V4);
+            let cached =
+                match self.find_chain(&snapshot_id, identity.storage_key(), expected_format)? {
+                    Some(chain) if self.chain_is_active(&chain)? => Some(chain),
+                    _ => None,
+                };
             if let Some(chain) = cached {
                 (chain, "snapshot_chain".into(), 0)
             } else {
@@ -1571,22 +1575,34 @@ impl<'a> SearchService<'a> {
             .map_err(Into::into)
     }
 
-    fn find_chain(&self, snapshot: &SnapshotId, storage_key: &str) -> Result<Option<SearchChain>> {
+    fn find_chain(
+        &self,
+        snapshot: &SnapshotId,
+        storage_key: &str,
+        expected_format: Option<ChainFormat>,
+    ) -> Result<Option<SearchChain>> {
         let value = self.store.connection().query_row(
             "SELECT chain_json FROM canonical_search_chain WHERE snapshot_id=?1 AND query_hash=?2",
             params![snapshot.as_str(), storage_key], |row| row.get::<_, String>(0),
         ).optional()?;
-        value
-            .map(|json| {
-                let chain = serde_json::from_str(&json)?;
-                validate_chain_storage_key(&chain, storage_key)?;
-                Ok(chain)
-            })
-            .transpose()
+        let Some(json) = value else {
+            return Ok(None);
+        };
+        let chain: SearchChain = serde_json::from_str(&json)?;
+        if let Some(expected) = expected_format {
+            // v4 fresh 与 v3 的 chain_key 在 G == epoch 时同值；格式不同视为缓存未命中，
+            // 由上层重算并直接返回新算出的链（canonical_search_chain 落库为 INSERT OR IGNORE，
+            // 不会覆盖占用同 storage_key 的旧格式行）。
+            if chain_format(&chain)? != expected {
+                return Ok(None);
+            }
+        }
+        validate_chain_storage_key(&chain, storage_key)?;
+        Ok(Some(chain))
     }
 
     fn load_chain(&self, snapshot: &SnapshotId, query_hash: &ContentHash) -> Result<SearchChain> {
-        self.find_chain(snapshot, query_hash.as_str())?
+        self.find_chain(snapshot, query_hash.as_str(), None)?
             .ok_or_else(|| EngineError::NotFound(format!("retained search chain {snapshot}")))
     }
 

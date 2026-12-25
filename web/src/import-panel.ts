@@ -144,6 +144,7 @@ export function buildDemoJobBody(): { kind: string; params: Record<string, never
 
 const TERMINAL = new Set(['succeeded', 'completed', 'failed', 'cancelled']);
 let pollGeneration = 0;
+let activeDismissImport: (() => void) | null = null;
 
 function docOf(deps: { document?: Document }): Document {
   return deps.document ?? document;
@@ -168,7 +169,7 @@ function openImportDialog(deps: ImportDeps): void {
   }
 }
 
-function closeImportDialog(deps: ImportDeps): void {
+function closeImportDialog(deps: { document?: Document } = {}): void {
   const dialog = docOf(deps).getElementById('import-dialog') as HTMLDialogElement | null;
   if (!dialog) return;
   dialog.classList.add('hidden');
@@ -183,6 +184,16 @@ function closeImportDialog(deps: ImportDeps): void {
   } else {
     dialog.removeAttribute('open');
   }
+}
+
+/** [修改内容→影响范围→验证方式] Esc/遮罩/cancel/关闭按钮共用取消轮询并隐藏弹窗的入口。 */
+export function dismissImportDialog(deps?: ImportDeps): void {
+  if (!deps && activeDismissImport) {
+    activeDismissImport();
+    return;
+  }
+  pollGeneration += 1;
+  closeImportDialog(deps ?? {});
 }
 
 export function mountImportPanel(deps: ImportDeps): void {
@@ -363,6 +374,11 @@ export function mountImportPanel(deps: ImportDeps): void {
     running = false;
     setButtonsDisabled(false);
   };
+  const dismiss = () => {
+    cancelActivePoll();
+    closeImportDialog(deps);
+  };
+  activeDismissImport = dismiss;
   const dialogElement = doc.getElementById('import-dialog');
   if (
     dialogElement &&
@@ -370,14 +386,14 @@ export function mountImportPanel(deps: ImportDeps): void {
     dialogElement.dataset.pollCancelBound !== '1'
   ) {
     dialogElement.dataset.pollCancelBound = '1';
-    dialogElement.addEventListener('cancel', cancelActivePoll);
+    dialogElement.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      dismissImportDialog();
+    });
   }
 
   const closeButton = doc.getElementById('import-close-button') as HTMLButtonElement | null;
-  if (closeButton) closeButton.onclick = () => {
-    cancelActivePoll();
-    closeImportDialog(deps);
-  };
+  if (closeButton) closeButton.onclick = dismiss;
 
   const form = doc.getElementById('import-form') as HTMLFormElement | null;
   if (form) {
