@@ -727,6 +727,16 @@ test('final scene-heading CSS override keeps it clear of the left rail', () => {
   assert.ok(/left:\s*76px/.test(desktopTail), '小屏场景标题应避开左侧小屏 rail(right=63px)');
 });
 
+test('help drawer contains detailed beginner guide with real button labels and readable typography', () => {
+  assert.ok(indexHtml.includes('使用指南 · 新手从零上手'));
+  for (const label of ['0 完全没记住', '5 立刻想起', '载入合成示例', '发布提案', '解析 → 证据 → 索引 → 可检索', '作者与审核者需分离', '列表视图', 'owner.token', '不会物理删除']) {
+    assert.ok(indexHtml.includes(label), `新手指南缺少真实界面说明：${label}`);
+  }
+  assert.ok(!indexHtml.includes('<details'), '指南不使用折叠 details 语法');
+  const css = readFileSync(join(webDir, 'src/styles.css'), 'utf8');
+  assert.ok(css.includes('#help-drawer .beginner-guide {') && css.includes('font-size: 13px; line-height: 1.75'), '指南正文字号需为可读的13px');
+});
+
 test('openDocument shows center document view without hiding left/right columns or changing query', async () => {
   const { state } = stateMod;
   state.query = '阅读时保留查询';

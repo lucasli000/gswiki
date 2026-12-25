@@ -790,3 +790,68 @@ body.no-webgl #canvas, body.no-webgl .scene-tools, body.no-webgl .scene-vignette
 @media (max-width: 900px) {
   #universe .scene-heading { top: 56px; left: 76px; max-width: calc(100vw - 120px); }
 }
+
+/* ── 新手使用指南排版：加宽抽屉、放大正文字号、分卡片清晰阅读 ── */
+#app > #help-drawer.drawer {
+  width: min(760px, calc(100vw - 110px));
+  z-index: 48;
+}
+#help-drawer > header h2 { font-size: 17px; }
+#help-drawer .beginner-guide {
+  font-size: 13px; line-height: 1.75; color: var(--text); padding: 16px 20px 28px;
+}
+#help-drawer .beginner-guide p { margin: 0 0 9px; font-size: 13px; line-height: 1.75; color: var(--text); }
+#help-drawer .guide-welcome {
+  padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--blue) 8%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--blue) 20%, var(--line)); font-size: 13px; line-height: 1.7; margin-bottom: 16px;
+}
+#help-drawer .guide-section {
+  padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--surface-solid); margin-bottom: 14px;
+}
+#help-drawer .guide-section > h3 {
+  display: flex; align-items: center; gap: 9px; margin: 0 0 10px; font-size: 15px; font-weight: 650; color: var(--text);
+}
+#help-drawer .guide-num {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 24px;
+  border-radius: 8px; font-size: 11px; background: color-mix(in srgb, var(--blue) 12%, transparent); color: var(--blue);
+}
+#help-drawer .guide-subhead { font-weight: 600; margin-top: 10px !important; }
+#help-drawer .guide-tips { margin: 8px 0 10px; padding-left: 20px; }
+#help-drawer .guide-tips li { margin-bottom: 6px; font-size: 13px; line-height: 1.7; color: var(--text); }
+#help-drawer .guide-tips b, #help-drawer .guide-steps b { color: var(--text); }
+#help-drawer .guide-table {
+  width: 100%; border-collapse: collapse; margin: 6px 0 8px; font-size: 12.5px; line-height: 1.6;
+}
+#help-drawer .guide-table th, #help-drawer .guide-table td {
+  text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--line);
+}
+#help-drawer .guide-table th { font-weight: 600; color: var(--muted); background: var(--soft); font-size: 12px; }
+#help-drawer .guide-table td:first-child { width: 30%; min-width: 110px; }
+#help-drawer .guide-task-card {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 11px 13px; margin-bottom: 11px;
+}
+#help-drawer .guide-task-card h4 { margin: 0 0 8px; font-size: 13.5px; font-weight: 650; color: var(--text); }
+#help-drawer .guide-steps { margin: 0 0 8px; padding-left: 21px; }
+#help-drawer .guide-steps li { margin-bottom: 5px; font-size: 13px; line-height: 1.7; }
+#help-drawer .guide-small-note {
+  font-size: 12px !important; line-height: 1.7 !important; color: var(--muted) !important; margin-bottom: 4px !important;
+}
+#help-drawer kbd {
+  display: inline-block; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line);
+  background: var(--soft); font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--text);
+}
+#help-drawer code { font-size: 12px; word-break: break-all; }
+#help-drawer .guide-faq {
+  padding: 9px 11px; border-radius: 10px; background: var(--soft); margin-bottom: 8px;
+}
+#help-drawer .guide-faq p { margin: 0 0 4px !important; font-size: 12.5px !important; line-height: 1.7 !important; }
+#help-drawer .guide-faq p:last-child { margin-bottom: 0 !important; color: var(--muted); }
+#help-drawer .guide-safety {
+  padding: 11px 13px; border-radius: 10px; font-size: 12.5px; line-height: 1.7;
+  background: color-mix(in srgb, var(--green, #2f9e6f) 10%, var(--surface)); border: 1px solid var(--line);
+}
+@media (max-width: 900px) {
+  #app > #help-drawer.drawer { left: 10px; right: 10px; top: 10px; bottom: 10px; width: auto; }
+  #help-drawer .beginner-guide { padding: 12px 12px 22px; }
+}
