@@ -40,6 +40,8 @@ fn parses_surface_from_value() {
     // A typo must not silently drop 42 tools; it warns and stays on full.
     assert_eq!(parse_surface(Some("bogus")), McpSurface::Full);
     assert_eq!(McpSurface::Core.as_str(), "core");
+    assert_eq!(parse_surface(Some("agent-native")).as_str(), "agent-native");
+    assert_eq!(parse_surface(Some("bogus")).as_str(), "full");
 }
 
 #[test]
