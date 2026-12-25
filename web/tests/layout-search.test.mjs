@@ -718,6 +718,15 @@ test('ops.ts initial health preload is silent and leaves search input placeholde
   assert.ok(!preloadBlock.includes("element<HTMLInputElement>('search-input').value"), '静默预热不应把默认词写进搜索框');
 });
 
+test('final scene-heading CSS override keeps it clear of the left rail', () => {
+  const css = readFileSync(join(webDir, 'src/styles.css'), 'utf8');
+  const tailRule = css.lastIndexOf('/* 场景标题牌避开左侧 rail');
+  assert.ok(tailRule > css.indexOf('#universe .scene-heading'), '场景标题必须有末尾覆盖规则修正left:14px');
+  const desktopTail = css.slice(tailRule);
+  assert.ok(/left:\s*86px/.test(desktopTail), '桌面场景标题应在 rail(右边缘72px) 右侧');
+  assert.ok(/left:\s*76px/.test(desktopTail), '小屏场景标题应避开左侧小屏 rail(right=63px)');
+});
+
 test('openDocument shows center document view without hiding left/right columns or changing query', async () => {
   const { state } = stateMod;
   state.query = '阅读时保留查询';
