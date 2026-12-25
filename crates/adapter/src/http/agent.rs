@@ -112,13 +112,25 @@ pub(super) async fn agent_organize(
     };
     let policy = organize_policy(request.publish, request.allow_destructive, &principal);
     let limit = request.limit.unwrap_or(5);
-    let summary = service
-        .write(move |store| {
-            gswiki_engine::organize_knowledge(store, chat.as_ref(), &tasks, budget, limit, policy)
-                .map_err(search_error)
-        })
-        .await?;
-    Ok(Json(serde_json::to_value(summary).map_err(internal)?))
+    // [修改内容→影响范围→验证方式] 整理改用独立非独占 Store 连接在 spawn_blocking 执行，
+    // 远端 LLM 等待期间不再持有 pool.writer() 全局写锁；仅限 HTTP organize 路径，由并发写测试覆盖。
+    let data_root = service.root();
+    let summary = tokio::task::spawn_blocking(move || {
+        let mut store = Store::open(data_root).map_err(search_error)?;
+        let summary = gswiki_engine::organize_knowledge(
+            &mut store,
+            chat.as_ref(),
+            &tasks,
+            budget,
+            limit,
+            policy,
+        )
+        .map_err(search_error)?;
+        serde_json::to_value(&summary).map_err(internal)
+    })
+    .await
+    .map_err(|error| internal(format!("blocking worker failed: {error}")))??;
+    Ok(Json(summary))
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,5 +341,156 @@ mod tests {
 
         assert!(policy.publish);
         assert_eq!(policy.reviewer.as_deref(), Some("remote:organizer"));
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn agent_organize_does_not_hold_global_writer_mutex_during_llm_calls() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        {
+            let mut store = service.pool.writer();
+            for (index, name) in [
+                "Quantum Ledger Shared",
+                "Quantum Ledger Shared",
+                "Quantum Ledger Shared",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                gswiki_engine::CanonicalEngine::new(&mut store)
+                    .publish(
+                        KnowledgeId::new(),
+                        gswiki_domain::CanonicalPayload::Concept {
+                            name: name.into(),
+                            aliases: vec![],
+                            summary: "quantum ledger settlement shared retrieval token".into(),
+                        },
+                        None,
+                        CommandControl::new(
+                            "organize-lock-test",
+                            "seed relation fixture",
+                            &format!("organize-lock-seed-{index}"),
+                        ),
+                    )
+                    .unwrap();
+            }
+            gswiki_engine::SearchService::new(&mut store)
+                .ensure_index()
+                .unwrap();
+        }
+
+        use futures_util::FutureExt;
+
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let mock_notify = notify.clone();
+            let mock_app = axum::Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let notify = mock_notify.clone();
+                    async move {
+                        notify.notify_one();
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        Json(json!({
+                            "choices": [{"message": {"content": "{\"relations\":[]}"}}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                        }))
+                    }
+                }),
+            );
+            let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_addr = mock_listener.local_addr().unwrap();
+            let mock_handle = tokio::spawn(async move {
+                axum::serve(mock_listener, mock_app).await.unwrap();
+            });
+
+            let mut config = gswiki_engine::model::ModelConfig::default();
+            config.llm.provider = "openai".into();
+            config.llm.base_url = format!("http://{mock_addr}");
+            config.llm.model = "mock-chat".into();
+            config.llm.timeout_ms = 15_000;
+            let model_root = service.root();
+            let registry = tokio::task::spawn_blocking(move || {
+                gswiki_engine::model::ModelRegistry::build(config, &model_root)
+            })
+            .await
+            .unwrap();
+            *service.models.write().unwrap() = Arc::new(registry);
+
+            let app = service.clone().router();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_addr = listener.local_addr().unwrap();
+            let api_handle = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+
+            let client = reqwest::Client::new();
+            let owner_token = service.owner_token().unwrap();
+            let organize_client = client.clone();
+            let organize_token = owner_token.clone();
+            let organize_handle = tokio::spawn(async move {
+                organize_client
+                    .post(format!("http://{api_addr}/api/v1/agent/organize"))
+                    .bearer_auth(organize_token)
+                    .json(&json!({
+                        "tasks": ["relations"],
+                        "limit": 1,
+                        "max_calls": 1,
+                        "max_seconds": 30
+                    }))
+                    .send()
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(20), notify.notified())
+                .await
+                .expect("mock LLM never received a chat completion request from organize");
+
+            let started = Instant::now();
+            let capture_result = tokio::time::timeout(
+                Duration::from_millis(1500),
+                client
+                    .post(format!("http://{api_addr}/api/v1/memory/capture"))
+                    .bearer_auth(&owner_token)
+                    .json(&json!({
+                        "content": "concurrent write while organize is waiting on remote LLM",
+                        "kind": "fact",
+                        "subject": "organize-lock-probe"
+                    }))
+                    .send(),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            let capture_response = capture_result.unwrap_or_else(|_| {
+                panic!(
+                    "memory capture blocked for {elapsed:?} (>1500ms) while organize waited on LLM: global writer mutex was held"
+                )
+            });
+            assert_eq!(capture_response.unwrap().status(), StatusCode::OK);
+            let organize_response = organize_handle.await.unwrap().unwrap();
+            assert_eq!(organize_response.status(), StatusCode::OK);
+            println!("concurrent memory capture completed in {elapsed:?}");
+
+            api_handle.abort();
+            mock_handle.abort();
+        })
+        .catch_unwind()
+        .await;
+
+        tokio::task::spawn_blocking(move || drop(service))
+            .await
+            .unwrap();
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

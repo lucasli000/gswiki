@@ -129,14 +129,19 @@ pub struct RunSummary {
 }
 
 /// One prepared unit of work handed to the model.
+#[derive(Debug)]
 struct WorkItem {
     /// Human-readable label, used for step records and diagnostics.
     label: String,
     prompt: String,
-    /// Objects the model may reference, for post-validation.
+    /// Objects the model may reference, for post-validation. For summaries the
+    /// first entry is the target `knowledge_id`.
     allowed_ids: Vec<String>,
-    /// Evidence ids that actually exist, for post-validation.
+    /// Evidence ids that actually exist, for post-validation. For summaries,
+    /// real evidence ids linked to the target knowledge object.
     allowed_evidence: Vec<String>,
+    /// Target canonical object for summary proposals (None for other tasks).
+    target_knowledge_id: Option<String>,
 }
 
 /// Run one agent task.
@@ -470,6 +475,7 @@ fn prepare_relation_items(store: &mut Store, limit: u32) -> Result<Vec<WorkItem>
             prompt,
             allowed_ids,
             allowed_evidence,
+            target_knowledge_id: None,
         });
     }
     Ok(items)
@@ -478,6 +484,10 @@ fn prepare_relation_items(store: &mut Store, limit: u32) -> Result<Vec<WorkItem>
 /// Seed queries: object titles with the most chainable relations, which are the
 /// places where a semantic relation is most likely to matter.
 fn relation_seed_queries(store: &Store, limit: usize) -> Result<Vec<String>> {
+    // [修改内容→影响范围→验证方式] Rotate a bounded deterministic pool of 2000
+    // seeds by relations run count instead of repeating the top N every run;
+    // run() inserts the current run row before prepare_items, so runs_done
+    // already includes this run (run 1 has runs_done=1 -> page 1 offset 0).
     let mut statement = store.connection().prepare(
         "SELECT COALESCE(
                     json_extract(kr.payload_json,'$.value.name'),
@@ -490,9 +500,9 @@ fn relation_seed_queries(store: &Store, limit: usize) -> Result<Vec<String>> {
              SELECT COUNT(*) FROM canonical_relation_dim d
              WHERE d.subject_id = ko.knowledge_id AND d.chainable=1
          ) DESC, ko.knowledge_id
-         LIMIT ?1",
+         LIMIT 2000",
     )?;
-    let rows = statement.query_map([limit as i64], |row| row.get::<_, Option<String>>(0))?;
+    let rows = statement.query_map([], |row| row.get::<_, Option<String>>(0))?;
     let mut seeds = Vec::new();
     for row in rows {
         if let Some(seed) = row? {
@@ -501,50 +511,103 @@ fn relation_seed_queries(store: &Store, limit: usize) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(seeds)
+    let pool_len = seeds.len();
+    if limit == 0 || pool_len <= limit {
+        return Ok(seeds);
+    }
+    let runs_done: i64 = store.connection().query_row(
+        "SELECT COUNT(*) FROM canonical_agent_run WHERE task='relations'",
+        [],
+        |row| row.get(0),
+    )?;
+    let completed_runs = runs_done.max(1) as usize - 1;
+    let offset = (completed_runs * limit) % pool_len;
+    Ok(seeds
+        .iter()
+        .cycle()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect())
 }
 
-/// Summaries: documents whose projection has no summary.
+/// Summaries: active concept/topic objects whose canonical summary field is
+/// empty, with linked evidence and outside the 7-day proposal cooldown.
 fn prepare_summary_items(store: &mut Store, limit: u32) -> Result<Vec<WorkItem>> {
+    // [修改内容→影响范围→验证方式] Select canonical objects (Concept.summary,
+    // Topic.description — matching workshop::canonical_summary) with linked
+    // evidence and 7-day cooldown exclusion so applied summaries self-clear;
+    // verified by summary_candidates_self_clear_and_have_linked_evidence.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
     let mut statement = store.connection().prepare(
-        "SELECT d.document_id, d.title, d.source_path FROM canonical_document d
-         WHERE TRIM(COALESCE(d.summary,'')) = ''
+        "SELECT ko.knowledge_id, ko.kind,
+                COALESCE(json_extract(kr.payload_json,'$.value.name'),'') AS name
+         FROM knowledge_object ko
+         JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+         WHERE ko.state='active' AND ko.kind IN ('concept','topic')
+           AND (
+               (ko.kind='concept' AND TRIM(COALESCE(json_extract(kr.payload_json,'$.value.summary'),'')) = '')
+               OR (ko.kind='topic' AND TRIM(COALESCE(json_extract(kr.payload_json,'$.value.description'),'')) = '')
+           )
+           AND EXISTS (
+               SELECT 1 FROM canonical_evidence_link cel
+               JOIN canonical_evidence ce ON ce.evidence_id = cel.evidence_id
+               WHERE cel.subject_id = ko.knowledge_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM canonical_workshop_proposal p
+               WHERE p.kind='summary'
+                 AND p.created_at >= ?2
+                 AND json_extract(p.payload_json,'$.knowledge_id') = ko.knowledge_id
+           )
+         ORDER BY ko.created_at ASC, ko.knowledge_id ASC
          LIMIT ?1",
     )?;
-    let rows = statement.query_map([limit.max(1) as i64], |row| {
+    let rows = statement.query_map(params![limit.max(1) as i64, cutoff], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(2)?,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (document_id, title, _source) = row?;
-        let mut sections = store.connection().prepare(
-            "SELECT heading, content FROM canonical_document_section
-             WHERE document_id=?1 ORDER BY section_index LIMIT 8",
+        let (knowledge_id, kind, name) = row?;
+        let mut evidence_stmt = store.connection().prepare(
+            "SELECT DISTINCT cel.evidence_id, ce.excerpt
+             FROM canonical_evidence_link cel
+             JOIN canonical_evidence ce ON ce.evidence_id = cel.evidence_id
+             WHERE cel.subject_id=?1
+             ORDER BY cel.evidence_id LIMIT 20",
         )?;
-        let section_rows = sections.query_map([&document_id], |row| {
+        let evidence_rows = evidence_stmt.query_map([&knowledge_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        let mut prompt = format!("文档标题：{title}\n\n章节片段：\n");
-        for section in section_rows {
-            let (heading, content) = section?;
+        let mut allowed_evidence = Vec::new();
+        let mut prompt = format!(
+            "请为以下知识对象撰写一段 30–200 字的中文摘要，概括其核心含义与关键要点。\n\
+             对象 id：{knowledge_id}\n类型（kind）：{kind}\n名称：{name}\n可用 evidence_ids：\n"
+        );
+        for evidence in evidence_rows {
+            let (evidence_id, excerpt) = evidence?;
             prompt.push_str(&format!(
-                "## {}\n{}\n\n",
-                heading,
-                content.chars().take(300).collect::<String>()
+                "- id={evidence_id} excerpt={}\n",
+                excerpt.chars().take(300).collect::<String>()
             ));
+            allowed_evidence.push(evidence_id);
         }
-        if prompt.chars().count() < 80 {
+        if allowed_evidence.is_empty() {
             continue;
         }
+        prompt.push_str(
+            "\n只依据上述对象信息撰写摘要，输出严格 JSON：{\"summary\":\"...\"}，不要输出其他文字。",
+        );
         items.push(WorkItem {
-            label: format!("summaries:{document_id}"),
+            label: format!("summaries:{knowledge_id}"),
             prompt,
-            allowed_ids: vec![document_id],
-            allowed_evidence: Vec::new(),
+            allowed_ids: vec![knowledge_id.clone()],
+            allowed_evidence,
+            target_knowledge_id: Some(knowledge_id),
         });
     }
     Ok(items)
@@ -599,6 +662,7 @@ fn prepare_duplicate_items(store: &mut Store, limit: u32) -> Result<Vec<WorkItem
             prompt,
             allowed_ids,
             allowed_evidence: Vec::new(),
+            target_knowledge_id: None,
         });
     }
     Ok(items)
@@ -745,27 +809,35 @@ fn record_proposal(
             Ok(ProposalOutcome::from_batch(&outcome))
         }
         AgentTask::Summaries => {
+            // [修改内容→影响范围→验证方式] Use the engine-selected target
+            // knowledge_id and its linked allowed_evidence directly (never the
+            // model's invented evidence ids) so validate_summary's target,
+            // revision and evidence-link gates pass; covered by the self-clear test.
             let Some(summary) = json.get("summary").and_then(|value| value.as_str()) else {
                 return Ok(ProposalOutcome::default());
             };
             let summary = summary.trim();
-            if summary.chars().count() < 10 {
+            if summary.chars().count() < 8 {
                 return Ok(ProposalOutcome::default());
             }
-            // Attach to the document topic so the proposal has a canonical target.
-            let Some((knowledge_id, revision_id)) = document_topic(store, &item.allowed_ids[0])?
-            else {
+            let Some(target) = item.target_knowledge_id.as_deref() else {
                 return Ok(ProposalOutcome::default());
             };
-            let evidence_id = match first_evidence_for(store, knowledge_id.as_str())? {
-                Some(evidence) => evidence,
-                // Document topics are derived and carry no evidence of their own;
-                // the source evidence lives on the section claims.
-                None => match document_evidence(store, &item.allowed_ids[0])? {
-                    Some(evidence) => evidence,
-                    None => return Ok(ProposalOutcome::default()),
-                },
+            let Ok(knowledge_id) = gswiki_domain::KnowledgeId::from_value(target.to_owned()) else {
+                return Ok(ProposalOutcome::default());
             };
+            let Some(revision_id) = head_revision(store, target)? else {
+                return Ok(ProposalOutcome::default());
+            };
+            let evidence_ids: Vec<gswiki_domain::EvidenceId> = item
+                .allowed_evidence
+                .iter()
+                .take(20)
+                .filter_map(|id| gswiki_domain::EvidenceId::from_value(id.clone()).ok())
+                .collect();
+            if evidence_ids.is_empty() {
+                return Ok(ProposalOutcome::default());
+            }
             let mut service = crate::workshop::WorkshopService::new(store);
             let outcome = service.propose(crate::workshop::ProposalBatchInput {
                 model: model.to_owned(),
@@ -775,10 +847,10 @@ fn record_proposal(
                 summaries: vec![crate::workshop::SummaryProposal {
                     knowledge_id,
                     expected_revision: revision_id,
-                    summary: summary.chars().take(400).collect(),
-                    rationale: "agent-generated summary from document sections".into(),
+                    summary: summary.chars().take(500).collect(),
+                    rationale: "agent-generated summary from linked object evidence".into(),
                     confidence: 0.6,
-                    evidence_ids: vec![evidence_id],
+                    evidence_ids,
                 }],
             })?;
             Ok(ProposalOutcome::from_batch(&outcome))
@@ -834,44 +906,6 @@ fn record_proposal(
     }
 }
 
-fn document_topic(
-    store: &Store,
-    document_id: &str,
-) -> Result<Option<(gswiki_domain::KnowledgeId, gswiki_domain::RevisionId)>> {
-    let title: Option<String> = store
-        .connection()
-        .query_row(
-            "SELECT title FROM canonical_document WHERE document_id=?1",
-            [document_id],
-            |row| row.get(0),
-        )
-        .ok();
-    let Some(title) = title else {
-        return Ok(None);
-    };
-    let row = store
-        .connection()
-        .query_row(
-            "SELECT ko.knowledge_id, ko.head_revision
-             FROM knowledge_object ko
-             JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-             WHERE ko.state='active' AND ko.kind='topic'
-               AND json_extract(kr.payload_json,'$.value.name') = ?1
-             LIMIT 1",
-            [&title],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .ok();
-    match row {
-        Some((knowledge_id, revision_id)) => Ok(Some((
-            gswiki_domain::KnowledgeId::from_value(knowledge_id)
-                .map_err(EngineError::InvalidData)?,
-            gswiki_domain::RevisionId::from_value(revision_id).map_err(EngineError::InvalidData)?,
-        ))),
-        None => Ok(None),
-    }
-}
-
 fn head_revision(store: &Store, knowledge_id: &str) -> Result<Option<gswiki_domain::RevisionId>> {
     let revision: Option<String> = store
         .connection()
@@ -884,30 +918,6 @@ fn head_revision(store: &Store, knowledge_id: &str) -> Result<Option<gswiki_doma
     match revision {
         Some(value) => Ok(Some(
             gswiki_domain::RevisionId::from_value(value).map_err(EngineError::InvalidData)?,
-        )),
-        None => Ok(None),
-    }
-}
-
-/// Evidence attached to any claim inside a document.
-fn document_evidence(
-    store: &Store,
-    document_id: &str,
-) -> Result<Option<gswiki_domain::EvidenceId>> {
-    let evidence: Option<String> = store
-        .connection()
-        .query_row(
-            "SELECT el.evidence_id
-             FROM canonical_document_section s
-             JOIN canonical_evidence_link el ON el.subject_id = s.knowledge_id
-             WHERE s.document_id = ?1 LIMIT 1",
-            [document_id],
-            |row| row.get(0),
-        )
-        .ok();
-    match evidence {
-        Some(value) => Ok(Some(
-            gswiki_domain::EvidenceId::from_value(value).map_err(EngineError::InvalidData)?,
         )),
         None => Ok(None),
     }
@@ -1155,6 +1165,227 @@ mod tests {
         let summary = organize(&mut store, &NoChat, &[], TaskBudget::default(), 5, policy).unwrap();
 
         assert!(summary.publishing);
+    }
+
+    fn seed_concept(
+        store: &mut Store,
+        name: &str,
+        summary: &str,
+        with_evidence: bool,
+    ) -> gswiki_domain::KnowledgeId {
+        use gswiki_domain::{
+            CanonicalPayload, EvidenceId, KnowledgeId, SourceId, SourceRevisionId,
+        };
+        let id = KnowledgeId::new();
+        let revision = crate::CanonicalEngine::new(store)
+            .publish(
+                id.clone(),
+                CanonicalPayload::Concept {
+                    name: name.into(),
+                    aliases: vec![],
+                    summary: summary.into(),
+                },
+                None,
+                crate::CommandControl::new(
+                    "fixture",
+                    id.as_str(),
+                    &format!("seed-concept-{}", id.as_str()),
+                ),
+            )
+            .unwrap()
+            .head_revisions[0]
+            .revision_id
+            .clone();
+        if with_evidence {
+            let evidence = EvidenceId::new();
+            let source = SourceId::new();
+            let source_revision = SourceRevisionId::new();
+            let evidence_service = crate::EvidenceService::new(store);
+            evidence_service
+                .register_source(&source, "test", &format!("src-{}", id.as_str()))
+                .unwrap();
+            evidence_service
+                .register_source_revision(
+                    &source_revision,
+                    &source,
+                    Some("1"),
+                    "hash",
+                    "2026-01-01T00:00:00Z",
+                )
+                .unwrap();
+            evidence_service
+                .register_evidence(&crate::RegisterEvidenceInput {
+                    evidence_id: &evidence,
+                    source_revision_id: &source_revision,
+                    locator: "paragraph 1",
+                    excerpt: "Object evidence excerpt describing the concept in detail",
+                    content_hash: "excerpt-hash",
+                    subject_id: &id,
+                    subject_revision: &revision,
+                    effect: "supports",
+                })
+                .unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn summary_candidates_self_clear_and_have_linked_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let c1 = seed_concept(&mut store, "概念甲", "", true);
+        let c2 = seed_concept(&mut store, "概念乙", "", true);
+        let c3 = seed_concept(&mut store, "概念丙", "已有的摘要内容不需要再补写", true);
+        let c4 = seed_concept(&mut store, "概念丁无证据", "", false);
+
+        let items = prepare_summary_items(&mut store, 10).unwrap();
+        assert_eq!(items.len(), 2, "only c1 and c2 qualify, got {items:?}");
+        let mut target_ids: Vec<&str> = items
+            .iter()
+            .map(|item| item.allowed_ids[0].as_str())
+            .collect();
+        target_ids.sort_unstable();
+        let mut expected = [c1.as_str().to_owned(), c2.as_str().to_owned()];
+        expected.sort_unstable();
+        assert_eq!(target_ids, expected);
+        assert!(items.iter().all(|item| !item.allowed_evidence.is_empty()));
+        assert!(items
+            .iter()
+            .all(|item| !item.allowed_ids.contains(&c3.as_str().to_owned())
+                && !item.allowed_ids.contains(&c4.as_str().to_owned())));
+
+        // Generate a proposal for the first item via the real record_proposal path.
+        let first_target = target_ids[0].to_owned();
+        let item = items
+            .iter()
+            .find(|item| item.allowed_ids[0] == first_target)
+            .unwrap();
+        let summary_text = "这是为概念甲撰写的中文摘要，覆盖定义、边界条件与主要用途。";
+        let outcome = record_proposal(
+            &mut store,
+            AgentTask::Summaries,
+            "test-model",
+            item,
+            &serde_json::json!({"summary": summary_text}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.accepted, 1,
+            "summary must pass quality gate: {outcome:?}"
+        );
+
+        // Cooldown: a recent proposed summary proposal excludes the same target,
+        // while the untouched candidate is still selected.
+        let during_cooldown = prepare_summary_items(&mut store, 10).unwrap();
+        assert_eq!(during_cooldown.len(), 1, "proposed target must cool down");
+        assert_ne!(during_cooldown[0].allowed_ids[0], first_target);
+
+        // Apply with a reviewer different from author 'agent'.
+        let proposal = crate::WorkshopService::new(&mut store)
+            .list(
+                Some(crate::ProposalStatus::Proposed),
+                Some(crate::WorkshopKind::Summary),
+                10,
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let applied = crate::WorkshopService::new(&mut store)
+            .apply_reviewed(&proposal.proposal_id, true, "human-reviewer")
+            .unwrap();
+        assert_eq!(applied.status, crate::ProposalStatus::Applied);
+
+        // Age out BOTH cooldown records (>7 days) so only self-clearing (non-empty
+        // canonical summary) can keep the applied object out of the next batch.
+        let old = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+        store
+            .connection()
+            .execute(
+                "UPDATE canonical_workshop_proposal SET created_at=?1",
+                [&old],
+            )
+            .unwrap();
+        let after_apply = prepare_summary_items(&mut store, 10).unwrap();
+        assert_eq!(
+            after_apply.len(),
+            1,
+            "applied target self-clears via summary field"
+        );
+        assert_ne!(after_apply[0].allowed_ids[0], first_target);
+    }
+
+    #[test]
+    fn relation_seed_queries_rotate_across_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        for name in ["种子甲", "种子乙", "种子丙", "种子丁", "种子戊", "种子己"] {
+            seed_concept(&mut store, name, "已有摘要", false);
+        }
+        let sorted_seeds: Vec<String> = {
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT json_extract(kr.payload_json,'$.value.name')
+                     FROM knowledge_object ko
+                     JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+                     WHERE ko.state='active' AND ko.kind='concept'
+                     ORDER BY ko.knowledge_id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<String>, _>>()
+                .unwrap()
+        };
+        assert_eq!(sorted_seeds.len(), 6);
+
+        // Mirror run(): insert the current canonical_agent_run row BEFORE prepare.
+        let run_page = |limit: usize| -> Vec<String> {
+            let run_id = format!("run_fixture_{}", uuid_simple());
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO canonical_agent_run(
+                        run_id, task, state, budget_calls, budget_tokens, calls_used,
+                        tokens_used, proposals_created, proposals_rejected, started_at
+                     ) VALUES (?1,'relations','running',40,400000,0,0,0,0,?2)",
+                    rusqlite::params![run_id, chrono::Utc::now().to_rfc3339()],
+                )
+                .unwrap();
+            relation_seed_queries(&store, limit).unwrap()
+        };
+
+        let page1 = run_page(4);
+        let page2 = run_page(4);
+        assert_ne!(page1, page2, "second run must not repeat the first page");
+        assert_eq!(page1, sorted_seeds[0..4].to_vec());
+        // Pool has 6 items; page 2 starts at index 4 and wraps around to 0,1.
+        assert_eq!(
+            page2,
+            vec![
+                sorted_seeds[4].clone(),
+                sorted_seeds[5].clone(),
+                sorted_seeds[0].clone(),
+                sorted_seeds[1].clone(),
+            ]
+        );
+        // Walk further until wrap-around cycle returns to page 1 (offsets 2, 0).
+        let page3 = run_page(4);
+        let page4 = run_page(4);
+        assert_eq!(page3, sorted_seeds[2..6].to_vec());
+        assert_eq!(
+            page4, page1,
+            "after one full rotation cycle seeds return to page 1"
+        );
+    }
+
+    fn uuid_simple() -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(
+            format!("{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)).as_bytes(),
+        ))[..16]
+            .to_owned()
     }
 
     #[test]
