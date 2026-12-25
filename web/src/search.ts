@@ -209,10 +209,20 @@ export function renderResults() {
 export function filteredScene(): SceneData {
   if (state.kind === 'all') return state.scene;
   const visible = new Set(state.items.filter((item) => item.kind === state.kind).map((item) => item.knowledge_id));
+  const endpointsVisible = (edge: SceneData['edges'][number]) => {
+    if (edge.from_id && edge.to_id) return visible.has(edge.from_id) && visible.has(edge.to_id);
+    const participants = edge.participants ?? [];
+    const subject = participants.find((p) => p.role === 'subject')?.knowledge_id;
+    const object = participants.find((p) => p.role === 'object')?.knowledge_id;
+    const ids = subject && object ? [subject, object] : participants.map((p) => p.knowledge_id);
+    return ids.length > 0 && ids.every((id) => visible.has(id));
+  };
   return {
     ...state.scene,
     splats: state.scene.splats.filter((splat) => visible.has(splat.knowledge_id)),
-    edges: state.scene.edges.filter((edge) => visible.has(edge.relation_id)),
+    edges: state.kind === 'relation'
+      ? state.scene.edges.filter((edge) => visible.has(edge.relation_id) || endpointsVisible(edge))
+      : state.scene.edges.filter(endpointsVisible),
   };
 }
 

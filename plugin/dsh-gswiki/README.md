@@ -59,7 +59,7 @@ cd plugin/dsh-gswiki && ./install.sh
 - 多个 Harness 共享同一个本地服务，通过 HTTP `/api/v1/*` 或 MCP `/api/v1/mcp` 访问；不要各自直接打开 SQLite 做写操作。
 - 迁移旧记忆宫殿请使用 CLI `gswiki import-legacy`，不要直接修改 `~/.dsh/memory/memory.db`。
 
-其他 harness 的接入方式见仓库 `docs/harness-integration.md`，或用 `scripts/harness-mcp.sh` 生成配置。
+其他 harness 的接入方式见 [MSP 接入协议](../../docs/MSP.md) 与 [跨 Harness 反馈与曝光约定](../../docs/HARNESS_FEEDBACK.md)，或用 [scripts/harness-mcp.sh](../../scripts/harness-mcp.sh) 生成配置。
 
 ## 端口与冲突
 

@@ -9,7 +9,7 @@
     ".": "./host.js",
     "./package.json": "./package.json"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "test": "node --test test/bridge.test.mjs"
   }

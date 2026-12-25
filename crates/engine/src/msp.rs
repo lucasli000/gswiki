@@ -288,18 +288,30 @@ impl EventResult {
     }
 }
 
-/// 处理一条事件。
+/// 处理一条事件（无向量兼容入口）。
+///
+/// 保留旧签名以兼容既有调用方：`context.request` 不走向量检索。
+/// 已配置 Embedder 的通用入口应调用 [`handle_with_embedder`]。
+pub fn handle(store: &mut Store, envelope: &Envelope) -> Result<EventResult> {
+    handle_with_embedder(store, envelope, None)
+}
+
+/// 处理一条事件，并可向 `context.request` 传入向量 Embedder。
 ///
 /// 这是协议的唯一执行点：所有 Harness 的所有行为最终都收敛到这里，
 /// 因此"学习闭环是否真的闭合"只需要在一个地方验证。
-pub fn handle(store: &mut Store, envelope: &Envelope) -> Result<EventResult> {
+pub fn handle_with_embedder(
+    store: &mut Store,
+    envelope: &Envelope,
+    embedder: Option<&dyn crate::model::Embedder>,
+) -> Result<EventResult> {
     let start = std::time::Instant::now();
     let kind = envelope
         .validate()
         .map_err(|error| crate::EngineError::InvalidData(error.message))?;
 
     let mut result = match kind {
-        EventKind::ContextRequest => handle_context_with_embedder(store, envelope, None)?,
+        EventKind::ContextRequest => handle_context_with_embedder(store, envelope, embedder)?,
         EventKind::MemoryAccess => handle_memory_access(store, envelope)?,
         EventKind::SignalSuccess => handle_signal(store, envelope, LearnSignal::Success)?,
         EventKind::SignalFailure => handle_signal(store, envelope, LearnSignal::Failure)?,
@@ -335,7 +347,7 @@ fn handle_memory_access(store: &mut Store, envelope: &Envelope) -> Result<EventR
         _ => {
             return Err(crate::EngineError::InvalidData(
                 "memory.access requires payload.action in exposed/opened/applied".into(),
-            ))
+            ));
         }
     };
     let operation_id = payload

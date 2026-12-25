@@ -761,3 +761,72 @@ test('openDocument shows center document view without hiding left/right columns 
   assert.equal(document.getElementById('left-tab-search').classList.contains('hidden'), false);
   assert.equal(state.query, '阅读时保留查询');
 });
+
+test('filteredScene keeps edges whose endpoints are visible when filtering by concept kind', () => {
+  const { state } = stateMod;
+  state.items = [item('c1'), item('c2'), item('t1', { kind: 'topic' })];
+  state.scene.splats = ['c1', 'c2', 't1'].map((knowledge_id) => ({ knowledge_id }));
+  const directEdge = {
+    relation_id: 'rel-not-in-items',
+    predicate: 'related',
+    from_id: 'c1',
+    to_id: 'c2',
+    participants: [{ role: 'subject', knowledge_id: 'c1' }, { role: 'object', knowledge_id: 'c2' }],
+  };
+  const crossKindEdge = {
+    relation_id: 'rel-cross-kind',
+    predicate: 'related',
+    from_id: 'c1',
+    to_id: 't1',
+    participants: [{ role: 'subject', knowledge_id: 'c1' }, { role: 'object', knowledge_id: 't1' }],
+  };
+  state.scene.edges = [directEdge, crossKindEdge];
+  state.kind = 'concept';
+
+  const scene = searchMod.filteredScene();
+  assert.deepEqual(scene.splats.map((splat) => splat.knowledge_id), ['c1', 'c2']);
+  assert.deepEqual(scene.edges.map((edge) => edge.relation_id), ['rel-not-in-items']);
+});
+
+test('filteredScene falls back to participants endpoints and supports all/relation modes', () => {
+  const { state } = stateMod;
+  state.items = [
+    item('c1'),
+    item('c2'),
+    item('t1', { kind: 'topic' }),
+    item('rel-participant', { kind: 'relation' }),
+  ];
+  state.scene.splats = ['c1', 'c2', 't1'].map((knowledge_id) => ({ knowledge_id }));
+  const participantEdge = {
+    relation_id: 'rel-participant',
+    predicate: 'related',
+    participants: [{ role: 'subject', knowledge_id: 'c1' }, { role: 'object', knowledge_id: 'c2' }],
+  };
+  const crossKindParticipantEdge = {
+    relation_id: 'rel-participant-cross',
+    predicate: 'related',
+    participants: [{ role: 'subject', knowledge_id: 'c1' }, { role: 'object', knowledge_id: 't1' }],
+  };
+  state.scene.edges = [participantEdge, crossKindParticipantEdge];
+
+  state.kind = 'concept';
+  assert.deepEqual(
+    searchMod.filteredScene().edges.map((edge) => edge.relation_id),
+    ['rel-participant'],
+    'from_id/to_id 缺省时 participant 两端均可见的关系边应保留',
+  );
+
+  state.kind = 'all';
+  assert.equal(searchMod.filteredScene(), state.scene, 'kind=all 原样返回 scene');
+
+  state.kind = 'relation';
+  state.scene.edges = [
+    participantEdge,
+    { ...participantEdge, relation_id: 'rel-other', from_id: 'c1', to_id: 'c2' },
+  ];
+  assert.deepEqual(
+    searchMod.filteredScene().edges.map((edge) => edge.relation_id),
+    ['rel-participant'],
+    'kind=relation 按可见关系项的 relation_id 匹配保留',
+  );
+});

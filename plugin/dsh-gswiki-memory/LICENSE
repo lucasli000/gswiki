@@ -1,0 +1,39 @@
+MIT License with Non-Commercial Restriction
+(Custom MIT Non-Commercial license — not an OSI-approved open source license)
+
+Copyright (c) 2026 GS Wiki contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, and distribute copies of the Software for non-commercial
+purposes only, subject to all of the following conditions:
+
+1. Non-Commercial Restriction. Commercial use of the Software is prohibited
+without the prior express written permission of the copyright holders.
+"Commercial use" includes, without limitation:
+   (a) selling, charging a fee for, or commercially licensing copies of the Software;
+   (b) incorporating or using the Software in or for any commercial product,
+       service, or offering (including hosted, SaaS, subscription-based, or
+       advertising-supported services);
+   (c) internal business operations intended to generate commercial revenue,
+       reduce commercial operating costs, or provide a commercial advantage;
+   (d) commercial sublicensing, commercial redistribution for compensation, or
+       offering paid support or paid deployment services whose primary value is
+       the Software itself.
+Permitted non-commercial uses include personal study, non-commercial academic
+research, and non-profit experimentation not tied to a commercial project.
+
+2. The above copyright notice, this permission notice, and this Non-Commercial
+Restriction notice shall be included in all copies or substantial portions of
+the Software.
+
+3. No trademark or branding rights are granted beyond what is strictly necessary
+to reproduce the copyright notice as required by this license.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

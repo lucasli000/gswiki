@@ -18,10 +18,10 @@ Derived search, vector, and visualization data can be rebuilt from Canonical obj
 
 ## Quick start
 
-Requirements: a recent stable Rust toolchain and Node.js 20 or newer.
+Requirements: a recent stable Rust toolchain and Node.js 22.6 or newer (Node.js 24 recommended for the TypeScript strip-types SDK tests).
 
 ```bash
-git clone YOUR_REPOSITORY_URL gswiki
+git clone https://github.com/lucasli000/gswiki.git gswiki
 cd gswiki
 cargo build -p gswiki --release
 cd web && npm ci && npm run build && cd ..
@@ -57,4 +57,6 @@ The CI script also builds the web shell, exercises plugin and connector contract
 
 ## License
 
-MIT. See `LICENSE`.
+MIT License with Non-Commercial Restriction (custom MIT + NonCommercial license). Personal study, non-commercial academic research, and non-profit experimentation are permitted; commercial use requires prior express written permission from the copyright holders. This is a source-available non-commercial license, not an OSI-approved open source license. See `LICENSE` for the full terms.
+
+This change applies to distributions made after the license switch; copies of earlier releases already obtained under the MIT License remain governed by MIT for those recipients. Third-party dependencies retain their own licenses.

@@ -1,6 +1,8 @@
 # 召回缓存一致性契约
 
-**状态：已获用户批准执行；当前 Inject/Context 切片未验收，向量跨连接反例仍为 RED。**
+**状态：C0–C4 已完成，Inject/Context 切片与向量跨连接反例均已验收通过（2026-12-25 实测全绿）。**
+
+验收依据：`memory_inject` 16/16、`retrieval_generation` 4/4、`vector_atomicity` 17/17、`retrieval_outbox_atomicity` 14/14、`retrieval_writers` 56 通过（1 忽略）均 0 失败；全工作区 `cargo test` 0 失败、严格 Clippy `-D warnings` 通过。进程级真实 `SIGKILL` 事务/DDL 回滚由 `crash_recovery`（5 项，含先提交后杀阳性对照）验证；仅**整机物理断电/硬件掉电**未做故障注入，不作已验证声称。
 
 本契约解决外层注入缓存、持久 Search chain 与投影写版本不一致的问题。完成标准是全文验收矩阵通过，不以某个局部测试或单个子阶段 GREEN 代替。
 

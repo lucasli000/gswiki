@@ -32,6 +32,8 @@ jobs:
         run: cd web && npm ci && npm run build
       - name: Test
         run: cargo test --workspace
+      - name: Repository CI gates (scripts/ci.sh --fast)
+        run: bash scripts/ci.sh --fast
 
   web:
     runs-on: ubuntu-latest
@@ -44,3 +46,5 @@ jobs:
         run: cd web && npm ci
       - name: Typecheck and build
         run: cd web && npx tsc --noEmit && npm run build
+      - name: Web unit and DOM tests
+        run: cd web && npm test

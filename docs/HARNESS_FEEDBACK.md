@@ -1,6 +1,8 @@
 # Harness 决策与反馈契约
 
-**状态：C4 实施规格；当前 MSP→SDK→DSH 链路未闭合，未验收。**
+**状态：C4 已闭合并完成真链路验收（2026-12-25 复测：跨进程 `harness_e2e` 1/1、桥测试 36/36 全绿，全工作区 Rust 测试与 Clippy 通过）。通用引擎入口另增 `msp::handle_with_embedder`，旧 `handle` 保留为无向量兼容包装。**
+
+验收依据：`crates/cli/tests/harness_e2e.rs` 使用真实 `gswiki serve` + TS/Python SDK + 真实 `host.js` active/shadow + MCP stdio 验证曝光幂等与未渲染项零曝光；`plugin/dsh-gswiki-memory/test/bridge.test.mjs` 覆盖预算、冷却、指纹、曝光重试与失败隔离。
 
 本契约保持 `msp/1`、旧响应字段、旧游标与 `memory_write` 立即晋升兼容。MemoryScope 是归因与状态隔离键，不是授权证明；本阶段不新增 auth。
 
