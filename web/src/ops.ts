@@ -20,8 +20,7 @@ export async function refreshHealth() {
     element('stat-evidence').textContent = String(stats.evidence);
     if (stats.knowledge > 0 && !state.outcome && !state.query.trim()) {
       state.query = '知识';
-      element<HTMLInputElement>('search-input').value = state.query;
-      void runSearch();
+      void runSearch(undefined, { reveal: false });
     }
   } catch {
     element('health-dot').className = 'offline';

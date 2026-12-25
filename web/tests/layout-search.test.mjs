@@ -692,6 +692,32 @@ test('detail uses card title over source breadcrumb and caches repeated source p
   assert.equal(sourceCalls, 1, '同一知识重复选中应复用原文映射缓存，不反复打404接口');
 });
 
+test('reveal:false silent search updates results without opening left drawer, while user search reveals it', async () => {
+  const { state } = stateMod;
+  document.getElementById('workbench-left').classList.add('hidden');
+  document.body.classList.remove('left-drawer-open');
+  state.query = '静默预热';
+  const row = item('kno_silent_reveal_test', { title: '静默预热的对象' });
+  fetchImpl = async (url) => {
+    if (String(url).includes('/scene/')) return makeResponse({ operation_id: 'op-silent', snapshot_id: 'snap-s', splat_count: 0, edge_count: 0, splats: [], edges: [] });
+    return makeResponse(outcomeFor([row]));
+  };
+  await searchMod.runSearch(undefined, { reveal: false });
+  assert.equal(state.items.length, 1, '静默检索仍写入结果数据');
+  assert.equal(document.getElementById('workbench-left').classList.contains('hidden'), true, '静默检索不得弹开左浮窗');
+  assert.equal(document.body.classList.contains('left-drawer-open'), false);
+
+  await searchMod.runSearch();
+  assert.equal(document.getElementById('workbench-left').classList.contains('hidden'), false, '用户主动检索仍弹出结果浮窗');
+});
+
+test('ops.ts initial health preload is silent and leaves search input placeholder clean', () => {
+  const opsSource = readFileSync(join(webDir, 'src/ops.ts'), 'utf8');
+  assert.ok(opsSource.includes("runSearch(undefined, { reveal: false })"), '首屏自动预热必须传 reveal:false');
+  const preloadBlock = opsSource.slice(opsSource.indexOf('stats.knowledge > 0'), opsSource.indexOf('stats.knowledge > 0') + 260);
+  assert.ok(!preloadBlock.includes("element<HTMLInputElement>('search-input').value"), '静默预热不应把默认词写进搜索框');
+});
+
 test('openDocument shows center document view without hiding left/right columns or changing query', async () => {
   const { state } = stateMod;
   state.query = '阅读时保留查询';

@@ -309,7 +309,8 @@ export function mergeScene(previous: SceneData, next: SceneData): SceneData {
   };
 }
 
-export async function runSearch(cursor?: string) {
+export async function runSearch(cursor?: string, options?: { reveal?: boolean }) {
+  const reveal = options?.reveal ?? true;
   bindRetryOnce();
   const query = state.query.trim();
   if (!query) {
@@ -340,7 +341,7 @@ export async function runSearch(cursor?: string) {
     state.outcomeScope = requestedScope;
     state.operations.push(outcome);
     updateScene();
-    showDrawer('results');
+    if (reveal) showDrawer('results');
     if (state.selectedId && state.items.some((item) => item.knowledge_id === state.selectedId)) {
       hooks.selectKnowledge(state.selectedId);
     }

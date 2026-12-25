@@ -1028,8 +1028,23 @@ async fn shutdown_signal() {
 }
 
 async fn security_headers(request: Request<Body>, next: Next) -> Response {
+    let request_path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
+    let is_success = response.status().is_success();
+    let is_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"));
     let headers = response.headers_mut();
+    if is_success && is_html {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    } else if is_success && request_path.starts_with("/assets/") {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
     headers.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -1238,6 +1253,61 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["x-content-type-options"], "nosniff");
         assert!(response.text().await.unwrap().contains("GS Wiki"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn static_html_uses_no_cache_and_hashed_assets_are_immutable() {
+        let directory = tempfile::tempdir().unwrap();
+        let web = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(web.path().join("assets")).unwrap();
+        std::fs::write(
+            web.path().join("index.html"),
+            "<!doctype html><title>GS Wiki</title>",
+        )
+        .unwrap();
+        std::fs::write(web.path().join("assets/app-abc123.js"), "console.log(1);").unwrap();
+        let service = HttpService::new(directory.path())
+            .unwrap()
+            .with_web_root(web.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                service
+                    .router()
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let html = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        assert_eq!(html.status(), 200);
+        assert_eq!(html.headers()["cache-control"], "no-cache");
+
+        let asset = reqwest::get(format!("http://{addr}/assets/app-abc123.js"))
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), 200);
+        assert_eq!(
+            asset.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+
+        let fallback = reqwest::get(format!("http://{addr}/assets/missing.js"))
+            .await
+            .unwrap();
+        let cc = fallback
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap_or(""))
+            .unwrap_or("");
+        assert!(
+            !cc.contains("immutable") && cc.contains("no-cache"),
+            "fallback HTML under /assets must never be cached immutable: {cc}"
+        );
         server.abort();
     }
 }
