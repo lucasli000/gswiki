@@ -27,6 +27,8 @@
  *
  * Environment:
  *   GSWIKI_URL                  base URL, default http://127.0.0.1:18092
+ *   GSWIKI_HARNESS (implied)        sets X-GSWIKI-HARNESS header
+ *   GSWIKI_MCP_SURFACE              optional surface hint forwarded as X-GSWIKI-MCP-Surface header
  *   GSWIKI_AUTH_TOKEN           optional bearer token for mutating calls
  *   GSWIKI_BIN                  binary used to start the service on demand
  *   GSWIKI_ROOT                 data root passed to `up`
@@ -50,6 +52,7 @@ function config() {
     base: (process.env.GSWIKI_URL || "http://127.0.0.1:18092").replace(/\/+$/, ""),
     token: process.env.GSWIKI_AUTH_TOKEN || "",
     harness: process.env.GSWIKI_HARNESS || "dsh",
+    surface: process.env.GSWIKI_MCP_SURFACE || "",
     bin: process.env.GSWIKI_BIN || "",
     root: process.env.GSWIKI_ROOT || `${process.env.HOME}/.gswiki/data`,
     port: process.env.GSWIKI_PORT || "18092",
@@ -170,6 +173,7 @@ export async function rpc(method, params) {
   const settings = config();
   const timeoutMs = timeoutFor(method);
   const headers = { "Content-Type": "application/json", "X-GSWIKI-HARNESS": settings.harness };
+  if (settings.surface) headers["X-GSWIKI-MCP-Surface"] = settings.surface;
   const token = authToken(settings);
   if (token) headers.Authorization = `Bearer ${token}`;
   await ensureService();
@@ -217,8 +221,8 @@ async function handle(raw) {
 
   try {
     switch (method) {
-      case "initialize":
-        send({
+      case "initialize": {
+        const initResult = {
           jsonrpc: "2.0",
           id,
           result: {
@@ -226,8 +230,14 @@ async function handle(raw) {
             capabilities: { tools: {}, resources: {}, prompts: {} },
             serverInfo: { name: "gswiki", version: "0.1.0" },
           },
-        });
+        };
+        if (config().surface === "agent-native") {
+          initResult.result.instructions =
+            "Agent-native GS Wiki surface: start unfamiliar tasks with recall to get compact verified rule cards (respecting current scope); before high-impact actions use verify to check a rule is still current (single-source or stale memory is not ground truth); submit validated lessons via propose into review rather than writing canonical directly; record usage or review outcomes with feedback; inspect evidence and revision history with trace. Return to raw evidence before trusting unsupported claims.";
+        }
+        send(initResult);
         return;
+      }
       case "tools/list":
         send({ jsonrpc: "2.0", id, result: await rpc("tools/list", {}) });
         return;

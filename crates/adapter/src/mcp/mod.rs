@@ -1,6 +1,9 @@
 //! MCP 面：将 Canonical 应用服务暴露为 MCP stdio；每个进程一个 Store，无全局状态。
 //! stdout 仅输出 JSON-RPC，日志只写 stderr。
 
+mod agent_native;
+#[cfg(test)]
+mod agent_native_tests;
 mod catalog;
 mod dispatch;
 mod helpers;
@@ -30,11 +33,13 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// `Core` is the six-verb surface — read, list, write, search, exec, state — that a
 /// harness can learn once. `Full` adds the 43 specialised tools with a deprecation
-/// prefix so existing callers keep working for one release.
+/// prefix so existing callers keep working for one release. `AgentNative` advertises
+/// five task-facing verbs (recall, verify, propose, feedback, trace).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpSurface {
     Core,
     Full,
+    AgentNative,
 }
 
 impl McpSurface {
@@ -42,6 +47,17 @@ impl McpSurface {
         match self {
             Self::Core => "core",
             Self::Full => "full",
+            Self::AgentNative => "agent-native",
+        }
+    }
+
+    /// Parse an explicit surface label (for example an HTTP header value).
+    pub fn from_label(value: &str) -> Option<Self> {
+        match value {
+            "core" => Some(Self::Core),
+            "full" => Some(Self::Full),
+            "agent-native" => Some(Self::AgentNative),
+            _ => None,
         }
     }
 
@@ -50,18 +66,33 @@ impl McpSurface {
     }
 }
 
-/// Only an explicit `core` narrows the surface. A typo must not silently remove tools,
-/// so unknown values warn on stderr and fall back to `full` rather than failing closed.
+/// Only explicit labels narrow or change the surface. A typo must not silently drop
+/// tools, so unknown values warn on stderr and fall back to `full`.
 fn parse_surface(value: Option<&str>) -> McpSurface {
-    match value {
-        Some("core") => McpSurface::Core,
-        Some("full") | None => McpSurface::Full,
-        Some(other) => {
-            eprintln!("gswiki: unknown GSWIKI_MCP_SURFACE={other}; using full");
-            McpSurface::Full
+    if let Some(label) = value {
+        if let Some(surface) = McpSurface::from_label(label) {
+            return surface;
+        }
+        eprintln!("gswiki: unknown GSWIKI_MCP_SURFACE={label}; using full");
+    }
+    McpSurface::Full
+}
+
+fn instructions_for(surface: McpSurface) -> &'static str {
+    match surface {
+        McpSurface::AgentNative => {
+            "At task start, use recall to fetch current, verified rules for the active scope. Before a high-impact action, use verify to confirm a rule is still active and at the expected revision; never treat single-source or unverified memories as fact. Submit new experience with propose, which enters candidate review rather than publishing directly. Report outcome or review signals with feedback, and inspect provenance with trace."
+        }
+        McpSurface::Core => {
+            "Use search to find active knowledge, read/list to inspect objects and directories, write to stage proposal markdown for review, state for health, and exec only for bounded long tasks. Write and exec never bypass review gates."
+        }
+        McpSurface::Full => {
+            "Use knowledge_mine to collect evidence and pair hints, knowledge_propose to submit grounded candidates, knowledge_review to inspect quality gates, and knowledge_apply only after explicit confirmation. Similarity is never a Canonical Relation."
         }
     }
 }
+
+const AGENT_NATIVE_NAMES: [&str; 5] = ["recall", "verify", "propose", "feedback", "trace"];
 
 pub struct McpService<'a> {
     store: &'a mut Store,
@@ -209,7 +240,7 @@ impl<'a> McpService<'a> {
                         "prompts": {"listChanged": false}
                     },
                     "serverInfo": {"name": "gswiki", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Use knowledge_mine to collect evidence and pair hints, knowledge_propose to submit grounded candidates, knowledge_review to inspect quality gates, and knowledge_apply only after explicit confirmation. Similarity is never a Canonical Relation."
+                    "instructions": instructions_for(self.surface)
                 }),
             ),
             "ping" => rpc_result(id, json!({})),
@@ -253,6 +284,22 @@ impl<'a> McpService<'a> {
                     .unwrap_or_else(|| json!({}));
                 match self.call_tool(name, arguments) {
                     Ok(result) => rpc_result(id, result),
+                    Err(error)
+                        if self.surface == McpSurface::AgentNative
+                            && AGENT_NATIVE_NAMES.contains(&name) =>
+                    {
+                        let message: String = error.chars().take(300).collect();
+                        rpc_result(
+                            id,
+                            json!({
+                                "content": [{
+                                    "type": "text",
+                                    "text": json!({"error": {"code": "tool_error", "message": message}}).to_string()
+                                }],
+                                "isError": true
+                            }),
+                        )
+                    }
                     Err(error) => rpc_result(id, tool_error(&error)),
                 }
             }

@@ -18,6 +18,11 @@ impl<'a> McpService<'a> {
             ));
         }
         match name {
+            "recall" => self.agent_recall(arguments),
+            "verify" => self.agent_verify(arguments),
+            "propose" => self.agent_propose(arguments),
+            "feedback" => self.agent_feedback(arguments),
+            "trace" => self.agent_trace(arguments),
             // -----------------------------------------------------------------
             // Core surface: six verbs. Every legacy name below stays dispatchable,
             // so narrowing the advertised list is a discovery change, not an API

@@ -207,3 +207,72 @@ test("stdio proxy forwards resources/read and prompts/get instead of rejecting t
     server.close();
   }
 });
+
+test("rpc sends X-GSWIKI-MCP-Surface header only when GSWIKI_MCP_SURFACE is set", async () => {
+  const seenHeaders = [];
+  const { server, port } = await listen((request, response) => {
+    if (request.url.endsWith("/health")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    seenHeaders.push(request.headers["x-gswiki-mcp-surface"] ?? null);
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ jsonrpc: "2.0", result: { ok: true } }));
+  });
+  setBase(port);
+  try {
+    await rpc("tools/list", {});
+    process.env.GSWIKI_MCP_SURFACE = "agent-native";
+    await rpc("tools/list", {});
+    assert.deepEqual(seenHeaders, [null, "agent-native"]);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test("stdio initialize advertises routing instructions only for agent-native surface", async () => {
+  const { server, port } = await listen((request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "ok" }));
+  });
+  const { spawn } = await import("node:child_process");
+  async function initOnce(surfaceEnv) {
+    const env = { ...process.env, GSWIKI_URL: `http://127.0.0.1:${port}` };
+    if (surfaceEnv) env.GSWIKI_MCP_SURFACE = surfaceEnv;
+    const child = spawn(process.execPath, [path.join(import.meta.dirname, "..", "index.js")], {
+      env, stdio: ["pipe", "pipe", "ignore"],
+    });
+    try {
+      return await new Promise((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error("initialize timeout")), 4000);
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          buf += chunk;
+          const line = buf.split("\n")[0];
+          if (line.includes('"id":1')) {
+            clearTimeout(timer);
+            resolve(JSON.parse(line));
+          }
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+      });
+    } finally {
+      child.kill();
+    }
+  }
+  try {
+    const nativeInit = await initOnce("agent-native");
+    assert.equal(typeof nativeInit.result.instructions, "string");
+    for (const tool of ["recall", "verify", "propose", "feedback", "trace"]) {
+      assert.ok(nativeInit.result.instructions.includes(tool), `missing ${tool}`);
+    }
+    const defaultInit = await initOnce("");
+    assert.equal(defaultInit.result.instructions, undefined);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});

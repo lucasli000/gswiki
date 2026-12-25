@@ -200,6 +200,11 @@ pub const TOOL_RULES: &[(&str, Capability)] = &[
     ("search", Capability::Search),
     ("write", Capability::WriteProposal),
     ("exec", Capability::Admin),
+    ("recall", Capability::Search),
+    ("verify", Capability::Read),
+    ("propose", Capability::WriteProposal),
+    ("feedback", Capability::WriteProposal),
+    ("trace", Capability::Read),
     // These legacy tools promote captures into Canonical, which is a publish.
     ("memory_write", Capability::Publish),
     ("memory_consolidate", Capability::Publish),

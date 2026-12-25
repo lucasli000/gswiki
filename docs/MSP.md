@@ -155,3 +155,24 @@ DSH 记忆桥默认要求调用方提供私有的记忆白名单，公开源码�
 
 `GET /api/v1/msp/protocol` 返回版本、端点与事件清单及其权限要求。连接器启动时读它，
 确认服务端语义与自己一致，避免版本漂移后静默错配。
+
+## Agent-native 精简工具门面
+
+默认 MCP `Full` 门面为兼容旧宫殿库广告 49 个工具（含 43 个带 `[deprecated → ...]` 前缀的别名）。面向模型循环内的日常调用，推荐启用 `agent-native` 门面：`tools/list` 只广告 5 个动作清晰的工具，但 **`tools/call` 仍兼容全部旧工具名**（窄化只是发现层收敛，不破坏 API 兼容）。
+
+启用方式三选一：
+- stdio CLI：`gswiki mcp --surface agent-native`（或环境变量 `GSWIKI_MCP_SURFACE=agent-native`）。
+- 共享 HTTP 服务：请求 `POST /api/v1/mcp` 时带请求头 `x-gswiki-mcp-surface: agent-native`——多个客户端仍共享同一个 HTTP 写者进程，不需要各自打开 SQLite 文件。非法请求头值只告警并回退服务端默认 surface。
+- `plugin/gswiki-mcp-adapter`（stdio→HTTP 适配器）：在 MCP 客户端的 `env` 里设 `GSWIKI_MCP_SURFACE: "agent-native"`，适配器会自动透传为 `X-GSWIKI-MCP-Surface` 请求头，并在本地 `initialize` 中注入五工具使用指引。
+
+五个工具与权限（无权限时不进 `tools/list`，强行调用返回 `EPERM`）：
+
+| 工具 | 所需能力 | 用途与返回约束 |
+|---|---|---|
+| `recall` | `Search` | 参数 `query`（必填）、`limit`（默认 3，夹 1..8）、`max_chars`（默认 1800，夹 256..6000）、`memory_scope`、`include_evidence`。返回 `cards`（仅 active 对象）及顶层 `operation_id`/`decision_id`（供 `feedback` 回报），只对实际返回的卡片 ID 登记曝光 |
+| `verify` | `Read` | `knowledge_id` 或 `query` 二选一，可选 `expected_revision` 与 `max_chars`（默认 1200）。核对当前状态与版本：`current` / `stale` / `inactive` / `not_found`，附 `current_revision`、`evidence_count`（不伪造 `verified`） |
+| `propose` | `WriteProposal` | `mode` 为 `capture`（进 staging）、`relation` 或 `summary`（进 Workshop 审核，不自动发布；作者固定为 `agent:{harness}` 保证与本地审核者身份分离） |
+| `feedback` | `WriteProposal` | `mode=access`（映射 `memory_access`，缺省 `event_id` 自动按请求内容确定性派生保证重投幂等，`occurred_at` 重投复用原值）或 `mode=review`（SM-2 评分 0–5） |
+| `trace` | `Read` | 参数 `knowledge_id` 与 `max_chars`（默认 1800）。返回真实 `state`、`head_revision`、重定向目标、最近修订、证据与相关提案状态 |
+
+所有 5 个工具的文本返回都是合法紧凑 JSON 对象字符串，UTF-8 字符数严格 `<= max_chars`（先截短长文本字段、再移除尾部数组卡片、最后极小合法兜底），绝不按字节硬切 JSON，且不含 `now`、`elapsed_ms` 等易变噪声字段。只读 token（仅 `read` 能力无 `search` 时）只会看到 `verify`/`trace` 等匹配能力的子集；如需同时用 `recall`，token 需具备 `search` 与 `read` 能力（本地 `owner.token` 具备全部能力）。

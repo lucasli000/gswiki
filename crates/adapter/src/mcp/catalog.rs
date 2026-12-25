@@ -194,6 +194,7 @@ pub(crate) fn mcp_tool_names() -> Vec<String> {
 pub(crate) fn tool_list_for(surface: McpSurface) -> Value {
     match surface {
         McpSurface::Core => core_tools(),
+        McpSurface::AgentNative => agent_native_tools(),
         McpSurface::Full => {
             let core = core_tools();
             let legacy = mark_deprecated(legacy_tools());
@@ -204,6 +205,118 @@ pub(crate) fn tool_list_for(surface: McpSurface) -> Value {
             Value::Array(tools)
         }
     }
+}
+
+/// Five task-facing verbs for `agent-native`: discovery, freshness check, staged
+/// contribution, outcome feedback and provenance. Every description states both
+/// when to call and when not to call so a model does not misuse adjacent verbs.
+pub(crate) fn agent_native_tools() -> Value {
+    json!([
+        {
+            "name": "recall",
+            "description": "When to call: At task start to fetch compact, scope-aware knowledge cards with grounding signals. Returns operation_id and decision_id so you can report opened/applied via feedback(mode=access). When NOT to call: Do not use recall to confirm a known revision is still current; use verify for that.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 8, "default": 3},
+                    "max_chars": {"type": "integer", "minimum": 256, "maximum": 6000, "default": 1800},
+                    "memory_scope": {
+                        "type": "object",
+                        "properties": {
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_id": {"type": "string"}
+                        },
+                        "required": ["scope_type", "scope_id"]
+                    },
+                    "include_evidence": {"type": "boolean", "default": false}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "verify",
+            "description": "When to call: Before a high-impact action to check that a knowledge ID or top query match is active and matches an expected revision. When NOT to call: Do not use verify for broad discovery or multi-result search; use recall instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "knowledge_id": {"type": "string", "minLength": 1},
+                    "query": {"type": "string", "minLength": 1},
+                    "expected_revision": {"type": "string"},
+                    "max_chars": {"type": "integer", "minimum": 256, "maximum": 2000, "default": 1200}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "propose",
+            "description": "When to call: To submit a new observation, relation, or summary improvement into staged review without publishing it. When NOT to call: Do not use propose to publish directly or bypass human review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["capture", "relation", "summary"], "default": "capture"},
+                    "content": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["preference", "decision", "gotcha", "fact", "reference"]},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "subject_id": {"type": "string"},
+                    "object_id": {"type": "string"},
+                    "predicate_id": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                    "confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.7},
+                    "knowledge_id": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "expected_revision": {"type": "string"},
+                    "max_chars": {"type": "integer", "minimum": 256, "maximum": 2000, "default": 1200}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "feedback",
+            "description": "When to call: After recall/render to report item access outcomes (mode=access with operation_id/decision_id returned by recall; event_id auto-derived idempotently if omitted) or a spaced-repetition quality score (mode=review). When NOT to call: Do not use feedback to edit Canonical content or post free-form opinions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["access", "review"], "default": "access"},
+                    "action": {"type": "string", "enum": ["exposed", "opened", "applied"]},
+                    "operation_id": {"type": "string"},
+                    "decision_id": {"type": "string"},
+                    "knowledge_ids": {"type": "array", "items": {"type": "string"}},
+                    "memory_scope": {
+                        "type": "object",
+                        "properties": {
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_id": {"type": "string"}
+                        },
+                        "required": ["scope_type", "scope_id"]
+                    },
+                    "rank_state_epoch": {"type": "integer", "minimum": 0},
+                    "event_id": {"type": "string"},
+                    "occurred_at": {"type": "string"},
+                    "knowledge_id": {"type": "string"},
+                    "quality": {"type": "integer", "minimum": 0, "maximum": 5},
+                    "max_chars": {"type": "integer", "minimum": 256, "maximum": 2000, "default": 1200}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "trace",
+            "description": "When to call: When you need provenance, revision history, linked evidence, or recent workshop proposals for one knowledge ID. When NOT to call: Do not use trace for general text search or broad discovery.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "knowledge_id": {"type": "string", "minLength": 1},
+                    "max_chars": {"type": "integer", "minimum": 256, "maximum": 4000, "default": 1800}
+                },
+                "required": ["knowledge_id"],
+                "additionalProperties": false
+            }
+        }
+    ])
 }
 
 pub(crate) fn legacy_tools() -> Value {

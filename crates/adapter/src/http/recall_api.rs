@@ -18,6 +18,17 @@ pub(super) async fn mcp_jsonrpc(
         .get("x-gswiki-harness")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    // Per-request surface override lets one HTTP service serve both the legacy 49-tool
+    // catalogue and the five-tool agent-native facade without extra SQLite writers.
+    let surface_override = headers.get("x-gswiki-mcp-surface").and_then(|value| {
+        match value.to_str().ok().and_then(crate::McpSurface::from_label) {
+            Some(surface) => Some(surface),
+            None => {
+                eprintln!("gswiki: ignoring invalid x-gswiki-mcp-surface header");
+                None
+            }
+        }
+    });
     // The MCP surface must run the same hybrid search as the evaluation, otherwise
     // an agent gets lexical-only results while the metrics describe something else.
     let models = service.models();
@@ -32,6 +43,9 @@ pub(super) async fn mcp_jsonrpc(
             .with_embedder(models.embedder.clone())
             .with_chat(models.chat.clone())
             .with_principal(principal);
+            if let Some(surface) = surface_override {
+                service = service.with_surface(surface);
+            }
             let response = service.handle(request);
             match response {
                 Some(value) => Ok(Json(value)),
@@ -314,4 +328,68 @@ pub(super) async fn scene_get(
             })))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn list_names(service: &HttpService, header_value: Option<&str>) -> Vec<String> {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = header_value {
+            headers.insert("x-gswiki-mcp-surface", value.parse().unwrap());
+        }
+        let response = mcp_jsonrpc(
+            State(service.clone()),
+            headers,
+            Some(Extension(Principal::local_owner())),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            })),
+        )
+        .await
+        .unwrap();
+        response.0["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn http_mcp_surface_header_overrides_advertised_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+
+        let default_names = list_names(&service, None).await;
+        assert_eq!(default_names.len(), 49);
+
+        let native_names = list_names(&service, Some("agent-native")).await;
+        let mut sorted = native_names.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["feedback", "propose", "recall", "trace", "verify"]);
+
+        let invalid_names = list_names(&service, Some("not-a-surface")).await;
+        assert_eq!(invalid_names.len(), 49);
+
+        // Invalid UTF-8 header value is ignored with a warning rather than failing.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-gswiki-mcp-surface",
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        let response = mcp_jsonrpc(
+            State(service.clone()),
+            headers,
+            Some(Extension(Principal::local_owner())),
+            Json(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0["result"]["tools"].as_array().unwrap().len(), 49);
+    }
 }

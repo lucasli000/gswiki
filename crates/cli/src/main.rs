@@ -9,7 +9,7 @@ mod showcase;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use gswiki_adapter::{http::HttpService, McpService};
+use gswiki_adapter::{http::HttpService, McpService, McpSurface};
 use gswiki_domain::{OperationId, QuerySpec, SnapshotId, SnapshotSelector};
 use gswiki_engine::{
     import_legacy, promote_legacy, reconcile_legacy, rollback_legacy, SearchService, Store,
@@ -516,6 +516,9 @@ enum Command {
     Mcp {
         #[arg(long)]
         root: PathBuf,
+        /// MCP tool surface: core, full, or agent-native (overrides GSWIKI_MCP_SURFACE).
+        #[arg(long, value_parser = ["core", "full", "agent-native"])]
+        surface: Option<String>,
     },
     /// Serve the browser Wiki and the same application services over HTTP.
     Serve {
@@ -1760,17 +1763,22 @@ fn main() -> Result<()> {
             let report = gswiki_engine::rebuild_signals(&mut store)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Command::Mcp { root } => {
+        Command::Mcp { root, surface } => {
             let mut store = Store::open(&root)?;
             // read/list/write/search work without providers; exec needs them. Attaching
             // the configured ones here is what makes `exec action=agent` runnable over
             // stdio instead of returning "this transport did not attach one".
             let config = gswiki_engine::model::load_config(&root)?;
             let registry = gswiki_engine::model::ModelRegistry::build(config, &root);
-            McpService::new(&mut store)
+            let mut mcp = McpService::new(&mut store)
                 .with_embedder(registry.embedder.clone())
-                .with_chat(registry.chat.clone())
-                .run_stdio()?;
+                .with_chat(registry.chat.clone());
+            if let Some(label) = surface {
+                let surface = McpSurface::from_label(&label)
+                    .ok_or_else(|| anyhow::anyhow!("unknown MCP surface {label}"))?;
+                mcp = mcp.with_surface(surface);
+            }
+            mcp.run_stdio()?;
         }
         Command::Serve {
             root,
@@ -2256,5 +2264,28 @@ mod tests {
 
         assert!(!policy.publish);
         assert_eq!(policy.reviewer, None);
+    }
+
+    #[test]
+    fn mcp_surface_flag_accepts_agent_native_and_rejects_unknown() {
+        assert!(Cli::try_parse_from([
+            "gswiki",
+            "mcp",
+            "--root",
+            "/tmp/mcp-surface-test",
+            "--surface",
+            "agent-native",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "gswiki",
+            "mcp",
+            "--root",
+            "/tmp/mcp-surface-test",
+            "--surface",
+            "bogus",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["gswiki", "mcp", "--root", "/tmp/mcp-surface-test"]).is_ok());
     }
 }
