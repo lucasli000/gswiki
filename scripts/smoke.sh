@@ -70,7 +70,6 @@ echo "── 记忆 ──"
 DUE=$(curl -sf -m 5 "$BASE/api/v1/memory/due?limit=3" 2>/dev/null || echo '[]')
 check "memory/due 返回列表" "ok" "$(echo "$DUE" | python3 -c "import json,sys;d=json.load(sys.stdin);print('ok' if isinstance(d,list) else 'not-list')" 2>/dev/null || echo '?')"
 
-CAPTURES=$(curl -sf -m 5 "$BASE/api/v1/memory/captures?limit=3" 2>/dev/null || echo '{}')
 check "memory/captures 可访问" "200" "$(http_code "$BASE/api/v1/memory/captures?limit=3")"
 
 # ── 4. 会话认证 ──────────────────────────────────────────────────────
@@ -136,7 +135,7 @@ check "搜索有排序结果" "ok:3" "$RANK"
 # ── 13. 数据完整性 ────────────────────────────────────────────────────
 echo "── 数据完整性 ──"
 DUE_COUNT=$(curl -sf -m 5 "$BASE/api/v1/memory/due?limit=50" 2>/dev/null | python3 -c "import json,sys;d=json.load(sys.stdin);print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo '0')
-check "到期项可查询" "ok" "$(echo $DUE_COUNT | python3 -c "import sys;n=int(sys.stdin.read().strip() or 0);print('ok' if n>=0 else 'err')" 2>/dev/null || echo '?')"
+check "到期项可查询" "ok" "$(echo "$DUE_COUNT" | python3 -c "import sys;n=int(sys.stdin.read().strip() or 0);print('ok' if n>=0 else 'err')" 2>/dev/null || echo '?')"
 
 # ── 总结 ──────────────────────────────────────────────────────────────
 echo ""

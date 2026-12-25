@@ -5,7 +5,6 @@ set -euo pipefail
 PROFILE="${DSH_PROFILE:-desktop}"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.dsh/profiles/${PROFILE}/plugins/dsh-gswiki"
-BACKUP_DIR="${TARGET_DIR}.backup.$(date +%Y%m%d-%H%M%S)"
 
 echo "Installing dsh-gswiki from ${SOURCE_DIR} -> ${TARGET_DIR}"
 

@@ -6,7 +6,7 @@
 # capability denials, revoked tokens and the per-principal operation budget.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "${ROOT}"
+cd "${ROOT}" || exit 1
 BIN="${ROOT}/target/debug/gswiki"
 [[ -x "${BIN}" ]] || cargo build -q -p gswiki
 

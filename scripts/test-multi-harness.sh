@@ -21,7 +21,7 @@ echo "==> Starting HTTP server on port ${PORT}"
 SERVER_PID=$!
 
 # Wait for readiness
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   if curl -sf "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then break; fi
   sleep 0.3
 done

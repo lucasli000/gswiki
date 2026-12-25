@@ -44,7 +44,7 @@ fi
 ( cd web && npm run build )
 
 echo "== assemble plugin =="
-rm -rf "${PLUGIN}/bin" "${PLUGIN}/web"
+rm -rf "${PLUGIN:?}/bin" "${PLUGIN:?}/web"
 mkdir -p "${PLUGIN}/bin" "${PLUGIN}/web"
 cp target/release/gswiki "${PLUGIN}/bin/gswiki"
 chmod +x "${PLUGIN}/bin/gswiki"
