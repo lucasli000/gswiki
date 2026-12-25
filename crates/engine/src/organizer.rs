@@ -41,8 +41,7 @@ impl<'a> OrganizerService<'a> {
             "WITH current AS (
                 SELECT ko.knowledge_id,LOWER(TRIM(COALESCE(
                     json_extract(kr.payload_json,'$.value.name'),
-                    json_extract(kr.payload_json,'$.value.claim_text'),
-                    json_extract(kr.payload_json,'$.value.relation.predicate_id'),''))) AS normalized
+                    json_extract(kr.payload_json,'$.value.claim_text'),''))) AS normalized
                 FROM knowledge_object ko JOIN knowledge_revision kr ON kr.revision_id=ko.head_revision
                 WHERE ko.state='active'
              ) SELECT normalized,GROUP_CONCAT(knowledge_id),COUNT(*) FROM current
@@ -65,7 +64,8 @@ impl<'a> OrganizerService<'a> {
                 severity: "review".into(),
                 title: format!("重复标题：{title}"),
                 knowledge_ids: parse_ids(&ids),
-                reason: "当前头修订具有完全相同的规范化标题；可能是重复，也可能是有意同名。".into(),
+                reason: "当前头修订具有完全相同的规范化名称或文本；可能是重复，也可能是有意同名。"
+                    .into(),
                 recommended_action:
                     "人工核对证据和语义后，再通过幂等 CleaningChangeSet 合并或保留。".into(),
             });
@@ -162,5 +162,49 @@ mod tests {
         assert_eq!(report.orphan_objects, 2);
         assert_eq!(report.missing_evidence_revisions, 2);
         assert!(report.suggestions.len() >= 3);
+    }
+
+    #[test]
+    fn same_predicate_relation_triples_are_not_reported_as_duplicate_titles() {
+        use gswiki_domain::{
+            AssertionForm, AssertionPayload, ParticipantTarget, RelationPayload, RoleParticipant,
+            ValidInterval,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        for index in 0..2 {
+            CanonicalEngine::new(&mut store)
+                .publish(
+                    KnowledgeId::new(),
+                    CanonicalPayload::Assertion(AssertionPayload {
+                        form: AssertionForm::Relation,
+                        claim_text: None,
+                        relation: Some(RelationPayload {
+                            predicate_id: "CO_OCCURS".into(),
+                            participants: vec![RoleParticipant {
+                                role_id: "entity".into(),
+                                ordinal: 0,
+                                target: ParticipantTarget::Literal {
+                                    value: format!("entity-{index}"),
+                                    unit: None,
+                                },
+                            }],
+                            strength: None,
+                            distribution: None,
+                        }),
+                        valid: ValidInterval::unknown(),
+                    }),
+                    None,
+                    CommandControl::new("test", "publish", &format!("relation-{index}")),
+                )
+                .unwrap();
+        }
+        let report = OrganizerService::new(&store).diagnose(20).unwrap();
+        assert_eq!(report.duplicate_groups, 0);
+        assert!(report
+            .suggestions
+            .iter()
+            .all(|suggestion| suggestion.kind != "duplicate_title"));
     }
 }
