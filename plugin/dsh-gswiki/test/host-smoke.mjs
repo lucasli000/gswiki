@@ -19,7 +19,7 @@ const promptSections = [];
 
 // Each agent owns its own tool registry, exactly as DSH does. The test asserts
 // *which* agents were attached, so a shared registry would hide a bad filter.
-function makeAgent(label, header) {
+function makeAgent(label, header, options = {}) {
   const registry = new Map();
   const agent = {
     label,
@@ -28,6 +28,7 @@ function makeAgent(label, header) {
     ctx: {
       tools: {
         register(definition) {
+          if (options.registrationError) throw options.registrationError;
           registry.set(definition.name, definition);
           return () => registry.delete(definition.name);
         },
@@ -102,6 +103,12 @@ console.log = (...args) => {
   logLines.push(args.map(String).join(" "));
   originalLog(...args);
 };
+const warnings = [];
+const originalWarn = console.warn;
+console.warn = (...args) => {
+  warnings.push(args.map(String).join(" "));
+  originalWarn(...args);
+};
 
 try {
   apply(ctx);
@@ -121,6 +128,24 @@ try {
   const laterRoot = makeAgent("root-2", { id: "session-root-2" });
   created({ agent: laterRoot });
   assert.ok(laterRoot.tools.has("gswiki"), "a root agent created later is attached");
+
+  // Optional tool registration must not abort DSH's serial agent/created dispatch.
+  const failingRoot = makeAgent(
+    "root-failing",
+    { id: "session-root-failing" },
+    { registrationError: new Error("simulated registration failure") },
+  );
+  assert.doesNotThrow(
+    () => created({ agent: failingRoot }),
+    "a registration failure does not escape agent/created",
+  );
+  assert.ok(
+    warnings.some((line) =>
+      line.includes("agent tool registration skipped") &&
+      line.includes("simulated registration failure")
+    ),
+    "the skipped registration retains its original error in the warning",
+  );
 
   const tool = rootAgent.tools.get("gswiki");
   // DSH rejects a session whose tool omits the output contract, so the smoke
@@ -185,6 +210,7 @@ assert.ok(
 
 console.log("dsh-gswiki host smoke test passed: server, route, proxy target, agent tool, mining, review, restart");
 } finally {
+  console.warn = originalWarn;
   console.log = originalLog;
   if (listeners.has("dispose")) await listeners.get("dispose")();
   rmSync(dataDir, { recursive: true, force: true });

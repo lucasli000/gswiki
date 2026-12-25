@@ -205,6 +205,9 @@ pub fn rebuild_domains(store: &Store) -> Result<DomainReport> {
     }
 
     let transaction = store.connection().unchecked_transaction()?;
+    const EFFECTIVE_PROJECTION: &str = "SELECT json_array(knowledge_id,domain,weight,method)
+         FROM canonical_domain ORDER BY knowledge_id,domain";
+    let before = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
     transaction.execute("DELETE FROM canonical_domain", [])?;
     {
         let mut statement = transaction.prepare(
@@ -219,7 +222,13 @@ pub fn rebuild_domains(store: &Store) -> Result<DomainReport> {
             }
         }
     }
-    transaction.commit()?;
+    let after = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
+    if before == after {
+        transaction.rollback()?;
+    } else {
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+        transaction.commit()?;
+    }
     crate::outbox::record_projection(store, "domain")?;
 
     domain_report(store)
@@ -329,7 +338,7 @@ mod tests {
     #[test]
     fn recognises_risk_control_path() {
         assert_eq!(
-            domain_from_path("/Users/x/notes/business/riskcontrol-guide/a.md"),
+            domain_from_path("/home/example-user/notes/business/riskcontrol-guide/a.md"),
             Some("risk-control")
         );
     }
@@ -337,7 +346,7 @@ mod tests {
     #[test]
     fn recognises_exchange_path() {
         assert_eq!(
-            domain_from_path("/Users/x/notes/handbook/exchanges/au-exchange.md"),
+            domain_from_path("/home/example-user/notes/handbook/exchanges/au-exchange.md"),
             Some("exchange-rules")
         );
     }

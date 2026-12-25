@@ -177,9 +177,24 @@ pub struct KnowledgeItem {
     /// Composite 0..1 usability score, see `integrity::ClaimIntegrity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usability: Option<f64>,
+    /// Raw weighted reciprocal-rank fusion relevance, before ranker/dimension adjustments.
+    ///
+    /// This is a ranking signal, not a probability. `None` means the result came from
+    /// an older retained chain that did not record retrieval provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<f64>,
+    /// Raw RRF contributed only by direct retrieval routes (exact/fts5/vector).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_relevance: Option<f64>,
+    /// Distinct retrieval routes that contributed to the raw RRF relevance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_routes: Vec<String>,
     /// Knowledge domains this object belongs to, primary first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    /// Current recall lifecycle for a scoped historical decision; absent for legacy search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_status: Option<String>,
     /// What a caller should do with this result, derived from its own trust signals.
     ///
     /// The slice reports facts; an agent still has to decide whether it may assert one.

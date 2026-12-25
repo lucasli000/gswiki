@@ -143,7 +143,8 @@ pub struct ConflictLink {
 /// Cheap enough to re-run on demand: it is a handful of aggregate queries over
 /// indexed tables, not a model pass.
 pub fn rebuild(store: &Store) -> Result<IntegrityReport> {
-    // Support: evidence count and distinct source ids per claim.
+    // [修改内容→影响范围→验证方式] Only current-head supports feed grounding;
+    // conflicts remain independent; covered by the current-head integrity regression test.
     let mut support: HashMap<String, (u32, Vec<String>)> = HashMap::new();
     {
         let mut statement = store.connection().prepare(
@@ -151,9 +152,14 @@ pub fn rebuild(store: &Store) -> Result<IntegrityReport> {
                     COUNT(*) AS evidence_count,
                     GROUP_CONCAT(DISTINCT COALESCE(sr.source_id, 'unknown')) AS sources
              FROM canonical_evidence_link el
+             JOIN knowledge_object ko
+               ON ko.knowledge_id = el.subject_id
+              AND ko.head_revision = el.subject_revision
+              AND ko.state = 'active'
              JOIN canonical_evidence e ON e.evidence_id = el.evidence_id
              LEFT JOIN canonical_source_revision sr
                ON sr.source_revision_id = e.source_revision_id
+             WHERE el.effect = 'supports'
              GROUP BY el.subject_id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -277,6 +283,11 @@ pub fn rebuild(store: &Store) -> Result<IntegrityReport> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut counts = (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
     let transaction = store.connection().unchecked_transaction()?;
+    const EFFECTIVE_PROJECTION: &str = "SELECT json_array(
+            knowledge_id,grounding,evidence_count,independent_sources,source_ids,
+            conflict_state,conflict_count,superseded_by,valid_from,valid_to,usability,reasons
+         ) FROM canonical_claim_state ORDER BY knowledge_id";
+    let before = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
     transaction.execute("DELETE FROM canonical_claim_state", [])?;
     {
         let mut statement = transaction.prepare(
@@ -371,7 +382,13 @@ pub fn rebuild(store: &Store) -> Result<IntegrityReport> {
             ])?;
         }
     }
-    transaction.commit()?;
+    let after = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
+    if before == after {
+        transaction.rollback()?;
+    } else {
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+        transaction.commit()?;
+    }
     crate::outbox::record_projection(store, "claim_state")?;
 
     Ok(IntegrityReport {
@@ -401,25 +418,60 @@ pub fn integrity_for(store: &Store, knowledge_id: &str) -> Result<Option<ClaimIn
                 conflict_state, superseded_by, valid_from, valid_to, usability, reasons
          FROM canonical_claim_state WHERE knowledge_id=?1",
     )?;
-    let mut rows = statement.query_map([knowledge_id], |row| {
-        let sources: String = row.get(4)?;
-        let reasons: String = row.get(10)?;
-        Ok(ClaimIntegrity {
-            knowledge_id: row.get(0)?,
-            grounding: row.get(1)?,
-            evidence_count: row.get::<_, i64>(2)? as u32,
-            independent_sources: row.get::<_, i64>(3)? as u32,
-            source_ids: serde_json::from_str(&sources).unwrap_or_default(),
-            conflict_state: row.get(5)?,
-            conflicts_with: Vec::new(),
-            superseded_by: row.get(6)?,
-            valid_from: row.get(7)?,
-            valid_to: row.get(8)?,
-            usability: row.get(9)?,
-            reasons: serde_json::from_str(&reasons).unwrap_or_default(),
-        })
-    })?;
+    let mut rows = statement.query_map([knowledge_id], map_claim_integrity)?;
     Ok(rows.next().transpose()?)
+}
+
+/// Read complete integrity rows for one candidate page with a single query.
+pub(crate) fn integrity_for_many(
+    store: &Store,
+    knowledge_ids: &[String],
+) -> Result<HashMap<String, ClaimIntegrity>> {
+    if knowledge_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = knowledge_ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT knowledge_id, grounding, evidence_count, independent_sources, source_ids,
+                conflict_state, superseded_by, valid_from, valid_to, usability, reasons
+         FROM canonical_claim_state
+         WHERE knowledge_id IN ({placeholders})"
+    );
+    let param_refs: Vec<&dyn rusqlite::ToSql> = knowledge_ids
+        .iter()
+        .map(|id| id as &dyn rusqlite::ToSql)
+        .collect();
+    let mut statement = store.connection().prepare(&sql)?;
+    let rows = statement.query_map(param_refs.as_slice(), map_claim_integrity)?;
+    let mut integrity = HashMap::new();
+    for row in rows {
+        let state = row?;
+        integrity.insert(state.knowledge_id.clone(), state);
+    }
+    Ok(integrity)
+}
+
+fn map_claim_integrity(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimIntegrity> {
+    let sources: String = row.get(4)?;
+    let reasons: String = row.get(10)?;
+    Ok(ClaimIntegrity {
+        knowledge_id: row.get(0)?,
+        grounding: row.get(1)?,
+        evidence_count: row.get::<_, i64>(2)? as u32,
+        independent_sources: row.get::<_, i64>(3)? as u32,
+        source_ids: serde_json::from_str(&sources).unwrap_or_default(),
+        conflict_state: row.get(5)?,
+        conflicts_with: Vec::new(),
+        superseded_by: row.get(6)?,
+        valid_from: row.get(7)?,
+        valid_to: row.get(8)?,
+        usability: row.get(9)?,
+        reasons: serde_json::from_str(&reasons).unwrap_or_default(),
+    })
 }
 
 /// Claims whose integrity is compromised, most severe first.
@@ -520,6 +572,71 @@ pub fn batch_integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CanonicalEngine, CommandControl, EvidenceService, RegisterEvidenceInput};
+    use gswiki_domain::{
+        CanonicalPayload, EvidenceId, KnowledgeId, RevisionId, SourceId, SourceRevisionId,
+    };
+
+    fn publish_concept(
+        store: &mut Store,
+        knowledge_id: &KnowledgeId,
+        name: &str,
+        expected_revision: Option<RevisionId>,
+        key: &str,
+    ) -> RevisionId {
+        CanonicalEngine::new(store)
+            .publish(
+                knowledge_id.clone(),
+                CanonicalPayload::Concept {
+                    name: name.into(),
+                    aliases: vec![],
+                    summary: format!("{name} summary"),
+                },
+                expected_revision,
+                CommandControl::new("integrity-test", "publish test concept", key),
+            )
+            .unwrap()
+            .head_revisions[0]
+            .revision_id
+            .clone()
+    }
+
+    fn attach_evidence(
+        store: &Store,
+        knowledge_id: &KnowledgeId,
+        revision_id: &RevisionId,
+        effect: &str,
+        source_name: &str,
+    ) {
+        let source = SourceId::new();
+        let source_revision = SourceRevisionId::new();
+        let evidence = EvidenceId::new();
+        let service = EvidenceService::new(store);
+        service
+            .register_source(&source, "integrity-test", source_name)
+            .unwrap();
+        service
+            .register_source_revision(
+                &source_revision,
+                &source,
+                Some("1"),
+                "source-hash",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        service
+            .register_evidence(&RegisterEvidenceInput {
+                evidence_id: &evidence,
+                source_revision_id: &source_revision,
+                locator: "synthetic passage",
+                excerpt: "synthetic evidence",
+                content_hash: "evidence-hash",
+                subject_id: knowledge_id,
+                subject_revision: revision_id,
+                effect,
+            })
+            .unwrap();
+    }
 
     #[test]
     fn grounding_from_single_source_is_not_corroborated() {
@@ -538,5 +655,56 @@ mod tests {
     fn conflicted_claims_lose_usability() {
         assert!(Grounding::WellCorroborated.weight() > Grounding::SingleSource.weight());
         assert!(!ConflictState::Conflicted.usable());
+    }
+
+    #[test]
+    fn rebuild_counts_only_current_support_and_keeps_conflict_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let claim = KnowledgeId::new();
+        let other = KnowledgeId::new();
+        let old_revision = publish_concept(&mut store, &claim, "Claim", None, "integrity-v1");
+        publish_concept(&mut store, &other, "Other", None, "integrity-other");
+        attach_evidence(&store, &claim, &old_revision, "supports", "old-source-a");
+        attach_evidence(&store, &claim, &old_revision, "supports", "old-source-b");
+        let head = publish_concept(
+            &mut store,
+            &claim,
+            "Claim revised",
+            Some(old_revision),
+            "integrity-v2",
+        );
+        attach_evidence(&store, &claim, &head, "refutes", "current-refutation");
+        attach_evidence(&store, &claim, &head, "unverified", "current-unverified");
+        attach_evidence(&store, &claim, &head, "supports", "current-support");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO canonical_relation_dim(
+                relation_id,predicate,family,polarity,symmetry,transitivity,
+                strength,level,modality,subject_id,object_id,computed_at
+             ) VALUES (
+                'rel_integrity_conflict','CONTRADICTS','conflict','negative','symmetric','none',
+                'strong','object','asserted',?1,?2,'2026-01-01T00:00:00Z'
+             )",
+                params![claim.as_str(), other.as_str()],
+            )
+            .unwrap();
+
+        rebuild(&store).unwrap();
+
+        let state = integrity_for(&store, claim.as_str()).unwrap().unwrap();
+        assert_eq!(
+            state.evidence_count, 1,
+            "old and non-supporting evidence must not count"
+        );
+        assert_eq!(state.independent_sources, 1);
+        assert_eq!(state.grounding, Grounding::SingleSource.as_str());
+        assert_eq!(state.conflict_state, ConflictState::Conflicted.as_str());
+        assert!(
+            (state.usability - 0.189).abs() < 1e-9,
+            "one current source with an independent conflict: {}",
+            state.usability
+        );
     }
 }

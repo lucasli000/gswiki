@@ -1,30 +1,43 @@
 //! 组合根：启动渲染器、绑定事件、恢复会话、初始化各面板模块。
-//! 面板实现已拆分：state/search/detail/workshop/documents/settings/ops。
+//! 面板实现已拆分：state/search/detail/workshop/documents/settings/ops/workbench-features。
 
 import './types';
-import { state, element, toast, setLoading, showDrawer, closeDrawer, showReader,
-  hideReader, applyTheme, download, setRenderer, renderer, hooks, emptyScene } from './state';
-import { runSearch, clearScene, filteredScene, mergeScene, updateScene, renderResults } from './search';
+import { state, element, toast, showDrawer, closeDrawer, showLeftPanel, showReader,
+  hideReader, applyTheme, download, setRenderer, renderer, emptyScene } from './state';
+import { runSearch, clearScene, filteredScene, updateScene, renderResults } from './search';
 import { selectKnowledge, renderAudit, switchTab } from './detail';
 import { loadWorkshop, exportSnapshot } from './workshop';
 import { loadDocuments, locateInDocument } from './documents';
 import { loadSettings, bindSettings } from './settings';
-import { refreshHealth, loadOps, loadSkillPanel, bindOps } from './ops';
+import { refreshHealth, loadOps, bindOps } from './ops';
 import { api, setBearerToken, setCsrfToken, setUnauthorizedHandler, restoreBearerToken } from './api';
 import { loadRenderer } from './lazy-renderer';
+import { switchLeftTab, applyListViewMode, memoryScopeForValue, WORKBENCH_TABS, type WorkbenchTab } from './workbench-layout';
+import { mountWorkbenchFeatures } from './workbench-features';
+
+// [修改内容→影响范围→验证方式] 绑定顶部查询/scope/导入入口、浮窗 tab、列表切换、移动端抽屉与
+// gswiki:select-knowledge 事件；Escape/rail 只收 overlay 与抽屉，不清 selectedId/query/drafts。
+// 副作用：仅 init 注册一次全局监听（window/beforeunload 与 document 随页面生命周期销毁）。
+// 验证：node --test tests/layout-search.test.mjs、tests/present.test.mjs 与 tsc --noEmit。
+
+let webglReady = false;
 
 async function bootstrapRenderer() {
   const canvas = document.getElementById('canvas') as HTMLCanvasElement | null;
-  if (!canvas) return;
-  const loaded = await loadRenderer(canvas);
-  if (!loaded) {
-    document.body.classList.add('no-webgl');
+  const forceNoWebgl = (() => {
+    try { return new URLSearchParams(window.location.search).get('no-webgl') === '1'; } catch { return false; }
+  })();
+  const loaded = canvas && !forceNoWebgl ? await loadRenderer(canvas) : null;
+  webglReady = Boolean(loaded);
+  if (loaded) {
+    setRenderer(loaded);
+    loaded.onSelect = (id) => void selectKnowledge(id);
+    loaded.loadScene(filteredScene());
+  } else {
     toast('当前环境不支持 WebGL，已切换为列表视图');
-    return;
   }
-  setRenderer(loaded);
-  loaded.onSelect = (id) => void selectKnowledge(id);
-  loaded.loadScene(filteredScene());
+  applyListViewMode({ webglReady, listRequested: state.listView });
+  renderResults();
 }
 
 function bindEvents() {
@@ -36,6 +49,10 @@ function bindEvents() {
   element<HTMLInputElement>('search-input').addEventListener('input', (event) => {
     state.query = (event.target as HTMLInputElement).value;
   });
+  element<HTMLSelectElement>('scope-select').addEventListener('change', (event) => {
+    state.memoryScope = memoryScopeForValue((event.target as HTMLSelectElement).value);
+    window.dispatchEvent(new CustomEvent('gswiki:scope-changed', { detail: { scope: state.memoryScope } }));
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-query]').forEach((button) => {
     button.addEventListener('click', () => {
       state.query = button.dataset.query ?? '';
@@ -43,26 +60,60 @@ function bindEvents() {
       void runSearch();
     });
   });
+  const toggleLeftFloating = (tab: WorkbenchTab) => {
+    const left = element('workbench-left');
+    if (!left.classList.contains('hidden') && state.leftTab === tab) {
+      closeDrawer('workbench-left');
+    } else {
+      const tabButton = document.querySelector<HTMLButtonElement>(`[data-workbench-tab="${tab}"]`);
+      if (tabButton) tabButton.click();
+      else showLeftPanel(tab);
+    }
+  };
+  document.querySelectorAll<HTMLButtonElement>('[data-workbench-tab]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const tab = button.dataset.workbenchTab as WorkbenchTab;
+      if (WORKBENCH_TABS.includes(tab)) showLeftPanel(tab);
+    });
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((button) => {
     button.addEventListener('click', () => {
       const target = button.dataset.nav;
-      if (target === 'universe') showDrawer(null);
-      if (target === 'results') showDrawer('results');
-      if (target === 'workshop') { showDrawer('workshop'); void loadWorkshop(false); }
+      if (target === 'universe') { hideReader(); showDrawer(null); }
+      if (target === 'results') toggleLeftFloating('search');
+      if (target === 'review') toggleLeftFloating('review');
+      if (target === 'jobs') toggleLeftFloating('jobs');
+      if (target === 'workshop') toggleLeftFloating('governance');
       if (target === 'audit') { renderAudit(); showDrawer('audit'); }
       if (target === 'reader') showReader();
     });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-open-workshop]').forEach((button) => {
+    button.addEventListener('click', () => { showDrawer('workshop'); void loadWorkshop(true); });
   });
   document.querySelectorAll<HTMLButtonElement>('[data-close]').forEach((button) => button.addEventListener('click', () => closeDrawer(button.dataset.close ?? '')));
   document.querySelectorAll<HTMLButtonElement>('[data-kind]').forEach((button) => {
     button.addEventListener('click', () => {
       state.kind = button.dataset.kind ?? 'all';
       document.querySelectorAll('[data-kind]').forEach((chip) => chip.classList.toggle('active', chip === button));
-      renderResults();
-      updateScene();
+      if (state.outcome) updateScene();
+      else renderResults();
     });
   });
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((button) => button.addEventListener('click', () => switchTab(button.dataset.tab ?? 'overview')));
+  element('list-view-button').addEventListener('click', () => {
+    state.listView = !state.listView;
+    applyListViewMode({ webglReady, listRequested: state.listView });
+    renderResults();
+  });
+  element('mobile-left-toggle').addEventListener('click', () => {
+    if (element('workbench-left').classList.contains('hidden')) showLeftPanel(state.leftTab);
+    else closeDrawer('workbench-left');
+  });
+  element('mobile-right-toggle').addEventListener('click', () => {
+    if (element('inspector-drawer').classList.contains('hidden')) showDrawer('inspector');
+    else closeDrawer('inspector');
+  });
   element('load-more').addEventListener('click', () => {
     const cursor = state.outcome?.slice.next_cursor;
     if (cursor) void runSearch(cursor);
@@ -99,14 +150,21 @@ function bindEvents() {
   element('help-button').addEventListener('click', () => showDrawer('help'));
   element('settings-button').addEventListener('click', () => { showDrawer('settings'); void loadSettings(); });
   element('reader-close').addEventListener('click', () => hideReader());
+  element('center-doc-back').addEventListener('click', () => hideReader());
   let readerSearchTimer = 0;
   element<HTMLInputElement>('reader-search-input').addEventListener('input', (event) => {
     const value = (event.target as HTMLInputElement).value;
     window.clearTimeout(readerSearchTimer);
     readerSearchTimer = window.setTimeout(() => void loadDocuments(value), 220);
   });
+  // detail-read-source 唯一 click 监听：统一走 locateInDocument。
   element('detail-read-source').addEventListener('click', () => {
     if (state.selectedId) void locateInDocument(state.selectedId);
+  });
+  window.addEventListener('gswiki:select-knowledge', (event) => {
+    const detail = (event as CustomEvent).detail;
+    const id = typeof detail === 'string' ? detail : detail?.id ?? detail?.knowledge_id;
+    if (id) void selectKnowledge(String(id));
   });
   element('mine-button').addEventListener('click', () => void loadWorkshop(true));
   element('refresh-workshop').addEventListener('click', () => void loadWorkshop(false));
@@ -129,9 +187,14 @@ function bindEvents() {
       element<HTMLInputElement>('search-input').focus();
     }
     if (event.key === 'Escape') {
-      if (!element('reader-stage').classList.contains('hidden')) hideReader();
+      // 收起全部浮窗与导入弹窗，但不清 selectedId、query 或 reviewDrafts。
+      document.getElementById('import-dialog')?.classList.add('hidden');
       showDrawer(null);
     }
+  });
+  const importDialog = document.getElementById('import-dialog');
+  importDialog?.addEventListener('click', (event) => {
+    if (event.target === importDialog) importDialog.classList.add('hidden');
   });
   window.addEventListener('beforeunload', () => renderer?.dispose(), { once: true });
 }
@@ -197,8 +260,6 @@ function showLoginDialog() {
           window.location.reload();
           return;
         }
-        // No browser-session endpoint on this deployment: keep the credential in the
-        // page session instead. Mutating calls then carry it as a bearer header.
         setBearerToken(token);
         overlay.remove();
         window.location.reload();
@@ -211,11 +272,6 @@ function showLoginDialog() {
   });
 }
 
-/** Adopt an owner token supplied through the URL.
- *
- * `?token=...` lets an operator open the workbench with write access in one click,
- * and the token is then removed from the visible URL and kept in sessionStorage only.
- */
 function adoptTokenFromUrl() {
   try {
     const params = new URLSearchParams(window.location.search);
@@ -242,14 +298,18 @@ function init() {
   restoreBearerToken();
   bindEvents();
   renderAudit();
+  switchLeftTab(state, state.leftTab);
   void bootstrapRenderer();
   setUnauthorizedHandler(() => showLoginDialog());
   void restoreBrowserSession();
   void refreshHealth();
+  try {
+    void Promise.resolve(mountWorkbenchFeatures()).catch((error) => {
+      console.warn('workbench features mount rejected', error);
+    });
+  } catch (error) {
+    console.warn('workbench features mount failed', error);
+  }
 }
 
 init();
-
-/* ----------------------------- Model settings ----------------------------- */
-
-

@@ -295,6 +295,21 @@ CREATE TABLE IF NOT EXISTS canonical_search_chain (
     created_at TEXT NOT NULL,
     PRIMARY KEY (snapshot_id, query_hash)
 );
+-- Durable recall identity and full chain. The short-lived search_chain cache is
+-- only an optimisation; decision cursors and feedback attribution use this row.
+CREATE TABLE IF NOT EXISTS canonical_recall_decision (
+    decision_id TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL,
+    query_hash TEXT NOT NULL,
+    original_operation_id TEXT NOT NULL,
+    fusion_root_json TEXT NOT NULL,
+    chain_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS recall_decision_chain_key
+ON canonical_recall_decision(snapshot_id,query_hash);
+INSERT OR IGNORE INTO canonical_search_meta(key,value) VALUES('rank_state_epoch','0');
+INSERT OR IGNORE INTO canonical_search_meta(key,value) VALUES('retrieval_generation','0');
 CREATE TABLE IF NOT EXISTS canonical_search_run (
     operation_id TEXT PRIMARY KEY,
     snapshot_id TEXT NOT NULL,
@@ -336,6 +351,108 @@ CREATE TABLE IF NOT EXISTS canonical_memory_event (
     next_interval_days INTEGER NOT NULL,
     reviewed_at TEXT NOT NULL,
     CHECK (quality >= 0 AND quality <= 5),
+    FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
+);
+CREATE INDEX IF NOT EXISTS memory_legacy_review_watermark
+ON canonical_memory_event(knowledge_id,reviewed_at,event_id);
+-- Unified memory facts. The legacy table above remains review-specific and is
+-- still written for old readers; this log permits non-review events and keeps
+-- pre-Canonical observations free of fabricated knowledge/revision identifiers.
+CREATE TABLE IF NOT EXISTS canonical_memory_event_log (
+    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    event_kind TEXT NOT NULL CHECK (event_kind IN (
+        'observed','exposed','opened','applied','reviewed','consolidated',
+        'invalidated','retired','merged','restored'
+    )),
+    knowledge_id TEXT,
+    revision_id TEXT,
+    capture_id TEXT,
+    occurred_at TEXT,
+    recorded_at TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    decision_id TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    request_hash TEXT NOT NULL,
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type <> 'global' AND length(scope_id) > 0)),
+    CHECK (event_kind = 'observed' OR knowledge_id IS NOT NULL),
+    CHECK (event_kind = 'observed' OR revision_id IS NOT NULL
+        OR COALESCE(json_extract(payload_json,'$.legacy'),0) = 1)
+);
+CREATE INDEX IF NOT EXISTS memory_event_object_scope
+ON canonical_memory_event_log(knowledge_id,scope_type,scope_id,event_seq);
+CREATE INDEX IF NOT EXISTS memory_event_decision
+ON canonical_memory_event_log(decision_id) WHERE decision_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS memory_event_capture
+ON canonical_memory_event_log(capture_id,event_kind) WHERE capture_id IS NOT NULL;
+
+-- Scoped review is deliberately not backfilled from the global SM2 row: the
+-- old table cannot tell which harness produced its aggregate counters.
+CREATE TABLE IF NOT EXISTS canonical_memory_review_state_v2 (
+    knowledge_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    ease REAL NOT NULL DEFAULT 2.5,
+    interval_days INTEGER NOT NULL DEFAULT 0,
+    repetitions INTEGER NOT NULL DEFAULT 0,
+    due_at TEXT NOT NULL,
+    last_reviewed_at TEXT,
+    last_quality INTEGER,
+    importance REAL NOT NULL DEFAULT 0.5,
+    review_count INTEGER NOT NULL DEFAULT 0,
+    review_status TEXT NOT NULL DEFAULT 'scheduled'
+        CHECK (review_status IN ('scheduled','retired')),
+    last_event_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (knowledge_id,scope_type,scope_id),
+    CHECK (ease >= 1.3),
+    CHECK (last_quality IS NULL OR (last_quality >= 0 AND last_quality <= 5)),
+    CHECK (importance >= 0 AND importance <= 1),
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type <> 'global' AND length(scope_id) > 0)),
+    FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
+);
+CREATE INDEX IF NOT EXISTS memory_review_scoped_due
+ON canonical_memory_review_state_v2(scope_type,scope_id,review_status,due_at);
+
+-- O(1) max(occurred_seconds,occurred_nanos,event_order) per independent review
+-- projection. Scoped order is event_log.event_seq; legacy order is its rowid.
+CREATE TABLE IF NOT EXISTS canonical_memory_review_watermark (
+    projection TEXT NOT NULL CHECK (projection IN ('legacy','scoped')),
+    knowledge_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    occurred_seconds INTEGER NOT NULL,
+    occurred_nanos INTEGER NOT NULL,
+    event_order INTEGER NOT NULL,
+    PRIMARY KEY (projection,knowledge_id,scope_type,scope_id),
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type <> 'global' AND length(scope_id) > 0))
+);
+
+-- Scoped access is independent of review state. Legacy record_access counters
+-- are never copied into this projection or treated as opened/applied evidence.
+CREATE TABLE IF NOT EXISTS canonical_memory_access_state (
+    knowledge_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    recall_status TEXT NOT NULL DEFAULT 'active'
+        CHECK (recall_status IN ('active','cooling','dormant','retired')),
+    exposed_count INTEGER NOT NULL DEFAULT 0,
+    opened_count INTEGER NOT NULL DEFAULT 0,
+    applied_count INTEGER NOT NULL DEFAULT 0,
+    last_exposed_at TEXT,
+    last_opened_at TEXT,
+    last_applied_at TEXT,
+    last_event_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (knowledge_id,scope_type,scope_id),
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type <> 'global' AND length(scope_id) > 0)),
     FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
 );
 CREATE TABLE IF NOT EXISTS canonical_workshop_proposal (
@@ -854,12 +971,40 @@ CREATE TABLE IF NOT EXISTS projection_state (
     derived_from_commit INTEGER NOT NULL,
     computed_at TEXT NOT NULL
 );
+
+-- C4 final render evidence manifest. Only items actually written by the final
+-- formatter are recorded; legacy unscoped operations keep NULL scope columns so
+-- they stay distinct from an explicit global scope.
+CREATE TABLE IF NOT EXISTS canonical_memory_render_operation (
+    operation_id TEXT PRIMARY KEY,
+    decision_id TEXT,
+    rank_state_epoch INTEGER,
+    scope_type TEXT,
+    scope_id TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS canonical_memory_render_item (
+    operation_id TEXT NOT NULL,
+    knowledge_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    PRIMARY KEY(operation_id, knowledge_id)
+);
 "#;
+
+fn ensure_supported_schema_version(version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        return Err(EngineError::InvalidState(format!(
+            "unsupported schema version {version}: database is newer than supported schema \
+             {SCHEMA_VERSION}; upgrade gswiki or restore a matching backup instead of opening it in place"
+        )));
+    }
+    Ok(())
+}
 
 /// Schema version written exactly once per upgrade. `PRAGMA user_version` used to live
 /// inside SCHEMA and was therefore executed on every open, which took a write lock for a
 /// read-only command and made the version a per-open side effect instead of a fact.
-const SCHEMA_VERSION: i64 = 32;
+const SCHEMA_VERSION: i64 = 36;
 
 /// Add access-tracking columns to databases created before the recall feedback
 /// loop existed. SQLite rejects `ADD COLUMN IF NOT EXISTS`, so probe first.
@@ -1224,6 +1369,170 @@ fn migrate_memory_harness(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v35 adds an independent recall axis without touching any access counters.
+fn migrate_recall_status(db: &Connection) -> Result<()> {
+    let present: bool = db
+        .prepare("SELECT COUNT(*) FROM pragma_table_info('canonical_memory_access_state') WHERE name='recall_status'")?
+        .query_row([], |row| row.get::<_, i64>(0))
+        .map(|count| count > 0)?;
+    if !present {
+        db.execute_batch(
+            "ALTER TABLE canonical_memory_access_state
+             ADD COLUMN recall_status TEXT NOT NULL DEFAULT 'active'
+             CHECK (recall_status IN ('active','cooling','dormant','retired'));",
+        )?;
+    }
+    Ok(())
+}
+
+type LegacyReviewEvent = (String, String, String, u8, f64, f64, u32, u32, String);
+
+/// Copy only facts that the legacy review log actually recorded. In particular,
+/// no scoped SM2 row is synthesized: global repetitions and counts cannot be
+/// attributed retroactively to an individual harness, agent, or session.
+fn migrate_memory_event_log(db: &Connection) -> Result<()> {
+    let events: Vec<LegacyReviewEvent> = {
+        let mut statement = db.prepare(
+            "SELECT event_id,knowledge_id,harness_id,quality,previous_ease,next_ease,
+                    previous_interval_days,next_interval_days,reviewed_at
+             FROM canonical_memory_event ORDER BY reviewed_at,event_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (
+        event_id,
+        knowledge_id,
+        harness_id,
+        quality,
+        previous_ease,
+        next_ease,
+        previous_interval_days,
+        next_interval_days,
+        reviewed_at,
+    ) in events
+    {
+        let already_live: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM canonical_memory_event_log WHERE event_id=?1)",
+            [&event_id],
+            |row| row.get(0),
+        )?;
+        if already_live {
+            // A v33 live row already carries the canonical business payload and
+            // its own hash. Re-running migration must not replace it with a
+            // synthesized legacy payload merely because the old table also exists.
+            continue;
+        }
+        let scope = crate::memory_event::MemoryScope::harness(&harness_id).or_else(|error| {
+            if harness_id.trim().is_empty() {
+                crate::memory_event::MemoryScope::harness("unknown")
+            } else {
+                Err(error)
+            }
+        })?;
+        let mut payload =
+            crate::memory_event::reviewed_event_payload(quality, None, &scope.scope_id);
+        payload["legacy"] = serde_json::json!(true);
+        payload["previous_ease"] = serde_json::json!(previous_ease);
+        payload["next_ease"] = serde_json::json!(next_ease);
+        payload["previous_interval_days"] = serde_json::json!(previous_interval_days);
+        payload["next_interval_days"] = serde_json::json!(next_interval_days);
+        let event = crate::memory_event::NewMemoryEvent {
+            event_id,
+            event_kind: crate::memory_event::MemoryEventKind::Reviewed,
+            knowledge_id: Some(knowledge_id),
+            revision_id: None,
+            capture_id: None,
+            occurred_at: Some(reviewed_at.clone()),
+            scope,
+            decision_id: None,
+            payload,
+        };
+        crate::memory_event::append_legacy_memory_event_on_connection(db, &event, &reviewed_at)?;
+    }
+    Ok(())
+}
+
+/// Rebuild only the independent ordering watermarks. No review/access counter is
+/// inferred: v33 backfill rows are excluded from every scoped live projection.
+fn migrate_memory_review_watermark(db: &Connection) -> Result<()> {
+    let legacy: Vec<(String, String, i64)> = {
+        let mut statement = db.prepare(
+            "SELECT knowledge_id,reviewed_at,rowid FROM canonical_memory_event
+             ORDER BY reviewed_at,rowid",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (knowledge_id, reviewed_at, event_order) in legacy {
+        crate::memory_event::advance_review_watermark_on_connection(
+            db,
+            crate::memory_event::ReviewWatermarkProjection::Legacy,
+            &knowledge_id,
+            &crate::memory_event::MemoryScope::global(),
+            &reviewed_at,
+            event_order,
+        )?;
+    }
+
+    let scoped: Vec<(String, String, String, String, i64)> = {
+        let mut statement = db.prepare(
+            "SELECT knowledge_id,scope_type,scope_id,
+                    COALESCE(occurred_at,recorded_at),event_seq
+             FROM canonical_memory_event_log
+             WHERE event_kind IN ('reviewed','retired','restored')
+               AND json_extract(payload_json,'$.axis')='review'
+               AND COALESCE(json_extract(payload_json,'$.legacy'),0)=0
+             ORDER BY COALESCE(occurred_at,recorded_at),event_seq",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (knowledge_id, scope_type, scope_id, occurred_at, event_order) in scoped {
+        let scope_type = match scope_type.as_str() {
+            "global" => crate::memory_event::MemoryScopeType::Global,
+            "harness" => crate::memory_event::MemoryScopeType::Harness,
+            "agent" => crate::memory_event::MemoryScopeType::Agent,
+            "session" => crate::memory_event::MemoryScopeType::Session,
+            other => {
+                return Err(EngineError::InvalidData(format!(
+                    "unknown review watermark scope {other}"
+                )))
+            }
+        };
+        let scope = crate::memory_event::MemoryScope::new(scope_type, &scope_id)?;
+        crate::memory_event::advance_review_watermark_on_connection(
+            db,
+            crate::memory_event::ReviewWatermarkProjection::Scoped,
+            &knowledge_id,
+            &scope,
+            &occurred_at,
+            event_order,
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate_workshop_kind(db: &Connection) -> Result<()> {
     let definition: Option<String> = db.query_row(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='canonical_workshop_proposal'",
@@ -1292,6 +1601,8 @@ impl Store {
         // Several MCP server processes share one database file. A short timeout
         // turns ordinary write contention into "database is locked" errors.
         db.busy_timeout(Duration::from_secs(30))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure_supported_schema_version(version)?;
         db.execute_batch("PRAGMA synchronous = NORMAL;")?;
         db.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
         Ok(Self {
@@ -1335,6 +1646,10 @@ impl Store {
         // Several MCP server processes share one database file. A short timeout
         // turns ordinary write contention into "database is locked" errors.
         db.busy_timeout(Duration::from_secs(30))?;
+        // Read and gate user_version before switching journal_mode so a newer database
+        // is never touched by WAL sidecar creation or by DDL meant for older schemas.
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure_supported_schema_version(version)?;
         // WAL + synchronous=NORMAL is the standard production pairing: commits are
         // durable against an application crash, only an OS/power failure can lose the
         // last transactions. Default FULL cost a measured fsync per query, which made a
@@ -1347,16 +1662,19 @@ impl Store {
         // The version is read once and is the only thing that decides whether schema
         // work runs. A database already at SCHEMA_VERSION is opened without any DDL, so a
         // read-only command cannot take a write lock just by opening the store.
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < SCHEMA_VERSION {
             // SCHEMA is idempotent (CREATE IF NOT EXISTS) and no longer writes a version
-            // itself; running it first also repairs databases missing a later table.
-            db.execute_batch(SCHEMA)?;
+            // itself. Keep DDL, data backfill, and the version marker in one transaction
+            // so a failed upgrade leaves the old library both readable and version-stable.
             db.execute_batch("BEGIN IMMEDIATE;")?;
             let migrated = (|| {
+                db.execute_batch(SCHEMA)?;
                 migrate_workshop_kind(&db)?;
                 migrate_memory_access(&db)?;
                 migrate_memory_harness(&db)?;
+                migrate_recall_status(&db)?;
+                migrate_memory_event_log(&db)?;
+                migrate_memory_review_watermark(&db)?;
                 migrate_section_level(&db)?;
                 migrate_relation_types(&db)?;
                 migrate_skill_parser_version(&db)?;
@@ -1384,6 +1702,9 @@ impl Store {
                 }
             }
         }
+        // Schema 35 predates G, so both upgrades and already-current databases need
+        // this idempotent metadata initialization. Existing nonzero G is never reset.
+        crate::retrieval::ensure_retrieval_generation(&db)?;
         fs::create_dir_all(root.join("artifacts"))?;
         Ok(Self {
             root,
@@ -1585,6 +1906,45 @@ mod tests {
         assert_eq!(
             store.load_manifest(&manifest.operation_id).unwrap(),
             manifest
+        );
+    }
+
+    #[test]
+    fn newer_schema_version_is_refused_before_wal_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gswiki.db");
+        drop(Store::open(directory.path()).unwrap());
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 999;")
+            .unwrap();
+        drop(connection);
+        let wal_path = directory.path().join("gswiki.db-wal");
+
+        assert!(matches!(
+            Store::open(directory.path()),
+            Err(EngineError::InvalidState(_))
+        ));
+        assert!(matches!(
+            Store::open_read_only(directory.path()),
+            Err(EngineError::InvalidState(_))
+        ));
+        assert!(
+            !wal_path.exists(),
+            "opening a newer schema must not create WAL sidecars"
+        );
+
+        let check = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = check
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let journal_mode: String = check
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 999);
+        assert_eq!(
+            journal_mode, "delete",
+            "refusal must precede switching journal_mode to WAL"
         );
     }
 }

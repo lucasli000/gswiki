@@ -178,6 +178,7 @@ pub(super) struct SearchRequest {
     cursor: Option<String>,
     max_depth: Option<u16>,
     relation_allowlist: Option<Vec<String>>,
+    memory_scope: Option<gswiki_engine::memory_event::MemoryScope>,
 }
 
 pub(super) async fn search(
@@ -209,11 +210,15 @@ pub(super) async fn search(
     // run concurrently instead of blocking every other request behind the writer.
     let spec_for_read = spec.clone();
     let embedder_for_read = embedder.clone();
+    let scope_for_read = request.memory_scope.clone();
     let prepared = service
         .read(move |store| {
             let mut service = SearchService::new(store);
             if let Some(embedder) = embedder_for_read.as_ref() {
                 service = service.with_embedder(embedder.as_ref());
+            }
+            if let Some(scope) = scope_for_read {
+                service = service.with_memory_scope(scope).map_err(search_error)?;
             }
             Ok(service.search_compute(spec_for_read))
         })
@@ -235,6 +240,9 @@ pub(super) async fn search(
                     if let Some(embedder) = embedder.as_ref() {
                         service = service.with_embedder(embedder.as_ref());
                     }
+                    if let Some(scope) = request.memory_scope {
+                        service = service.with_memory_scope(scope).map_err(search_error)?;
+                    }
                     let outcome = service.search(spec).map_err(search_error)?;
                     Ok(Json(serde_json::to_value(&outcome).map_err(internal)?))
                 })
@@ -242,6 +250,46 @@ pub(super) async fn search(
         }
         Err(error) => Err(search_error(error)),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SearchSliceExposedRequest {
+    knowledge_ids: Vec<String>,
+    #[serde(default)]
+    memory_scope: Option<gswiki_engine::memory_event::MemoryScope>,
+    #[serde(default)]
+    occurred_at: Option<String>,
+}
+
+pub(super) async fn search_slice_exposed_post(
+    State(service): State<HttpService>,
+    Extension(principal): Extension<Principal>,
+    AxumPath(operation_id): AxumPath<String>,
+    Json(request): Json<SearchSliceExposedRequest>,
+) -> ApiResult<Json<Value>> {
+    if !principal.allows(crate::security::Capability::WriteProposal) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "EPERM: this principal may search but not record exposure",
+        ));
+    }
+    service
+        .write(move |store| {
+            let outcome = gswiki_engine::render_feedback::record_search_slice_exposed(
+                store,
+                &operation_id,
+                request.memory_scope.as_ref(),
+                &request.knowledge_ids,
+                request.occurred_at.as_deref(),
+            )
+            .map_err(search_error)?;
+            Ok(Json(json!({
+                "inserted": outcome.inserted,
+                "duplicate": outcome.duplicate,
+                "ignored_unrendered": outcome.ignored_unrendered,
+            })))
+        })
+        .await
 }
 
 pub(super) async fn audit_status(
@@ -260,9 +308,16 @@ pub(super) async fn audit_status(
         .await
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct CanonicalGetQuery {
+    scope_type: Option<gswiki_engine::memory_event::MemoryScopeType>,
+    scope_id: Option<String>,
+}
+
 pub(super) async fn canonical_get(
     State(service): State<HttpService>,
     AxumPath(knowledge_id): AxumPath<String>,
+    Query(query): Query<CanonicalGetQuery>,
 ) -> ApiResult<Json<Value>> {
     service
         .read(move |store| {
@@ -284,6 +339,28 @@ pub(super) async fn canonical_get(
                 "resolved": resolved.as_str(),
                 "redirected": redirected
             });
+            let validity =
+                gswiki_engine::signal::validity_at(store, resolved.as_str(), chrono::Utc::now())
+                    .map_err(search_error)?;
+            body["validity"] = json!(match validity {
+                gswiki_engine::signal::Validity::Valid => "valid",
+                gswiki_engine::signal::Validity::Invalid => "invalid",
+                gswiki_engine::signal::Validity::Unknown => "unknown",
+            });
+            body["recall_status"] = match (query.scope_type, query.scope_id) {
+                (Some(scope_type), Some(scope_id)) => {
+                    let scope =
+                        gswiki_engine::memory_event::MemoryScope::new(scope_type, &scope_id)
+                            .map_err(|e| self::error(StatusCode::BAD_REQUEST, e))?;
+                    let status = MemoryService::new(store)
+                        .access_state(&resolved, &scope)
+                        .map_err(search_error)?
+                        .map(|state| state.recall_status.as_str())
+                        .unwrap_or("active");
+                    json!(status)
+                }
+                _ => Value::Null,
+            };
             Ok(Json(body))
         })
         .await

@@ -6,9 +6,9 @@
 | 项 | 值 | 来源 |
 |---|---|---|
 | 服务版本 | `2.0.0` | health |
-| schema 版本 | `32` | health |
+| schema 版本 | `36` | health |
 | 索引版本 | `13` | health |
-| 排序版本 | `19` | health |
+| 排序版本 | `21` | health |
 | 安全模式 | `local-only` | health |
 | 远程操作预算 | `30`/分钟 | health |
 | frozen 评测查询 | `0` | health |

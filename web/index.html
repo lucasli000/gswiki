@@ -10,215 +10,324 @@
   <body>
     <div id="app">
       <header class="topbar">
-        <div class="brand"><span class="gemini-star">✦</span><span>GS Wiki</span><i>知识宇宙</i></div>
+        <div class="brand"><span class="gemini-star">✦</span><span>GS Wiki</span><i>知识工作台</i></div>
+        <form id="search-form" class="prompt-box top-search">
+          <span class="prompt-star">✦</span>
+          <input id="search-input" autocomplete="off" placeholder="搜索知识、概念或问题…" aria-label="搜索知识" />
+          <button id="search-submit" type="submit" aria-label="开始检索"><svg viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></svg></button>
+        </form>
+        <label class="scope-control">范围
+          <select id="scope-select" aria-label="记忆范围">
+            <option value="legacy" selected>默认（兼容未分域）</option>
+            <option value="global">全局范围</option>
+            <option value="harness:workbench">Harness · workbench</option>
+          </select>
+        </label>
+        <button id="import-open-button" type="button" class="import-button">导入</button>
         <div class="top-status"><span id="health-dot"></span><span id="health-text">正在连接本地知识库</span></div>
-        <div class="top-actions"><button id="settings-button" class="text-button" title="模型与 Agent 设置">设置</button>
-        <button id="help-button" class="text-button">使用指南</button><button id="theme-toggle" class="round-button" aria-label="切换主题"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></button></div>
+        <div class="top-actions">
+          <button id="settings-button" class="text-button" title="模型与 Agent 设置">设置</button>
+          <button id="help-button" class="text-button">使用指南</button>
+          <button id="theme-toggle" class="round-button" aria-label="切换主题"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></button>
+        </div>
       </header>
 
       <nav class="rail" aria-label="功能导航">
         <button class="rail-button active" data-nav="universe" aria-label="知识宇宙" title="知识宇宙"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-35 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(35 12 12)"/></svg><span>宇宙</span></button>
         <button class="rail-button" data-nav="results" aria-label="检索结果" title="检索结果"><svg viewBox="0 0 24 24"><path d="M5 5h14M5 12h14M5 19h9"/></svg><span>结果</span></button>
+        <button class="rail-button" data-nav="review" aria-label="到期复习" title="到期复习"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/></svg><span>复习</span></button>
+        <button class="rail-button" data-nav="jobs" aria-label="运行任务" title="运行任务"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><span>任务</span></button>
         <button class="rail-button" data-nav="reader" aria-label="知识阅读" title="按文档阅读知识"><svg viewBox="0 0 24 24"><path d="M4 5h7v14H4zM13 5h7v14h-7z"/><path d="M7 9h1M7 12h1M16 9h1M16 12h1"/></svg><span>阅读</span></button>
-        <button class="rail-button" data-nav="workshop" aria-label="知识整理" title="LLM 关系挖掘与智能清洗"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/><circle cx="18" cy="17" r="3"/><path d="m16.5 17 1 1 2-2"/></svg><span>整理</span></button>
+        <button class="rail-button" data-nav="workshop" aria-label="知识整理" title="知识整理与治理"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/><circle cx="18" cy="17" r="3"/><path d="m16.5 17 1 1 2-2"/></svg><span>整理</span></button>
         <button class="rail-button" data-nav="audit" aria-label="审计追踪" title="审计追踪"><svg viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6z"/><path d="m9 12 2 2 4-5"/></svg><span>审计</span></button>
         <div class="rail-spacer"></div>
         <button id="export-button" class="rail-button" aria-label="导出快照" title="导出检索快照"><svg viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M5 17v4h14v-4"/></svg><span>导出</span></button>
       </nav>
 
-      <main id="universe">
-        <canvas id="canvas" aria-label="高斯知识宇宙：拖拽旋转、滚轮缩放、点击知识云"></canvas>
-        <div class="scene-vignette" aria-hidden="true"></div>
-        <section id="welcome" class="welcome"><span class="welcome-star">✦</span><h1>探索知识，<span>看见涌现。</span></h1><p>每一个知识点都是一片高斯云，真实关系在空间中逐步显现。</p></section>
-        <div id="scene-heading" class="scene-heading hidden"><span class="scene-query-mark">✦</span><div><strong id="scene-query"></strong><span id="scene-subtitle"></span></div><button id="clear-scene" aria-label="清空场景">×</button></div>
-        <div id="scene-legend" class="scene-legend hidden"><span><i class="concept"></i>概念</span><span><i class="topic"></i>主题</span><span><i class="assertion"></i>断言</span><span><i class="relation"></i>关系</span></div>
-        <div id="scene-hint" class="scene-hint">拖拽旋转 · 滚轮缩放 · 点击高斯云查看知识</div>
-
-        <div class="scene-tools">
-          <button id="replay-button" class="floating-tool" title="重播涌现动画"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M5 15a8 8 0 1 0 1-7"/></svg><span>重播涌现</span></button>
-          <button id="rotate-button" class="floating-tool" aria-pressed="false" title="自动环绕"><svg viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M6 8a7 7 0 0 1 12-2l2 2M4 16l2 2a7 7 0 0 0 12-2"/></svg><span>自动环绕</span></button>
-          <div id="relation-legend" class="relation-legend hidden"></div>
-          <button id="edges-button" class="floating-tool" aria-pressed="true" title="显示或隐藏真实关系"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="m7 11 10-5M7 13l10 5"/></svg><span>真实关系</span></button>
-          <button id="reset-button" class="floating-tool icon-only" title="重置视角"><svg viewBox="0 0 24 24"><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/><circle cx="12" cy="12" r="5"/></svg></button>
-          <button id="capture-button" class="floating-tool icon-only" title="保存场景截图"><svg viewBox="0 0 24 24"><path d="M4 7h4l2-3h4l2 3h4v13H4z"/><circle cx="12" cy="13" r="4"/></svg></button>
-        </div>
-
-        <section id="results-drawer" class="drawer results-drawer hidden">
-          <header><div><span class="drawer-eyebrow">SEARCH SLICE</span><h2>检索结果 <b id="result-count">0</b></h2></div><button class="drawer-close" data-close="results" aria-label="关闭结果">×</button></header>
-          <div class="filters"><button class="active" data-kind="all">全部</button><button data-kind="concept">概念</button><button data-kind="topic">主题</button><button data-kind="assertion">断言</button><button data-kind="relation">关系</button></div>
-          <div id="results" class="results"></div>
-          <button id="load-more" class="load-more hidden">加载更多</button>
-          <footer><span>Canonical <b id="stat-knowledge">—</b></span><span>修订 <b id="stat-revisions">—</b></span><span>证据 <b id="stat-evidence">—</b></span></footer>
-        </section>
-
-        <section id="inspector-drawer" class="drawer inspector-drawer hidden">
-          <header><div><span class="drawer-eyebrow">KNOWLEDGE OBJECT</span><h2>知识详情</h2></div><button class="drawer-close" data-close="inspector" aria-label="关闭详情">×</button></header>
-          <div class="detail-heading"><span id="detail-kind" class="kind-label"></span><h2 id="detail-title"></h2><button id="copy-id" title="复制知识 ID"><code id="detail-id"></code><span>⧉</span></button></div>
-          <div class="tabs"><button class="active" data-tab="overview">概览</button><button data-tab="evidence">证据 <b id="evidence-count">0</b></button></div>
-          <div class="drawer-scroll">
-            <section id="tab-overview" class="tab-pane"><p id="detail-summary" class="detail-summary"></p><p id="summary-provenance" class="summary-provenance">Canonical 当前修订 · 非实时生成</p><div id="summary-draft" class="summary-draft hidden"><span>自动抽取草稿 · 未写入 Canonical</span><p id="summary-draft-text"></p></div><button id="detail-read-source" class="secondary-button hidden">在文档中阅读</button>
-            <div class="meta-row"><span>生命周期 <b id="detail-state"></b></span><span>修订 <b id="detail-revision"></b></span></div><h3>关系参与者</h3><div id="detail-relations"></div><h3>固定快照</h3><code id="detail-snapshot" class="hash"></code></section>
-            <section id="tab-evidence" class="tab-pane hidden"><div id="evidence-list"></div></section>
+      <main class="workbench-grid">
+        <aside id="workbench-left" class="floating-panel hidden" aria-label="任务与结果浮窗">
+          <header class="workbench-left-header"><strong>工作台面板</strong><button class="drawer-close" type="button" data-close="workbench-left" aria-label="关闭左侧面板">×</button></header>
+          <div class="workbench-tabs" role="tablist" aria-label="工作台功能切换">
+            <button type="button" role="tab" data-workbench-tab="search" aria-selected="true" class="active">搜索</button>
+            <button type="button" role="tab" data-workbench-tab="review" aria-selected="false">复习</button>
+            <button type="button" role="tab" data-workbench-tab="governance" aria-selected="false">待审核</button>
+            <button type="button" role="tab" data-workbench-tab="jobs" aria-selected="false">任务</button>
+            <button type="button" role="tab" data-workbench-tab="harness" aria-selected="false">接入</button>
           </div>
-        </section>
 
-        <section id="audit-drawer" class="drawer audit-drawer hidden">
-          <header><div><span class="drawer-eyebrow">OBSERVABLE EXECUTION</span><h2>审计追踪</h2></div><button class="drawer-close" data-close="audit" aria-label="关闭审计">×</button></header>
-          <div class="drawer-scroll"><div class="audit-state"><span>当前状态</span><strong id="audit-status">未开始</strong></div><div class="audit-meta"><span>OPERATION</span><code id="audit-operation">—</code><span>SNAPSHOT</span><code id="audit-snapshot">—</code><span>CANDIDATE ROOT</span><code id="audit-root">—</code></div><div id="trace-list" class="trace-list"><p class="empty-note">完成一次检索后，这里会显示全候选、融合与分页的可观察执行轨迹。</p></div><button id="manifest-button" class="secondary-button">读取完整审计清单</button><pre id="manifest-view" class="hidden"></pre><p class="audit-note">搜索审计不等同于全三维 certified；三维认证由独立重放流程完成。</p></div>
-        </section>
-
-        <section id="workshop-drawer" class="drawer workshop-drawer hidden">
-          <header><div><span class="drawer-eyebrow">LLM KNOWLEDGE GOVERNANCE</span><h2>关系挖掘与清洗 <b id="proposal-count">0</b></h2></div><button class="drawer-close" data-close="workshop" aria-label="关闭整理">×</button></header>
-          <div class="workshop-actions"><button id="mine-button" class="secondary-button">生成 LLM 挖掘上下文</button><button id="refresh-workshop" class="secondary-button">刷新候选</button></div>
-          <div class="drawer-scroll">
-            <div class="pipeline-strip"><span>候选</span><i>→</i><span>质量门</span><i>→</i><span>分层评估</span><i>→</i><span>发布</span></div>
-            <div id="diagnostics-summary" class="diagnostics-summary"><p class="empty-note">读取整理诊断…</p></div>
-            <section class="ops-section">
-              <h3 class="workshop-heading">知识治理运行 <b id="agent-run-count">0</b></h3>
-              <div class="ops-grid">
-                <div class="ops-card"><span>结论完整性</span><strong id="ops-integrity">—</strong><small id="ops-integrity-note"></small></div>
-                <div class="ops-card"><span>交叉佐证</span><strong id="ops-corroborated">—</strong><small id="ops-corroborated-note"></small></div>
-                <div class="ops-card"><span>冲突/过期</span><strong id="ops-conflicts">—</strong><small>需人工复核</small></div>
-                <div class="ops-card"><span>语义关系</span><strong id="ops-relations">—</strong><small id="ops-relations-note"></small></div>
-              </div>
-              <button id="organize-button" class="primary-button organize-primary">自动整理并发布</button>
-              <p class="ops-hint">运行关系挖掘与摘要补全，质量门通过的提案直接发布；合并与清理默认排除。</p>
-              <div class="ops-actions">
-                <button id="agent-run-relations" class="secondary-button">挖掘关系</button>
-                <button id="agent-run-summaries" class="secondary-button">补摘要</button>
-                <button id="agent-run-duplicates" class="secondary-button">查重名</button>
-                <button id="eval-run-button" class="secondary-button">跑评测</button>
-              </div>
-              <div id="agent-run-status" class="ops-status"></div>
-              <div id="eval-metrics" class="ops-metrics"></div>
-              <div id="relation-types" class="ops-types"></div>
-              <h3 class="workshop-heading skill-heading">技能目录 <b id="skill-total">0</b></h3>
-              <div class="ops-grid">
-                <div class="ops-card"><span>可模型调用</span><strong id="skill-invocable">—</strong><small id="skill-harness-note"></small></div>
-                <div class="ops-card"><span>治理异常</span><strong id="skill-issues">—</strong><small id="skill-issue-note"></small></div>
-              </div>
-              <div id="skill-states" class="ops-types"></div>
-              <div id="skill-conflicts" class="skill-conflicts"></div>
-            </section>
-            <section><h3 class="workshop-heading">主动学习候选对 <b id="pair-count">0</b></h3><div id="pair-hints"><p class="empty-note">生成挖掘上下文后，这里只展示值得 LLM 复核的节点对，不自动创建关系。</p></div></section>
-            <section><h3 class="workshop-heading">模型提案与质量门</h3><div id="proposal-list"><p class="empty-note">LLM 可通过 MCP 的 knowledge_propose 提交候选；模型置信度不会替代证据质量。</p></div></section>
-            <section><h3 class="workshop-heading">挖掘模型评估</h3><div id="evaluation-list"></div></section>
-          </div>
-        </section>
-
-        <section id="reader-stage" class="reader-stage hidden" aria-label="知识阅读">
-          <aside class="reader-library">
-            <header>
-              <div><span class="drawer-eyebrow">KNOWLEDGE LIBRARY</span><h2>文档 <b id="reader-doc-count">0</b></h2></div>
-              <button id="reader-close" class="drawer-close" aria-label="关闭阅读">×</button>
-            </header>
-            <div class="reader-search"><input id="reader-search-input" type="search" placeholder="按标题、摘要或标签筛选…" autocomplete="off" /></div>
-            <div id="reader-doc-list" class="reader-doc-list"><p class="empty-note">正在加载文档…</p></div>
-            <footer><span id="reader-quality">—</span></footer>
-          </aside>
-          <article class="reader-document">
-            <div id="reader-empty" class="reader-empty">
-              <span class="welcome-star">✦</span>
-              <h2>选择一篇文档开始阅读</h2>
-              <p>知识按原始文档还原成有序章节，保留标题、代码块与表格结构。</p>
+          <section id="left-tab-search" class="left-tab-panel" role="tabpanel">
+            <div id="results-drawer" class="left-results-box">
+              <div class="left-results-head"><h2>检索结果 <b id="result-count">0</b></h2></div>
+              <div class="filters"><button type="button" class="active" data-kind="all">全部</button><button type="button" data-kind="concept">概念</button><button type="button" data-kind="topic">主题</button><button type="button" data-kind="assertion">断言</button><button type="button" data-kind="relation">关系</button></div>
+              <div id="results" class="results"></div>
+              <p id="search-error-note" class="search-error-note hidden" role="alert"></p>
+              <button id="search-retry-button" type="button" class="secondary-button hidden">重试检索</button>
+              <button id="load-more" type="button" class="load-more hidden">加载更多</button>
+              <footer class="search-stats"><span>Canonical <b id="stat-knowledge">—</b></span><span>修订 <b id="stat-revisions">—</b></span><span>证据 <b id="stat-evidence">—</b></span></footer>
             </div>
-            <div id="reader-content" class="reader-content hidden">
-              <div class="reader-layout">
-                <nav id="reader-toc" class="reader-outline" aria-label="文档大纲">
-                  <div class="reader-outline-head">
-                    <span>大纲</span>
-                    <b id="reader-toc-count">0</b>
-                  </div>
-                  <div id="reader-toc-items" class="reader-outline-items"></div>
-                </nav>
-                <div class="reader-main">
-                  <header class="reader-doc-header">
-                    <div class="reader-crumbs"><span id="reader-doc-file"></span></div>
-                    <h1 id="reader-doc-title"></h1>
-                    <p id="reader-doc-summary" class="reader-doc-summary"></p>
-                    <div id="reader-doc-tags" class="reader-doc-tags"></div>
-                    <div class="reader-doc-meta"><span>章节 <b id="reader-doc-sections">—</b></span><span>字数 <b id="reader-doc-chars">—</b></span><span>质量 <b id="reader-doc-quality">—</b></span></div>
-                  </header>
-                  <div id="reader-sections" class="reader-sections"></div>
+            <div class="search-footer-meta">
+              <div id="search-summary" class="search-summary hidden"><span><b id="summary-nodes">0</b> 片知识云</span><i></i><span><b id="summary-edges">0</b> 条真实关系</span><i></i><span id="summary-snapshot">固定快照</span></div>
+              <div id="suggestions" class="suggestions"><button type="button" data-query="检索">检索机制</button><button type="button" data-query="关系">知识关系</button><button type="button" data-query="审计">审计追踪</button></div>
+              <div class="dock-footer"><span id="search-status">本地 Canonical Graph · 只读检索</span><label>云密度 <input id="density" type="range" min="60" max="180" value="100" /><output id="density-value">100%</output></label></div>
+            </div>
+          </section>
+
+          <section id="left-tab-review" class="left-tab-panel hidden" role="tabpanel">
+            <p id="review-scope-note" class="panel-note">当前显式范围中已到期的活动对象。</p>
+            <div class="panel-actions"><button id="refresh-due-button" type="button" class="secondary-button">刷新到期队列</button></div>
+            <div id="review-list" class="left-panel-scroll"></div>
+            <p id="review-empty" class="empty-note">当前范围暂无到期复习项。</p>
+          </section>
+
+          <section id="left-tab-governance" class="left-tab-panel hidden" role="tabpanel">
+            <div class="panel-actions"><button type="button" data-open-workshop class="secondary-button">挖掘与整理工具</button></div>
+            <div id="workbench-proposal-list" class="left-panel-scroll"></div>
+          </section>
+
+          <section id="left-tab-jobs" class="left-tab-panel hidden" role="tabpanel">
+            <div class="panel-actions"><button id="refresh-jobs-button" type="button" class="secondary-button">刷新任务</button></div>
+            <p id="jobs-status-note" class="panel-note" role="status"></p>
+            <div id="jobs-list" class="left-panel-scroll"></div>
+          </section>
+
+          <section id="left-tab-harness" class="left-tab-panel hidden" role="tabpanel">
+            <div id="harness-decision-summary" class="harness-summary panel-note"></div>
+            <div class="panel-actions two-col"><button id="consolidate-dry-run-button" type="button" class="secondary-button">生成整理预演</button><button id="consolidate-run-button" type="button" class="secondary-button">确认结算</button></div>
+            <p id="harness-status" class="panel-note" role="status"></p>
+            <div id="captures-list" class="left-panel-scroll"></div>
+          </section>
+        </aside>
+
+        <section id="universe" aria-label="知识宇宙与文档阅读">
+          <canvas id="canvas" aria-label="高斯知识宇宙：拖拽旋转、滚轮缩放、点击知识云"></canvas>
+          <div class="scene-vignette" aria-hidden="true"></div>
+          <section id="welcome" class="welcome"><span class="welcome-star">✦</span><h1>探索知识，<span>看见涌现。</span></h1><p>搜索知识、核验证据，在同一个视图里复习与治理。</p><div class="welcome-actions"><button id="welcome-demo-button" type="button" class="secondary-button">载入合成示例</button><button id="welcome-import-button" type="button" class="secondary-button">导入文档</button></div></section>
+          <div id="scene-heading" class="scene-heading hidden"><span class="scene-query-mark">✦</span><div><strong id="scene-query"></strong><span id="scene-subtitle"></span></div><button id="clear-scene" type="button" aria-label="清空场景">×</button></div>
+          <div id="scene-legend" class="scene-legend hidden"><span><i class="concept"></i>概念</span><span><i class="topic"></i>主题</span><span><i class="assertion"></i>断言</span><span><i class="relation"></i>关系</span></div>
+          <div id="scene-hint" class="scene-hint">拖拽旋转 · 滚轮缩放 · 点击高斯云查看知识</div>
+
+          <div class="scene-tools">
+            <button id="replay-button" type="button" class="floating-tool" title="重播涌现动画"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M5 15a8 8 0 1 0 1-7"/></svg><span>重播涌现</span></button>
+            <button id="rotate-button" type="button" class="floating-tool" aria-pressed="false" title="自动环绕"><svg viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M6 8a7 7 0 0 1 12-2l2 2M4 16l2 2a7 7 0 0 0 12-2"/></svg><span>自动环绕</span></button>
+            <div id="relation-legend" class="relation-legend hidden"></div>
+            <button id="edges-button" type="button" class="floating-tool" aria-pressed="true" title="显示或隐藏真实关系"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="m7 11 10-5M7 13l10 5"/></svg><span>真实关系</span></button>
+            <button id="reset-button" type="button" class="floating-tool icon-only" title="重置视角"><svg viewBox="0 0 24 24"><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/><circle cx="12" cy="12" r="5"/></svg></button>
+            <button id="capture-button" type="button" class="floating-tool icon-only" title="保存场景截图"><svg viewBox="0 0 24 24"><path d="M4 7h4l2-3h4l2 3h4v13H4z"/><circle cx="12" cy="13" r="4"/></svg></button>
+          </div>
+
+          <div class="universe-toolbar">
+            <button id="list-view-button" type="button" class="floating-tool" aria-pressed="false">列表视图</button>
+            <button id="mobile-left-toggle" type="button" class="floating-tool mobile-only">搜索 / 任务</button>
+            <button id="mobile-right-toggle" type="button" class="floating-tool mobile-only">详情</button>
+          </div>
+
+          <div id="universe-list" class="universe-list hidden" role="listbox" aria-label="知识列表视图"></div>
+          <div id="loading" class="loading hidden"><span></span><p>知识正在检索…</p></div>
+
+          <div id="center-document-view" class="center-document-view hidden">
+            <div class="center-doc-bar"><button id="center-doc-back" type="button" class="secondary-button">← 返回知识宇宙</button></div>
+            <section id="reader-stage" class="reader-stage" aria-label="知识阅读">
+              <aside class="reader-library">
+                <header>
+                  <div><span class="drawer-eyebrow">KNOWLEDGE LIBRARY</span><h2>文档 <b id="reader-doc-count">0</b></h2></div>
+                  <button id="reader-close" class="drawer-close" type="button" aria-label="关闭阅读">×</button>
+                </header>
+                <div class="reader-search"><input id="reader-search-input" type="search" placeholder="按标题、摘要或标签筛选…" autocomplete="off" /></div>
+                <div id="reader-doc-list" class="reader-doc-list"><p class="empty-note">正在加载文档…</p></div>
+                <footer><span id="reader-quality">—</span></footer>
+              </aside>
+              <article class="reader-document">
+                <div id="reader-empty" class="reader-empty">
+                  <span class="welcome-star">✦</span>
+                  <h2>选择一篇文档开始阅读</h2>
+                  <p>知识按原始文档还原成有序章节，保留标题、代码块与表格结构。</p>
                 </div>
-              </div>
-            </div>
-          </article>
-        </section>
-
-        <section id="settings-drawer" class="drawer settings-drawer hidden" aria-label="模型 API 设置">
-          <header>
-            <div><span class="drawer-eyebrow">MODEL PROVIDERS</span><h2>模型 API</h2></div>
-            <button class="drawer-close" data-close="settings" aria-label="关闭设置">×</button>
-          </header>
-          <div class="drawer-scroll">
-            <p id="settings-path" class="settings-note"></p>
-            <div id="settings-vector-state" class="settings-vector"></div>
-
-            <div class="settings-role" data-role="embedding">
-              <div class="settings-role-head"><strong>Embedding</strong><span class="settings-badge" data-badge="embedding">未配置</span></div>
-              <label>provider<select data-field="provider"><option value="none">关闭</option><option value="openai">openai 兼容</option></select></label>
-              <label>base_url<input data-field="base_url" placeholder="http://127.0.0.1:5101/v1" /></label>
-              <label>model<input data-field="model" placeholder="qwen3-embedding-0.6b" /></label>
-              <label>dim<input data-field="dim" type="number" min="1" max="8192" /></label>
-              <label>api_key<input data-field="api_key" type="password" placeholder="留空则不修改" /></label>
-              <label class="settings-check"><input data-field="allow_remote" type="checkbox" /> 允许远程端点（本地知识会发送到该服务）</label>
-              <div class="settings-actions">
-                <button data-action="probe" data-role="embedding">测试连接</button>
-                <button data-action="save" data-role="embedding">保存并应用</button>
-              </div>
-            </div>
-
-            <div class="settings-role" data-role="rerank">
-              <div class="settings-role-head"><strong>Rerank</strong><span class="settings-badge" data-badge="rerank">未配置</span></div>
-              <label>provider<select data-field="provider"><option value="none">关闭</option><option value="cohere">Cohere / vLLM-v1</option><option value="jina">Jina / vLLM-v2</option><option value="tei">TEI</option></select></label>
-              <label>base_url<input data-field="base_url" placeholder="http://127.0.0.1:8080" /></label>
-              <label>model<input data-field="model" placeholder="bge-reranker-v2-m3" /></label>
-              <label>top_n<input data-field="top_n" type="number" min="1" max="200" /></label>
-              <label>api_key<input data-field="api_key" type="password" placeholder="留空则不修改" /></label>
-              <label class="settings-check"><input data-field="allow_remote" type="checkbox" /> 允许远程端点</label>
-              <div class="settings-actions">
-                <button data-action="probe" data-role="rerank">测试连接</button>
-                <button data-action="save" data-role="rerank">保存并应用</button>
-              </div>
-            </div>
-
-            <div class="settings-role" data-role="llm">
-              <div class="settings-role-head"><strong>LLM</strong><span class="settings-badge" data-badge="llm">未配置</span></div>
-              <label>provider<select data-field="provider"><option value="none">关闭</option><option value="openai">openai 兼容</option></select></label>
-              <label>base_url<input data-field="base_url" placeholder="http://127.0.0.1:8080/v1" /></label>
-              <label>model<input data-field="model" placeholder="qwen2.5-7b-instruct" /></label>
-              <label>max_output_tokens<input data-field="max_output_tokens" type="number" min="64" max="32768" /></label>
-              <label>api_key<input data-field="api_key" type="password" placeholder="留空则不修改" /></label>
-              <label class="settings-check"><input data-field="allow_remote" type="checkbox" /> 允许远程端点（本地知识会发送到该服务）</label>
-              <div class="settings-actions">
-                <button data-action="probe" data-role="llm">测试连接</button>
-                <button data-action="save" data-role="llm">保存并应用</button>
-              </div>
-            </div>
-
-            <div class="settings-vectors">
-              <h3>向量索引</h3>
-              <p class="settings-note">换 embedding 模型后，旧向量与新模型不可混用，语义检索会关闭直到重建完成。</p>
-              <div class="settings-actions">
-                <button data-action="adopt">声明已有向量归属</button>
-                <button data-action="rebuild">重建向量</button>
-                <button data-action="clear">清空向量</button>
-              </div>
-            </div>
+                <div id="reader-content" class="reader-content hidden">
+                  <div class="reader-layout">
+                    <nav id="reader-toc" class="reader-outline" aria-label="文档大纲">
+                      <div class="reader-outline-head">
+                        <span>大纲</span>
+                        <b id="reader-toc-count">0</b>
+                      </div>
+                      <div id="reader-toc-items" class="reader-outline-items"></div>
+                    </nav>
+                    <div class="reader-main">
+                      <header class="reader-doc-header">
+                        <div class="reader-crumbs"><span id="reader-doc-file"></span></div>
+                        <h1 id="reader-doc-title"></h1>
+                        <p id="reader-doc-summary" class="reader-doc-summary"></p>
+                        <div id="reader-doc-tags" class="reader-doc-tags"></div>
+                        <div class="reader-doc-meta"><span>章节 <b id="reader-doc-sections">—</b></span><span>字数 <b id="reader-doc-chars">—</b></span><span>质量 <b id="reader-doc-quality">—</b></span></div>
+                      </header>
+                      <div id="reader-sections" class="reader-sections"></div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </section>
           </div>
         </section>
 
-        <section id="help-drawer" class="drawer help-drawer hidden"><header><div><span class="drawer-eyebrow">QUICK GUIDE</span><h2>看见知识如何连接</h2></div><button class="drawer-close" data-close="help" aria-label="关闭指南">×</button></header><div class="drawer-scroll"><div class="guide-step"><b>01</b><div><h3>搜索，让知识云聚合</h3><p>输入概念或问题。检索命中的知识会从弥散粒子聚成高斯云。</p></div></div><div class="guide-step"><b>02</b><div><h3>观察真实关系涌现</h3><p>连线与流动粒子仅来自 Canonical Relation，不按视觉相似度虚构。</p></div></div><div class="guide-step"><b>03</b><div><h3>点击，追溯证据与修订</h3><p>点击任意知识云查看权威内容；审计抽屉保留固定快照和执行轨迹。</p></div></div><div class="guide-step"><b>⌘</b><div><h3>空间操作</h3><p>拖拽旋转，滚轮缩放，按 / 聚焦搜索，按 Esc 收起抽屉。</p></div></div></div></section>
-
-        <div class="search-dock">
-          <div id="search-summary" class="search-summary hidden"><span><b id="summary-nodes">0</b> 片知识云</span><i></i><span><b id="summary-edges">0</b> 条真实关系</span><i></i><span id="summary-snapshot">固定快照</span></div>
-          <form id="search-form" class="prompt-box"><span class="prompt-star">✦</span><input id="search-input" autocomplete="off" placeholder="搜索知识，观察高斯云与关系涌现…" aria-label="搜索知识" /><button id="search-submit" type="submit" aria-label="开始探索"><svg viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></svg></button></form>
-          <div id="suggestions" class="suggestions"><button data-query="检索">检索机制</button><button data-query="关系">知识关系</button><button data-query="审计">审计追踪</button></div>
-          <div class="dock-footer"><span id="search-status">本地 Canonical Graph · 只读检索</span><label>云密度 <input id="density" type="range" min="60" max="180" value="100" /><output id="density-value">100%</output></label></div>
-        </div>
-        <div id="loading" class="loading hidden"><span></span><p>知识正在涌现…</p></div>
+        <aside id="inspector-drawer" class="drawer inspector-drawer hidden" aria-label="知识详情">
+          <header><div><span class="drawer-eyebrow">KNOWLEDGE OBJECT</span><h2>知识详情</h2></div><button class="drawer-close" type="button" data-close="inspector" aria-label="关闭详情">×</button></header>
+          <div class="detail-heading"><span id="detail-kind" class="kind-label"></span><h2 id="detail-title">选择一条结果查看详情</h2><button id="copy-id" type="button" title="复制知识 ID"><code id="detail-id"></code><span>⧉</span></button>
+            <div class="detail-badges"><span id="detail-validity" class="text-badge status-badge">有效期：有效期未知</span><span id="detail-recall-status" class="text-badge status-badge">召回：未提供</span></div>
+            <p id="detail-identity-note" class="identity-note hidden"></p>
+          </div>
+          <div class="tabs"><button type="button" class="active" data-tab="overview">概览</button><button type="button" data-tab="evidence">证据 <b id="evidence-count">0</b></button></div>
+          <div class="drawer-scroll">
+            <section id="tab-overview" class="tab-pane"><p id="detail-summary" class="detail-summary"></p><p id="summary-provenance" class="summary-provenance">Canonical 当前修订 · 非实时生成</p><div id="summary-draft" class="summary-draft hidden"><span>自动抽取草稿 · 未写入 Canonical</span><p id="summary-draft-text"></p></div>
+              <button id="detail-read-source" type="button" class="secondary-button" disabled>在文档中阅读</button>
+              <p id="detail-source-note" class="source-note">选择知识后可定位原文。</p>
+              <div class="meta-row"><span>生命周期 <b id="detail-state"></b></span><span>修订 <b id="detail-revision"></b></span></div>
+              <h3>为什么出现</h3><div id="rank-explanation" class="rank-explanation"></div>
+              <h3>记忆反馈（意见不改变排序；已采用/纠正作用于后续召回）</h3>
+              <div class="feedback-grid">
+                <button id="feedback-helpful" type="button" class="secondary-button" title="仅记录意见信箱，不改变排序">有帮助（意见）</button>
+                <button id="feedback-unhelpful" type="button" class="secondary-button" title="仅记录意见信箱，不改变排序">无帮助（意见）</button>
+                <button id="feedback-applied" type="button" class="secondary-button">已采用</button>
+                <button id="feedback-correct" type="button" class="secondary-button">需要纠正</button>
+              </div>
+              <div class="feedback-grid recall-grid">
+                <button id="recall-dormant" type="button" class="secondary-button">休眠</button>
+                <button id="recall-retire" type="button" class="secondary-button">退休</button>
+                <button id="recall-resume" type="button" class="secondary-button" title="将休眠项恢复为活跃，不影响已退休项">唤醒休眠</button>
+                <button id="recall-restore" type="button" class="secondary-button" title="恢复已退休项，不是物理删除">恢复退休</button>
+              </div>
+              <h3>关系参与者</h3><div id="detail-relations"></div><h3>固定快照</h3><code id="detail-snapshot" class="hash"></code>
+            </section>
+            <section id="tab-evidence" class="tab-pane hidden"><div id="evidence-list"></div></section>
+            <section id="governance-detail-panel" class="governance-detail-panel hidden" aria-label="提案详情"></section>
+            <section id="changeset-panel" class="changeset-panel hidden" aria-label="变更集"></section>
+          </div>
+          <div id="memory-action-status" class="memory-action-status" role="status" aria-live="polite"></div>
+        </aside>
       </main>
+
+      <section id="audit-drawer" class="drawer audit-drawer hidden" aria-label="审计追踪">
+        <header><div><span class="drawer-eyebrow">OBSERVABLE EXECUTION</span><h2>审计追踪</h2></div><button class="drawer-close" type="button" data-close="audit" aria-label="关闭审计">×</button></header>
+        <div class="drawer-scroll"><div class="audit-state"><span>当前状态</span><strong id="audit-status">未开始</strong></div><div class="audit-meta"><span>OPERATION</span><code id="audit-operation">—</code><span>SNAPSHOT</span><code id="audit-snapshot">—</code><span>CANDIDATE ROOT</span><code id="audit-root">—</code></div><div id="trace-list" class="trace-list"><p class="empty-note">完成一次检索后，这里会显示全候选、融合与分页的可观察执行轨迹。</p></div><button id="manifest-button" type="button" class="secondary-button">读取完整审计清单</button><pre id="manifest-view" class="hidden"></pre><p class="audit-note">搜索审计不等同于全三维 certified；三维认证由独立重放流程完成。</p></div>
+      </section>
+
+      <section id="workshop-drawer" class="drawer workshop-drawer hidden" aria-label="知识整理工具">
+        <header><div><span class="drawer-eyebrow">LLM KNOWLEDGE GOVERNANCE</span><h2>关系挖掘与清洗 <b id="proposal-count">0</b></h2></div><button class="drawer-close" type="button" data-close="workshop" aria-label="关闭整理">×</button></header>
+        <div class="workshop-actions"><button id="mine-button" type="button" class="secondary-button">生成 LLM 挖掘上下文</button><button id="refresh-workshop" type="button" class="secondary-button">刷新候选</button></div>
+        <div class="drawer-scroll">
+          <div class="pipeline-strip"><span>候选</span><i>→</i><span>质量门</span><i>→</i><span>分层评估</span><i>→</i><span>发布</span></div>
+          <div id="diagnostics-summary" class="diagnostics-summary"><p class="empty-note">读取整理诊断…</p></div>
+          <section class="ops-section">
+            <h3 class="workshop-heading">知识治理运行 <b id="agent-run-count">0</b></h3>
+            <div class="ops-grid">
+              <div class="ops-card"><span>结论完整性</span><strong id="ops-integrity">—</strong><small id="ops-integrity-note"></small></div>
+              <div class="ops-card"><span>交叉佐证</span><strong id="ops-corroborated">—</strong><small id="ops-corroborated-note"></small></div>
+              <div class="ops-card"><span>冲突/过期</span><strong id="ops-conflicts">—</strong><small>需人工复核</small></div>
+              <div class="ops-card"><span>语义关系</span><strong id="ops-relations">—</strong><small id="ops-relations-note"></small></div>
+            </div>
+            <button id="organize-button" type="button" class="primary-button organize-primary">生成整理预演</button>
+            <p class="ops-hint">运行关系挖掘与摘要补全，默认只生成整理预演和提案；需逐条人工确认后发布，合并与清理默认排除。</p>
+            <div class="ops-actions">
+              <button id="agent-run-relations" type="button" class="secondary-button">挖掘关系</button>
+              <button id="agent-run-summaries" type="button" class="secondary-button">补摘要</button>
+              <button id="agent-run-duplicates" type="button" class="secondary-button">查重名</button>
+              <button id="eval-run-button" type="button" class="secondary-button">跑评测</button>
+            </div>
+            <div id="agent-run-status" class="ops-status"></div>
+            <div id="eval-metrics" class="ops-metrics"></div>
+            <div id="relation-types" class="ops-types"></div>
+            <h3 class="workshop-heading skill-heading">技能目录 <b id="skill-total">0</b></h3>
+            <div class="ops-grid">
+              <div class="ops-card"><span>可模型调用</span><strong id="skill-invocable">—</strong><small id="skill-harness-note"></small></div>
+              <div class="ops-card"><span>治理异常</span><strong id="skill-issues">—</strong><small id="skill-issue-note"></small></div>
+            </div>
+            <div id="skill-states" class="ops-types"></div>
+            <div id="skill-conflicts" class="skill-conflicts"></div>
+          </section>
+          <section><h3 class="workshop-heading">主动学习候选对 <b id="pair-count">0</b></h3><div id="pair-hints"><p class="empty-note">生成挖掘上下文后，这里只展示值得 LLM 复核的节点对，不自动创建关系。</p></div></section>
+          <section><h3 class="workshop-heading">模型提案与质量门</h3><div id="proposal-list"><p class="empty-note">LLM 可通过 MCP 的 knowledge_propose 提交候选；模型置信度不会替代证据质量。</p></div></section>
+          <section><h3 class="workshop-heading">挖掘模型评估</h3><div id="evaluation-list"></div></section>
+        </div>
+      </section>
+
+      <section id="settings-drawer" class="drawer settings-drawer hidden" aria-label="模型 API 设置">
+        <header>
+          <div><span class="drawer-eyebrow">MODEL PROVIDERS</span><h2>模型 API</h2></div>
+          <button class="drawer-close" type="button" data-close="settings" aria-label="关闭设置">×</button>
+        </header>
+        <div class="drawer-scroll">
+          <p id="settings-path" class="settings-note"></p>
+          <div id="settings-vector-state" class="settings-vector"></div>
+
+          <div class="settings-role" data-role="embedding">
+            <div class="settings-role-head"><strong>Embedding</strong><span class="settings-badge" data-badge="embedding">未配置</span></div>
+            <label>provider<select data-field="provider"><option value="none">关闭</option><option value="openai">openai 兼容</option></select></label>
+            <label>base_url<input data-field="base_url" placeholder="http://127.0.0.1:5101/v1" /></label>
+            <label>model<input data-field="model" placeholder="qwen3-embedding-0.6b" /></label>
+            <label>dim<input data-field="dim" type="number" min="1" max="8192" /></label>
+            <label>api_key<input data-field="api_key" type="password" placeholder="留空则不修改" /></label>
+            <label class="settings-check"><input data-field="allow_remote" type="checkbox" /> 允许远程端点（本地知识会发送到该服务）</label>
+            <div class="settings-actions">
+              <button type="button" data-action="probe" data-role="embedding">测试连接</button>
+              <button type="button" data-action="save" data-role="embedding">保存并应用</button>
+            </div>
+          </div>
+
+          <div class="settings-role" data-role="rerank">
+            <div class="settings-role-head"><strong>Rerank</strong><span class="settings-badge" data-badge="rerank">未配置</span></div>
+            <label>provider<select data-field="provider"><option value="none">关闭</option><option value="cohere">Cohere / vLLM-v1</option><option value="jina">Jina / vLLM-v2</option><option value="tei">TEI</option></select></label>
+            <label>base_url<input data-field="base_url" placeholder="http://127.0.0.1:8080" /></label>
+            <label>model<input data-field="model" placeholder="bge-reranker-v2-m3" /></label>
+            <label>top_n<input data-field="top_n" type="number" min="1" max="200" /></label>
+            <label>api_key<input data-field="api_key" type="password" placeholder="留空则不修改" /></label>
+            <label class="settings-check"><input data-field="allow_remote" type="checkbox" /> 允许远程端点</label>
+            <div class="settings-actions">
+              <button type="button" data-action="probe" data-role="rerank">测试连接</button>
+              <button type="button" data-action="save" data-role="rerank">保存并应用</button>
+            </div>
+          </div>
+
+          <div class="settings-role" data-role="llm">
+            <div class="settings-role-head"><strong>LLM</strong><span class="settings-badge" data-badge="llm">未配置</span></div>
+            <label>provider<select data-field="provider"><option value="none">关闭</option><option value="openai">openai 兼容</option></select></label>
+            <label>base_url<input data-field="base_url" placeholder="http://127.0.0.1:8080/v1" /></label>
+            <label>model<input data-field="model" placeholder="qwen2.5-7b-instruct" /></label>
+            <label>max_output_tokens<input data-field="max_output_tokens" type="number" min="64" max="32768" /></label>
+            <label>api_key<input data-field="api_key" type="password" placeholder="留空则不修改" /></label>
+            <label class="settings-check"><input data-field="allow_remote" type="checkbox" /> 允许远程端点（本地知识会发送到该服务）</label>
+            <div class="settings-actions">
+              <button type="button" data-action="probe" data-role="llm">测试连接</button>
+              <button type="button" data-action="save" data-role="llm">保存并应用</button>
+            </div>
+          </div>
+
+          <div class="settings-vectors">
+            <h3>向量索引</h3>
+            <p class="settings-note">换 embedding 模型后，旧向量与新模型不可混用，语义检索会关闭直到重建完成。</p>
+            <div class="settings-actions">
+              <button type="button" data-action="adopt">声明已有向量归属</button>
+              <button type="button" data-action="rebuild">重建向量</button>
+              <button type="button" data-action="clear">清空向量</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="help-drawer" class="drawer help-drawer hidden" aria-label="使用指南"><header><div><span class="drawer-eyebrow">QUICK GUIDE</span><h2>看见知识如何连接</h2></div><button class="drawer-close" type="button" data-close="help" aria-label="关闭指南">×</button></header><div class="drawer-scroll"><div class="guide-step"><b>01</b><div><h3>搜索，让知识云聚合</h3><p>顶部输入概念或问题，左侧显示结果，中央呈现关系或等价列表。</p></div></div><div class="guide-step"><b>02</b><div><h3>观察真实关系涌现</h3><p>连线与流动粒子仅来自 Canonical Relation，不按视觉相似度虚构。</p></div></div><div class="guide-step"><b>03</b><div><h3>点击，追溯证据与修订</h3><p>点击任意结果或节点查看权威内容；右侧详情始终保留当前选中对象。</p></div></div><div class="guide-step"><b>⌘</b><div><h3>空间操作</h3><p>拖拽旋转，滚轮缩放，按 / 聚焦搜索，按 Esc 收起浮层与小屏抽屉。</p></div></div></div></section>
+
+      <div id="import-dialog" class="import-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="import-dialog-title">
+        <form id="import-form" class="import-card">
+          <h2 id="import-dialog-title">导入文档</h2>
+          <p class="import-note">文本先写入受控导入目录，再按解析、证据建立、索引、可检索四阶段执行。</p>
+          <label>文件名（可留空，默认 notes.md）<input id="import-filename" name="filename" placeholder="notes.md" /></label>
+          <label>文档内容<textarea id="import-text" name="text" rows="10" placeholder="粘贴或输入 Markdown 正文…" required></textarea></label>
+          <div id="import-progress" class="import-progress" aria-live="polite"></div>
+          <div class="import-actions">
+            <button id="demo-load-button" type="button" class="secondary-button">载入合成示例</button>
+            <button id="import-close-button" type="button" class="secondary-button">关闭</button>
+            <button id="import-submit-button" type="submit" class="primary-button">开始导入</button>
+          </div>
+        </form>
+      </div>
+
       <div id="toast" class="toast" role="status"></div>
     </div>
     <script type="module" src="/src/main.ts"></script>

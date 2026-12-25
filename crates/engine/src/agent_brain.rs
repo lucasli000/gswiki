@@ -141,6 +141,7 @@ pub fn get_context(
             budget: request.budget,
             memory_limit: Some(DEFAULT_MEMORY_LIMIT),
             allowlist: None,
+            memory_scope: None,
         },
     )?;
 

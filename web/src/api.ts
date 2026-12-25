@@ -87,7 +87,9 @@ export async function api<T>(
       signal: init?.signal ?? controller.signal,
     });
     const body = await response.json().catch(() => ({}));
-    if (response.status === 401) unauthorizedHandler?.();
+    if (response.status === 401 || (response.status === 403 && !bearerToken && !csrfToken)) {
+      unauthorizedHandler?.();
+    }
     if (!response.ok) {
       throw new ApiError(body.error || `请求失败 (${response.status})`, response.status);
     }

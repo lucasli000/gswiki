@@ -6,6 +6,15 @@ export interface KnowledgeItem {
   kind: string;
   title: string;
   summary: string;
+  grounding?: string | null;
+  usability?: number | null;
+  recall_status?: string | null;
+  validity?: string | null;
+  direct_relevance?: number | null;
+  relevance?: number | null;
+  match_routes?: string[] | string | null;
+  conflicted?: boolean;
+  conflict_state?: string | null;
 }
 export interface TraceStage {
   stage: string;
@@ -17,6 +26,7 @@ export interface TraceStage {
 }
 export interface SearchOutcome {
   operation_id: string;
+  decision_id?: string | null;
   snapshot_id: string;
   slice: {
     items: KnowledgeItem[];
@@ -29,22 +39,41 @@ export interface SearchOutcome {
   audit_status: string;
   cache: string;
 }
+export interface CanonicalPayloadBody {
+  name?: string;
+  summary?: string;
+  description?: string;
+  claim_text?: string;
+  evidence_count?: number;
+  relation?: {
+    predicate_id: string;
+    participants: Array<{ role_id: string; target: { target?: string; id?: string; value?: string } }>;
+  };
+}
 export interface CanonicalDetail {
   knowledge_id: string;
   kind: string;
   state: string;
   revision_no: number;
   head_revision: string | null;
-  payload: {
-    name?: string;
-    summary?: string;
-    description?: string;
-    claim_text?: string;
-    relation?: {
-      predicate_id: string;
-      participants: Array<{ role_id: string; target: { target: string; id?: string; value?: string } }>;
-    };
+  // CanonicalPayload 序列化为 { payload: 类型名, value: 正文 }，旧响应直接平铺字段。
+  payload: CanonicalPayloadBody & {
+    payload?: string;
+    value?: CanonicalPayloadBody;
   };
+  identity?: {
+    requested?: string;
+    resolved?: string;
+    redirected?: boolean;
+  } | null;
+  signal?: {
+    recall_status?: string | null;
+    [key: string]: unknown;
+  } | null;
+  validity?: string | null;
+  recall_status?: string | null;
+  grounding?: string | null;
+  usability?: number | null;
 }
 export interface EvidenceChain {
   effect: string;

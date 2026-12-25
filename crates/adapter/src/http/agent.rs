@@ -59,15 +59,25 @@ pub(super) struct OrganizeRequest {
     max_calls: Option<u32>,
     max_tokens: Option<u64>,
     max_seconds: Option<u64>,
-    /// Publish accepted proposals immediately. The operator asked for the run,
-    /// which is the confirmation; the quality gate still decides per item.
+    /// Publish accepted proposals only when explicitly true; omitted and false
+    /// both leave them for review. The quality gate still decides per item.
     publish: Option<bool>,
     /// Merge and prune are excluded unless this is explicitly set.
     allow_destructive: Option<bool>,
 }
 
+fn organize_policy(
+    publish: Option<bool>,
+    allow_destructive: Option<bool>,
+    principal: &Principal,
+) -> gswiki_engine::PublishPolicy {
+    gswiki_engine::PublishPolicy::from_options(publish, allow_destructive)
+        .with_reviewer(principal.actor())
+}
+
 pub(super) async fn agent_organize(
     State(service): State<HttpService>,
+    Extension(principal): Extension<Principal>,
     Json(request): Json<OrganizeRequest>,
 ) -> ApiResult<Json<Value>> {
     let registry = service.models();
@@ -100,11 +110,7 @@ pub(super) async fn agent_organize(
         max_tokens: request.max_tokens.unwrap_or(160_000),
         max_seconds: request.max_seconds.unwrap_or(420),
     };
-    let policy = gswiki_engine::PublishPolicy {
-        publish: request.publish.unwrap_or(true),
-        allow_destructive: request.allow_destructive.unwrap_or(false),
-        ..Default::default()
-    };
+    let policy = organize_policy(request.publish, request.allow_destructive, &principal);
     let limit = request.limit.unwrap_or(5);
     let summary = service
         .write(move |store| {
@@ -301,4 +307,27 @@ pub(super) async fn agent_autonomy_stats() -> Json<Value> {
         "note": "自主性统计需要 agent_brain 实例持久化，当前为占位",
         "gradients": ["auto_execute", "execute_with_notification", "batch_request", "immediate_request", "reject"]
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn organize_policy_binds_the_http_principal() {
+        let principal = Principal::from_token(&gswiki_engine::access::AccessToken {
+            token_id: "organizer".into(),
+            label: "test".into(),
+            scopes: vec!["admin".into()],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+        });
+
+        let policy = organize_policy(Some(true), None, &principal);
+
+        assert!(policy.publish);
+        assert_eq!(policy.reviewer.as_deref(), Some("remote:organizer"));
+    }
 }

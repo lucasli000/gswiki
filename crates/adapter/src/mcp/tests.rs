@@ -1,6 +1,6 @@
 use super::*;
-use gswiki_domain::CanonicalPayload;
-use gswiki_engine::CommandControl;
+use gswiki_domain::{CanonicalPayload, EvidenceId, SourceId, SourceRevisionId};
+use gswiki_engine::{CommandControl, EvidenceService, RegisterEvidenceInput};
 
 fn request(id: i64, method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -65,7 +65,7 @@ fn full_surface_has_core_and_deprecated_legacy() {
     let mut service = McpService::new(&mut store).with_surface(McpSurface::Full);
     let response = service.handle(request(1, "tools/list", json!({}))).unwrap();
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 48);
+    assert_eq!(tools.len(), 49);
 
     let core_names = ["read", "list", "write", "search", "exec", "state"];
     let names: Vec<&str> = tools
@@ -79,7 +79,7 @@ fn full_surface_has_core_and_deprecated_legacy() {
         .iter()
         .filter(|tool| !core_names.contains(&tool["name"].as_str().unwrap()))
         .collect();
-    assert_eq!(legacy.len(), 42);
+    assert_eq!(legacy.len(), 43);
     for tool in &legacy {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -99,7 +99,7 @@ fn full_surface_has_core_and_deprecated_legacy() {
             .iter()
             .filter(|tool| successor(tool["name"].as_str().unwrap()).is_some())
             .count(),
-        42
+        43
     );
     let fs_read = tools.iter().find(|tool| tool["name"] == "fs_read").unwrap();
     assert!(fs_read["description"]
@@ -350,6 +350,7 @@ fn workshop_tools_gate_ungrounded_model_output() {
         .unwrap();
     let proposal = tool_payload(&proposed);
     assert_eq!(proposal["items"][0]["status"], "needs_evidence");
+    assert_eq!(proposal["items"][0]["actor"], "local");
     let proposal_id = proposal["items"][0]["proposal_id"].as_str().unwrap();
     let applied = service
             .handle(request(
@@ -435,4 +436,530 @@ fn write_proposal_cannot_promote_memory_into_canonical() {
         })
         .unwrap();
     assert_eq!(captures, 0, "denied write must not stage a capture");
+}
+
+fn mcp_principal(token_id: &str) -> crate::security::Principal {
+    crate::security::Principal::from_token(&gswiki_engine::access::AccessToken {
+        token_id: token_id.into(),
+        label: "test".into(),
+        scopes: vec!["admin".into()],
+        created_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: None,
+        last_used_at: None,
+        revoked_at: None,
+    })
+}
+
+fn mcp_relation_fixture(store: &mut Store) -> (KnowledgeId, KnowledgeId, EvidenceId) {
+    let subject = KnowledgeId::new();
+    let object = KnowledgeId::new();
+    let revision = CanonicalEngine::new(store)
+        .publish(
+            subject.clone(),
+            CanonicalPayload::Concept {
+                name: "MCP Workshop Subject".into(),
+                aliases: vec![],
+                summary: "A subject with linked evidence".into(),
+            },
+            None,
+            CommandControl::new("fixture", "subject", "mcp-workshop-subject"),
+        )
+        .unwrap()
+        .head_revisions[0]
+        .revision_id
+        .clone();
+    CanonicalEngine::new(store)
+        .publish(
+            object.clone(),
+            CanonicalPayload::Concept {
+                name: "MCP Workshop Object".into(),
+                aliases: vec![],
+                summary: "An object for an audited relation".into(),
+            },
+            None,
+            CommandControl::new("fixture", "object", "mcp-workshop-object"),
+        )
+        .unwrap();
+    let evidence = EvidenceId::new();
+    let source = SourceId::new();
+    let source_revision = SourceRevisionId::new();
+    let evidence_service = EvidenceService::new(store);
+    evidence_service
+        .register_source(&source, "test", "mcp-workshop-source")
+        .unwrap();
+    evidence_service
+        .register_source_revision(
+            &source_revision,
+            &source,
+            Some("1"),
+            "hash",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    evidence_service
+        .register_evidence(&RegisterEvidenceInput {
+            evidence_id: &evidence,
+            source_revision_id: &source_revision,
+            locator: "paragraph 1",
+            excerpt: "The workshop subject explicitly projects to the object",
+            content_hash: "excerpt-hash",
+            subject_id: &subject,
+            subject_revision: &revision,
+            effect: "supports",
+        })
+        .unwrap();
+    (subject, object, evidence)
+}
+
+#[test]
+fn mcp_binds_author_and_reviewer_from_the_principal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let (subject, object, evidence) = mcp_relation_fixture(&mut store);
+    let mut service = McpService::new(&mut store).with_principal(mcp_principal("author"));
+    let proposed = service
+        .handle(request(
+            1,
+            "tools/call",
+            json!({
+                "name": "knowledge_propose",
+                "arguments": {
+                    "model": "test-model",
+                    "actor": "forged-author",
+                    "relations": [{
+                        "subject_id": subject,
+                        "object_id": object,
+                        "predicate_id": "projects_to",
+                        "rationale": "The linked evidence explicitly supports this relation",
+                        "confidence": 0.9,
+                        "evidence_ids": [evidence]
+                    }],
+                    "cleaning": []
+                }
+            }),
+        ))
+        .unwrap();
+    let proposed = tool_payload(&proposed);
+    assert_eq!(proposed["items"][0]["status"], "proposed");
+    assert_eq!(proposed["items"][0]["actor"], "remote:author");
+    let proposal_id = proposed["items"][0]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let self_review = service
+        .handle(request(
+            2,
+            "tools/call",
+            json!({"name": "knowledge_apply", "arguments": {"proposal_id": proposal_id, "confirmed": true}}),
+        ))
+        .unwrap();
+    assert_eq!(self_review["result"]["isError"], true);
+
+    service = service.with_principal(mcp_principal("reviewer"));
+    let applied = service
+        .handle(request(
+            3,
+            "tools/call",
+            json!({"name": "knowledge_apply", "arguments": {"proposal_id": proposal_id, "confirmed": true}}),
+        ))
+        .unwrap();
+    assert_eq!(tool_payload(&applied)["status"], "applied");
+    let actor: String = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT actor FROM cleaning_changeset WHERE idempotency_key=?1",
+            [format!("workshop:{proposal_id}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(actor, "remote:reviewer");
+}
+
+#[test]
+fn memory_access_schema_and_capability_are_registered() {
+    assert_eq!(successor("memory_access"), Some("write"));
+    assert_eq!(
+        crate::security::tool_capability("memory_access"),
+        crate::security::Capability::WriteProposal
+    );
+    let tools = tool_list_for(McpSurface::Full);
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "memory_access")
+        .expect("memory_access must be advertised");
+    let schema = &tool["inputSchema"];
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(required.contains(&"action"));
+    assert!(required.contains(&"operation_id"));
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(["exposed", "opened", "applied"])
+    );
+    assert_eq!(schema["properties"]["knowledge_ids"]["type"], "array");
+    assert_eq!(
+        schema["properties"]["knowledge_ids"]["items"]["type"],
+        "string"
+    );
+    assert_eq!(schema["properties"]["memory_scope"]["type"], "object");
+    for name in ["canonical_search", "memory_retrieve"] {
+        let listed = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap();
+        assert_eq!(
+            listed["inputSchema"]["properties"]["memory_scope"]["type"], "object",
+            "{name} must accept memory_scope"
+        );
+    }
+}
+
+#[test]
+fn memory_review_supports_idempotent_event_id_and_legacy_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store);
+    let listed = service.handle(request(1, "tools/list", json!({}))).unwrap();
+    let review_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "memory_review")
+        .unwrap();
+    assert_eq!(
+        review_tool["inputSchema"]["properties"]["event_id"]["type"],
+        "string"
+    );
+    assert_eq!(
+        review_tool["inputSchema"]["properties"]["occurred_at"]["type"],
+        "string"
+    );
+    assert_eq!(
+        review_tool["inputSchema"]["properties"]["memory_scope"]["type"],
+        "object"
+    );
+    assert_eq!(
+        review_tool["inputSchema"]["required"],
+        json!(["knowledge_id", "quality"])
+    );
+
+    let knowledge_id = KnowledgeId::new();
+    CanonicalEngine::new(service.store)
+        .publish(
+            knowledge_id.clone(),
+            CanonicalPayload::Concept {
+                name: "MCP Review Concept".into(),
+                aliases: vec![],
+                summary: "review idempotency fixture".into(),
+            },
+            None,
+            CommandControl::new("mcp-test", "publish fixture", "mcp-review-idem"),
+        )
+        .unwrap();
+
+    let counted = |store: &Store| -> i64 {
+        store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM canonical_memory_event_log WHERE event_kind='reviewed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let before = counted(service.store);
+    let event_args = json!({
+        "name": "memory_review",
+        "arguments": {
+            "knowledge_id": knowledge_id.as_str(),
+            "quality": 4,
+            "harness_id": "dsh",
+            "event_id": "mcp-review-fixed-1",
+            "occurred_at": "2026-12-24T09:00:00Z",
+            "memory_scope": {"scope_type": "session", "scope_id": "sess-1"}
+        }
+    });
+    let first = service
+        .handle(request(2, "tools/call", event_args.clone()))
+        .unwrap();
+    assert_ne!(first["result"]["isError"], true, "{first}");
+    assert_eq!(counted(service.store) - before, 1);
+    let replay = service
+        .handle(request(3, "tools/call", event_args))
+        .unwrap();
+    assert_ne!(replay["result"]["isError"], true, "{replay}");
+    assert_eq!(
+        counted(service.store) - before,
+        1,
+        "replay must not append reviewed rows"
+    );
+    assert_eq!(tool_payload(&first), tool_payload(&replay));
+
+    let legacy = service
+        .handle(request(
+            4,
+            "tools/call",
+            json!({"name": "memory_review", "arguments": {
+                "knowledge_id": knowledge_id.as_str(), "quality": 3
+            }}),
+        ))
+        .unwrap();
+    assert_ne!(legacy["result"]["isError"], true, "{legacy}");
+    assert!(tool_payload(&legacy).get("interval_days").is_some());
+}
+
+#[test]
+fn memory_access_requires_write_permission_and_validates_arguments() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+
+    // Anonymous local principal has read/search only: hidden from list, denied on call.
+    let mut anonymous =
+        McpService::new(&mut store).with_principal(crate::security::Principal::local());
+    let listed = anonymous
+        .handle(request(1, "tools/list", json!({})))
+        .unwrap();
+    assert!(!listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "memory_access"));
+    let denied = anonymous
+        .handle(request(
+            2,
+            "tools/call",
+            json!({"name": "memory_access", "arguments": {
+                "action": "exposed", "operation_id": "op-1"
+            }}),
+        ))
+        .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(denied["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("EPERM"));
+
+    // Owner passes permission; invalid payloads must fail validation, never hit an unknown-tool stub.
+    let mut owner = McpService::new(&mut store);
+    for bad in [
+        json!({"action": "unknown", "operation_id": "op-1"}),
+        json!({"action": "exposed"}),
+        json!({"action": "exposed", "operation_id": "op-1", "knowledge_ids": "k1"}),
+        json!({"action": "exposed", "operation_id": "op-1", "knowledge_ids": ["k1", 42]}),
+    ] {
+        let response = owner
+            .handle(request(
+                3,
+                "tools/call",
+                json!({"name": "memory_access", "arguments": bad}),
+            ))
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("unknown tool"), "{text}");
+    }
+}
+
+#[test]
+fn memory_access_and_memory_retrieve_dispatch_scope_and_feedback() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store);
+    let knowledge_id = KnowledgeId::new();
+    CanonicalEngine::new(service.store)
+        .publish(
+            knowledge_id.clone(),
+            CanonicalPayload::Concept {
+                name: "Scoped Memory Access Concept".into(),
+                aliases: vec![],
+                summary: "visible through scoped memory_retrieve".into(),
+            },
+            None,
+            CommandControl::new("mcp-test", "publish scope fixture", "mcp-scope-publish"),
+        )
+        .unwrap();
+
+    // canonical_search accepts memory_scope and echoes it on the outcome.
+    let search = service
+        .handle(request(
+            1,
+            "tools/call",
+            json!({"name": "canonical_search", "arguments": {
+                "query": "Scoped Memory Access",
+                "limit": 5,
+                "memory_scope": {"scope_type": "harness", "scope_id": " DSH "}
+            }}),
+        ))
+        .unwrap();
+    assert_ne!(search["result"]["isError"], json!(true), "{search}");
+    let outcome = tool_payload(&search);
+    assert_eq!(outcome["memory_scope"]["scope_type"], "harness");
+    assert_eq!(outcome["memory_scope"]["scope_id"], "dsh");
+
+    // memory_retrieve keeps legacy results and appends operation identity + memory_scope.
+    let retrieved = service
+        .handle(request(
+            2,
+            "tools/call",
+            json!({"name": "memory_retrieve", "arguments": {
+                "query": "Scoped Memory Access",
+                "memory_scope": {"scope_type": "harness", "scope_id": " DSH "}
+            }}),
+        ))
+        .unwrap();
+    assert_ne!(retrieved["result"]["isError"], json!(true), "{retrieved}");
+    let body = tool_payload(&retrieved);
+    assert!(body["results"].is_array());
+    assert!(body["operation_id"].is_string());
+    assert!(body.get("decision_id").is_some());
+    assert!(body.get("rank_state_epoch").is_some());
+    assert_eq!(body["memory_scope"]["scope_type"], "harness");
+    assert_eq!(body["memory_scope"]["scope_id"], "dsh");
+
+    let legacy = service
+        .handle(request(
+            3,
+            "tools/call",
+            json!({"name": "memory_retrieve", "arguments": {"query": "Scoped Memory Access"}}),
+        ))
+        .unwrap();
+    let legacy_body = tool_payload(&legacy);
+    assert!(legacy_body["results"].is_array());
+    assert!(legacy_body["operation_id"].is_string());
+    assert!(legacy_body["memory_scope"].is_null());
+}
+
+#[test]
+fn memory_access_records_exposed_render_feedback_idempotently() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store);
+    let knowledge_id = KnowledgeId::new();
+    let published = CanonicalEngine::new(service.store)
+        .publish(
+            knowledge_id.clone(),
+            CanonicalPayload::Concept {
+                name: "Feedback Target Concept".into(),
+                aliases: vec![],
+                summary: "render manifest feedback target".into(),
+            },
+            None,
+            CommandControl::new(
+                "mcp-test",
+                "publish feedback target",
+                "mcp-feedback-publish",
+            ),
+        )
+        .unwrap();
+    let revision_id = published.head_revisions[0].revision_id.as_str().to_owned();
+    let kid = knowledge_id.as_str().to_owned();
+    service
+        .store
+        .connection()
+        .execute(
+            "INSERT INTO canonical_memory_render_operation(
+                operation_id,decision_id,rank_state_epoch,scope_type,scope_id,created_at
+             ) VALUES (?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![
+                "op-mcp-exposed-1",
+                "dec-mcp-1",
+                1_i64,
+                "harness",
+                "dsh",
+                "2026-12-24T00:00:00Z"
+            ],
+        )
+        .unwrap();
+    service
+        .store
+        .connection()
+        .execute(
+            "INSERT INTO canonical_memory_render_item(operation_id,knowledge_id,revision_id)
+             VALUES (?1,?2,?3)",
+            rusqlite::params!["op-mcp-exposed-1", kid, revision_id],
+        )
+        .unwrap();
+
+    let args = json!({
+        "name": "memory_access",
+        "arguments": {
+            "action": "exposed",
+            "operation_id": "op-mcp-exposed-1",
+            "decision_id": "dec-mcp-1",
+            "rank_state_epoch": 1,
+            "memory_scope": {"scope_type": "harness", "scope_id": "dsh"},
+            "knowledge_ids": [knowledge_id.as_str()]
+        }
+    });
+    let first = service
+        .handle(request(1, "tools/call", args.clone()))
+        .unwrap();
+    assert_ne!(first["result"]["isError"], json!(true), "{first}");
+    let first_body = tool_payload(&first);
+    assert_eq!(first_body["inserted"], 1, "{first_body}");
+    assert_eq!(first_body["duplicate"], 0, "{first_body}");
+
+    let second = service.handle(request(2, "tools/call", args)).unwrap();
+    let second_body = tool_payload(&second);
+    assert_eq!(second_body["inserted"], 0, "{second_body}");
+    assert_eq!(second_body["duplicate"], 1, "{second_body}");
+}
+
+#[test]
+fn memory_access_rejects_non_u64_rank_state_epoch_without_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store);
+    let before: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for bad in [json!(-1), json!("epoch"), json!("5"), json!(1.5)] {
+        let response = service
+            .handle(request(
+                1,
+                "tools/call",
+                json!({"name": "memory_access", "arguments": {
+                    "action": "exposed",
+                    "operation_id": "op-bad-epoch",
+                    "rank_state_epoch": bad,
+                    "knowledge_ids": ["kno_test"]
+                }}),
+            ))
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{bad}: {response}");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains("rank_state_epoch") && text.contains("non-negative integer"),
+            "{bad}: {text}"
+        );
+    }
+    let after: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(before, after, "invalid epoch must not record any event");
 }

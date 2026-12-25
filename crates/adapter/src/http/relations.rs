@@ -208,15 +208,16 @@ pub(super) struct DimensionPostRequest {
     target: gswiki_domain::ParticipantTarget,
     distribution: Option<gswiki_domain::SemanticDistribution>,
     valid: Option<gswiki_domain::ValidInterval>,
-    actor: String,
     reason: String,
     idempotency_key: String,
 }
 
 pub(super) async fn dimensions_post(
     State(service): State<HttpService>,
+    Extension(principal): Extension<Principal>,
     Json(request): Json<DimensionPostRequest>,
 ) -> ApiResult<Json<Value>> {
+    let actor = principal.actor();
     service
         .write(move |store| {
             let store = &mut *store;
@@ -226,8 +227,7 @@ pub(super) async fn dimensions_post(
                 .map_err(|e| self::error(StatusCode::BAD_REQUEST, e))?;
             let dimension = DimensionKey::new(request.dimension)
                 .map_err(|e| self::error(StatusCode::BAD_REQUEST, e))?;
-            let control =
-                CommandControl::new(&request.actor, &request.reason, &request.idempotency_key);
+            let control = CommandControl::new(&actor, &request.reason, &request.idempotency_key);
             let receipt = attach_dimension(
                 store,
                 DimensionInput {

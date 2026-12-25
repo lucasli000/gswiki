@@ -1,24 +1,35 @@
+use crate::memory_event::{MemoryScope, RecallStatus};
 use crate::{
     ArtifactStore, CandidateArtifactManifest, CandidateBatch, CandidateRecord, CandidateStatus,
     CaptureMode, EngineError, ExecutionEvent, ExecutionRecord, InteractionKind, Result, Store,
 };
 use chrono::Utc;
 use gswiki_domain::{
-    ArtifactRef, AuditManifest, AuditStatus, CanonicalPayload, ContentHash, CoverageStatus,
-    EvidenceSet, KnowledgeId, KnowledgeItem, KnowledgeSlice, OperationEnvelope, OperationId,
-    OutputDetail, QuerySpec, RevisionId, SliceCoverage, SnapshotId, SnapshotSelector, StageSummary,
-    TraceId, TraceSummary,
+    ArtifactId, ArtifactRef, AuditManifest, AuditStatus, CanonicalPayload, ContentHash,
+    CoverageStatus, DecisionId, EvidenceSet, KnowledgeId, KnowledgeItem, KnowledgeSlice,
+    OperationEnvelope, OperationId, OutputDetail, QuerySpec, RevisionId, SliceCoverage, SnapshotId,
+    SnapshotSelector, StageSummary, TraceId, TraceSummary,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FusedCandidate {
     pub knowledge_id: KnowledgeId,
     pub revision_id: RevisionId,
+    /// Final ranker score used for ordering; may include dimension adjustments.
     pub score: f64,
+    /// Raw weighted RRF before any ranker/dimension adjustment.
+    #[serde(default)]
+    pub relevance: f64,
+    /// Raw RRF contributed only by exact/fts5/vector CandidateRecords.
+    #[serde(default)]
+    pub direct_relevance: f64,
+    /// Unique CandidateRecord routes that produced the raw RRF.
+    #[serde(default)]
+    pub match_routes: Vec<String>,
     pub occurrence_ids: Vec<String>,
 }
 
@@ -89,7 +100,10 @@ impl Staleness {
 #[derive(Debug, Clone)]
 pub struct SearchAudit {
     pub manifest: AuditManifest,
-    pub new_chain: Option<SearchChain>,
+    /// Every compute carries the complete chain so a cached result can repair a
+    /// missing durable decision without depending on canonical_search_chain.
+    pub chain: SearchChain,
+    pub cache_chain: bool,
     pub attachments: Vec<(&'static str, ArtifactRef)>,
     pub run: (QuerySpec, ContentHash, KnowledgeSlice, TraceSummary),
 }
@@ -97,6 +111,16 @@ pub struct SearchAudit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchOutcome {
     pub operation_id: OperationId,
+    /// Logical identity derived from the chain key, shared by cold computes and pages.
+    /// `operation_id` still identifies this invocation's own audit operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<DecisionId>,
+    /// Epoch captured by this chain, never the store's current epoch during pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_state_epoch: Option<u64>,
+    /// `None` is legacy-unscoped; `Some(global)` is a distinct scoped request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<MemoryScope>,
     pub snapshot_id: SnapshotId,
     pub slice: KnowledgeSlice,
     pub evidence: EvidenceSet,
@@ -123,7 +147,27 @@ struct SearchDocument {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchChain {
     snapshot_id: SnapshotId,
+    /// Epoch-independent request identity. Scoped requests include normalized scope.
     query_hash: String,
+    /// Full cache/storage key for v3 chains; absent in the legacy v2 wire format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rank_state_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranked_at: Option<chrono::DateTime<Utc>>,
+    /// Provider degradation is request-local: return the lexical result, but never
+    /// retain it as a healthy chain that would suppress the provider retry.
+    #[serde(default)]
+    degraded: bool,
+    /// Recall status at decision time, used only to reproduce original page packing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_recall_statuses: Option<BTreeMap<String, String>>,
+    /// Audit operation that generated this chain; not its logical decision identity.
     original_operation_id: OperationId,
     candidate_root: ArtifactRef,
     fusion_root: ArtifactRef,
@@ -138,6 +182,78 @@ struct SearchCursor {
     snapshot_id: SnapshotId,
     query_hash: String,
     offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_id: Option<DecisionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_scope: Option<MemoryScope>,
+}
+
+const SCOPED_CHAIN_FORMAT_VERSION: u8 = 3;
+const GENERATION_CHAIN_FORMAT_VERSION: u8 = 4;
+type FilteredFused = (Vec<FusedCandidate>, Option<BTreeMap<String, String>>);
+
+#[derive(Clone)]
+struct ChainIdentity {
+    request_hash: ContentHash,
+    chain_key: Option<ContentHash>,
+    format_version: Option<u8>,
+    rank_state_epoch: Option<u64>,
+    memory_scope: Option<MemoryScope>,
+    ranked_at: Option<chrono::DateTime<Utc>>,
+    ranker: Ranker,
+}
+
+impl ChainIdentity {
+    fn new(
+        static_hash: ContentHash,
+        scope: Option<MemoryScope>,
+        epoch: u64,
+        generation: u64,
+        ranker: Ranker,
+        activation_ranked_at: Option<chrono::DateTime<Utc>>,
+    ) -> Result<Self> {
+        let scope = scope
+            .map(|scope| MemoryScope::new(scope.scope_type, &scope.scope_id))
+            .transpose()?;
+        let request_hash = request_hash_for_scope(&static_hash, scope.as_ref())?;
+        let activation_ranked_at =
+            (ranker == Ranker::Activation).then(|| activation_ranked_at.unwrap_or_else(Utc::now));
+        let is_v4 = generation > 0 || activation_ranked_at.is_some();
+        let is_v3 = !is_v4 && (scope.is_some() || epoch > 0);
+        let chain_key = is_v4
+            .then(|| {
+                chain_key_for_generation(
+                    &request_hash,
+                    scope.as_ref(),
+                    generation,
+                    activation_ranked_at,
+                )
+            })
+            .or_else(|| is_v3.then(|| chain_key_for_scope(&request_hash, scope.as_ref(), epoch)))
+            .transpose()?;
+        Ok(Self {
+            request_hash,
+            chain_key,
+            format_version: is_v4
+                .then_some(GENERATION_CHAIN_FORMAT_VERSION)
+                .or_else(|| is_v3.then_some(SCOPED_CHAIN_FORMAT_VERSION)),
+            rank_state_epoch: (is_v3 || is_v4).then_some(epoch),
+            memory_scope: scope,
+            ranked_at: activation_ranked_at,
+            ranker,
+        })
+    }
+
+    fn storage_key(&self) -> &str {
+        self.chain_key
+            .as_ref()
+            .unwrap_or(&self.request_hash)
+            .as_str()
+    }
 }
 
 /// Hard cap on candidates fetched per retrieval route.
@@ -165,6 +281,8 @@ struct QueryPlan {
 struct FusionBuilder {
     revision_id: RevisionId,
     score: f64,
+    direct_relevance: f64,
+    match_routes: BTreeSet<String>,
     occurrence_ids: Vec<String>,
 }
 
@@ -173,6 +291,37 @@ pub struct SearchService<'a> {
     /// Optional provider for the query embedding. Without one the semantic
     /// channel is skipped and search runs lexical-only.
     embedder: Option<&'a dyn crate::model::Embedder>,
+    memory_scope: Option<MemoryScope>,
+}
+
+/// Owns only the read transaction that it starts. A caller-managed transaction is
+/// reused and left open; every owned early return rolls back through Drop.
+struct FreshReadSnapshot<'a> {
+    connection: &'a Connection,
+    owned: bool,
+}
+
+struct FreshIndexState {
+    index_commit: u64,
+    generation: u64,
+}
+
+impl<'a> FreshReadSnapshot<'a> {
+    fn begin(connection: &'a Connection) -> Result<Self> {
+        let owned = connection.is_autocommit();
+        if owned {
+            connection.execute_batch("BEGIN DEFERRED")?;
+        }
+        Ok(Self { connection, owned })
+    }
+}
+
+impl Drop for FreshReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+    }
 }
 
 impl<'a> SearchService<'a> {
@@ -180,6 +329,7 @@ impl<'a> SearchService<'a> {
         Self {
             store,
             embedder: None,
+            memory_scope: None,
         }
     }
 
@@ -188,6 +338,12 @@ impl<'a> SearchService<'a> {
         self.embedder = Some(embedder);
         self
     }
+
+    /// Bind request identity and recall gates to one normalized memory scope.
+    pub fn with_memory_scope(mut self, scope: MemoryScope) -> Result<Self> {
+        self.memory_scope = Some(MemoryScope::new(scope.scope_type, &scope.scope_id)?);
+        Ok(self)
+    }
 }
 
 impl std::fmt::Debug for SearchService<'_> {
@@ -195,6 +351,7 @@ impl std::fmt::Debug for SearchService<'_> {
         formatter
             .debug_struct("SearchService")
             .field("has_embedder", &self.embedder.is_some())
+            .field("has_memory_scope", &self.memory_scope.is_some())
             .finish()
     }
 }
@@ -211,7 +368,16 @@ impl<'a> SearchService<'a> {
             // Preserve the long-standing freshness contract: every search first
             // drains the outbox (cheap incremental replay, never a full rebuild
             // unless the backlog or version demands it).
-            let _ = crate::outbox::OutboxWorker::new(&*self.store).process_pending();
+            let worker = crate::outbox::OutboxWorker::new(&*self.store);
+            if worker.health()?.pending <= REBUILD_PENDING_THRESHOLD {
+                let replay = worker.process_pending()?;
+                if replay.failed > 0 {
+                    return Err(EngineError::InvalidState(format!(
+                        "search index replay failed for {} event(s)",
+                        replay.failed
+                    )));
+                }
+            }
         }
         match self.search_compute(query.clone()) {
             Ok((outcome, payload)) => {
@@ -282,26 +448,35 @@ impl<'a> SearchService<'a> {
         let embedder_identity = self
             .embedder
             .map(|embedder| format!("{}:{}", embedder.model(), embedder.dim()));
-        let query_hash = query_hash(&query, ranker, embedder_identity.as_deref())?;
+        let static_query_hash = query_hash(&query, ranker, embedder_identity.as_deref())?;
+        let request_scope = self
+            .memory_scope
+            .clone()
+            .map(|scope| MemoryScope::new(scope.scope_type, &scope.scope_id))
+            .transpose()?;
+        let request_hash = request_hash_for_scope(&static_query_hash, request_scope.as_ref())?;
+        let mut query_hash = request_hash.clone();
         let artifacts = self.store.artifact_store()?;
+        let mut _fresh_read = None;
+        let historical_chain = match (&query.cursor, &query.snapshot) {
+            (None, SnapshotSelector::At(snapshot_id)) => {
+                self.find_latest_chain_for_request(snapshot_id, &request_hash, &request_scope)?
+            }
+            _ => None,
+        };
 
         let (chain, cache, offset) = if let Some(encoded) = &query.cursor {
             let cursor = decode_cursor(encoded)?;
-            if cursor.query_hash != query_hash.as_str() {
-                return Err(EngineError::InvalidData(
-                    "cursor query hash mismatch".into(),
-                ));
-            }
-            if let SnapshotSelector::At(requested) = &query.snapshot {
-                if requested != &cursor.snapshot_id {
-                    return Err(EngineError::InvalidData("cursor snapshot mismatch".into()));
-                }
-            }
-            (
-                self.load_chain(&cursor.snapshot_id, &query_hash)?,
-                "snapshot_chain".into(),
-                cursor.offset,
-            )
+            validate_cursor_request_identity(&cursor, &query, &request_hash, &request_scope)?;
+            let chain = match &cursor.decision_id {
+                Some(_) => self.load_decision_chain(&cursor)?,
+                None => self.load_chain(&cursor.snapshot_id, &request_hash)?,
+            };
+            (chain, "snapshot_chain".into(), cursor.offset)
+        } else if let Some(chain) = historical_chain {
+            // SnapshotSelector::At has no generation field. A retained chain is the
+            // historical API's generation evidence, so do not replace it with current G.
+            (chain, "snapshot_chain".into(), 0)
         } else {
             let Some((current_commit, index_commit)) = self.check_index_current()? else {
                 return Err(EngineError::InvalidState(Self::NEEDS_INDEX_REBUILD.into()));
@@ -325,30 +500,39 @@ impl<'a> SearchService<'a> {
                 }
                 SnapshotSelector::At(id) => id.clone(),
             };
-            if let Some(chain) = self.find_chain(&snapshot_id, &query_hash)? {
-                // chain 缓存是生成时的快照：对象可能此后被合并或物理删除。
-                // 用**实时 active 状态**过滤（knowledge_object.state），而不是
-                // current_documents()——后者有进程级缓存，在对象删除但索引未重建时
-                // 同样陈旧（R75 实测发现）。批量一次 IN 查询，成本可忽略。
-                let mut chain = chain;
-                let ids: Vec<String> = chain
-                    .documents
-                    .iter()
-                    .map(|doc| doc.knowledge_id.as_str().to_owned())
-                    .collect();
-                let active = self.active_ids(&ids)?;
-                chain
-                    .documents
-                    .retain(|doc| active.contains(doc.knowledge_id.as_str()));
-                // fused 候选引用同一 id 集，必须同步过滤——否则出现
-                // 「candidate missing document」（candidate 引用了已过滤的 document）。
-                chain
-                    .fused
-                    .retain(|candidate| active.contains(candidate.knowledge_id.as_str()));
+            _fresh_read = Some(FreshReadSnapshot::begin(self.store.connection())?);
+            let snapshot_commit = self.current_commit()?;
+            let Some(snapshot_index_commit) = self.indexed_commit()? else {
+                return Err(EngineError::InvalidState(Self::NEEDS_INDEX_REBUILD.into()));
+            };
+            if snapshot_commit != current_commit || snapshot_index_commit != index_commit {
+                return Err(EngineError::InvalidState(Self::NEEDS_INDEX_REBUILD.into()));
+            }
+            let generation = crate::retrieval::retrieval_generation(self.store.connection())?;
+            let index_state = FreshIndexState {
+                index_commit,
+                generation,
+            };
+            let identity = ChainIdentity::new(
+                static_query_hash,
+                request_scope,
+                crate::memory_event::rank_state_epoch(self.store)?,
+                generation,
+                ranker,
+                (ranker == Ranker::Activation).then(Utc::now),
+            )?;
+            query_hash = identity.request_hash.clone();
+            let cached = match self.find_chain(&snapshot_id, identity.storage_key())? {
+                Some(chain) if self.chain_is_active(&chain)? => Some(chain),
+                _ => None,
+            };
+            if let Some(chain) = cached {
                 (chain, "snapshot_chain".into(), 0)
             } else {
-                if self.snapshot_commit(&snapshot_id)? != current_commit {
-                    return Err(EngineError::InvalidState(
+                let (snapshot_commit, snapshot_index_commit) =
+                    self.snapshot_commits(&snapshot_id)?;
+                if snapshot_commit != current_commit || snapshot_index_commit != index_commit {
+                    return Err(EngineError::NotFound(
                         "historical snapshot has no retained results for this query".into(),
                     ));
                 }
@@ -356,9 +540,9 @@ impl<'a> SearchService<'a> {
                     &artifacts,
                     &envelope.operation_id,
                     &snapshot_id,
-                    &query_hash,
+                    &identity,
                     &query,
-                    ranker,
+                    &index_state,
                 )?;
                 (chain, "new_index".into(), 0)
                 // Note: chain persistence is deferred to `persist_audit`.
@@ -437,11 +621,8 @@ impl<'a> SearchService<'a> {
         let outbox = crate::outbox::OutboxWorker::new(&*self.store).health()?;
         let payload = SearchAudit {
             manifest: audit.clone(),
-            new_chain: if cache == "new_index" {
-                Some(chain.clone())
-            } else {
-                None
-            },
+            chain: chain.clone(),
+            cache_chain: cache == "new_index" && !chain.degraded,
             attachments,
             run: (
                 query.clone(),
@@ -453,6 +634,9 @@ impl<'a> SearchService<'a> {
         Ok((
             SearchOutcome {
                 operation_id: envelope.operation_id,
+                decision_id: Some(decision_id_for_chain(&chain)?),
+                rank_state_epoch: Some(chain_epoch(&chain)),
+                memory_scope: chain.memory_scope.clone(),
                 snapshot_id: chain.snapshot_id,
                 slice,
                 evidence,
@@ -476,44 +660,92 @@ impl<'a> SearchService<'a> {
     /// the single writer for a few milliseconds of INSERTs, never for the
     /// seconds a cold query spends embedding and scanning.
     pub fn persist_audit(store: &Store, payload: SearchAudit) -> Result<()> {
-        store.save_manifest(&payload.manifest)?;
-        for (label, reference) in &payload.attachments {
-            store.attach_artifact(&payload.manifest.operation_id, label, reference)?;
-        }
-        if let Some(chain) = &payload.new_chain {
-            // Best-effort cache persistence: losing it only costs cursor reuse.
-            let _ = store.connection().execute(
-                "INSERT OR IGNORE INTO canonical_search_chain(
-                    snapshot_id,query_hash,original_operation_id,chain_json,created_at
-                 ) VALUES (?1,?2,?3,?4,?5)",
+        let connection = store.connection();
+        connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| {
+            store.save_manifest(&payload.manifest)?;
+            for (label, reference) in &payload.attachments {
+                store.attach_artifact(&payload.manifest.operation_id, label, reference)?;
+            }
+            let decision_id = decision_id_for_chain(&payload.chain)?;
+            let storage_key = chain_storage_key(&payload.chain)?;
+            connection.execute(
+                "INSERT OR IGNORE INTO canonical_recall_decision(
+                    decision_id,snapshot_id,query_hash,original_operation_id,
+                    fusion_root_json,chain_json,created_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![
-                    chain.snapshot_id.as_str(),
-                    chain.query_hash,
-                    chain.original_operation_id.as_str(),
-                    serde_json::to_string(chain)?,
+                    decision_id.as_str(),
+                    payload.chain.snapshot_id.as_str(),
+                    storage_key,
+                    payload.chain.original_operation_id.as_str(),
+                    serde_json::to_string(&payload.chain.fusion_root)?,
+                    serde_json::to_string(&payload.chain)?,
                     Utc::now().to_rfc3339()
                 ],
-            );
-            let _ = store.connection().execute(
-                "DELETE FROM canonical_search_chain WHERE rowid NOT IN (
-                    SELECT rowid FROM canonical_search_chain
-                    ORDER BY created_at DESC LIMIT ?1
-                 )",
-                [SEARCH_CHAIN_RETENTION],
-            );
+            )?;
+            let persisted = load_decision_record_on_connection(connection, &decision_id)?;
+            if persisted.snapshot_id != payload.chain.snapshot_id
+                || persisted.query_hash != storage_key
+                || persisted.fusion_root.hash != payload.chain.fusion_root.hash
+            {
+                return Err(decision_conflict());
+            }
+            if payload.cache_chain {
+                let chain = &payload.chain;
+                let storage_key = chain_storage_key(chain)?;
+                // Best-effort cache persistence: losing it only costs cursor reuse.
+                let _ = connection.execute(
+                    "INSERT OR IGNORE INTO canonical_search_chain(
+                        snapshot_id,query_hash,original_operation_id,chain_json,created_at
+                     ) VALUES (?1,?2,?3,?4,?5)",
+                    params![
+                        chain.snapshot_id.as_str(),
+                        storage_key,
+                        chain.original_operation_id.as_str(),
+                        serde_json::to_string(chain)?,
+                        Utc::now().to_rfc3339()
+                    ],
+                );
+                let _ = connection.execute(
+                    "DELETE FROM canonical_search_chain WHERE rowid NOT IN (
+                        SELECT rowid FROM canonical_search_chain
+                        ORDER BY created_at DESC LIMIT ?1
+                     )",
+                    [SEARCH_CHAIN_RETENTION],
+                );
+            }
+            let (query, query_hash, slice, trace) = &payload.run;
+            Self::persist_run_static(store, query, query_hash, &payload.chain, slice, trace)?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => match connection.execute_batch("COMMIT;") {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error.into())
+                }
+            },
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
         }
-        let (query, query_hash, slice, trace) = &payload.run;
-        Self::persist_run_static(store, query, query_hash, slice, trace)?;
-        Ok(())
     }
 
     fn persist_run_static(
         store: &Store,
         query: &QuerySpec,
         query_hash: &ContentHash,
+        chain: &SearchChain,
         slice: &KnowledgeSlice,
         trace: &TraceSummary,
     ) -> Result<()> {
+        if query_hash.as_str() != chain.query_hash {
+            return Err(decision_conflict());
+        }
+        let storage_key = chain_storage_key(chain)?;
         store.connection().execute(
             "INSERT INTO canonical_search_run(
                 operation_id,snapshot_id,query_hash,query_json,slice_json,trace_json,created_at
@@ -521,7 +753,7 @@ impl<'a> SearchService<'a> {
             params![
                 trace.operation_id.as_str(),
                 slice.snapshot_id.as_str(),
-                query_hash.as_str(),
+                storage_key,
                 serde_json::to_string(query)?,
                 serde_json::to_string(slice)?,
                 serde_json::to_string(trace)?,
@@ -590,7 +822,13 @@ impl<'a> SearchService<'a> {
                 .health()?
                 .pending;
             if pending <= REBUILD_PENDING_THRESHOLD {
-                let _ = crate::outbox::OutboxWorker::new(&*self.store).process_pending();
+                let replay = crate::outbox::OutboxWorker::new(&*self.store).process_pending()?;
+                if replay.failed > 0 {
+                    return Err(EngineError::InvalidState(format!(
+                        "search index replay failed for {} event(s)",
+                        replay.failed
+                    )));
+                }
                 let index_commit = self.indexed_commit()?.unwrap_or(0);
                 return Ok((current_commit, index_commit));
             }
@@ -599,6 +837,11 @@ impl<'a> SearchService<'a> {
             );
         }
         let transaction = self.store.connection_mut().transaction()?;
+        let current_commit = transaction.query_row(
+            "SELECT COALESCE(MAX(commit_seq),0) FROM canonical_commit",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64;
         let raw_documents = {
             let mut statement = transaction.prepare(
                 "SELECT ko.knowledge_id,kr.revision_id,ko.kind,kr.payload_json
@@ -668,15 +911,11 @@ impl<'a> SearchService<'a> {
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [INDEX_VERSION],
         )?;
+        // The rebuild already read Canonical directly. Its content, backlog markers,
+        // watermark/index_commit and G become visible in one SQLite commit or not at all.
+        crate::outbox::OutboxWorker::mark_all_applied_on_connection(&transaction)?;
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
         transaction.commit()?;
-        // The rebuild already read Canonical directly, so every unapplied event is
-        // incorporated by definition. Mark them applied instead of replaying them (an
-        // imported backlog can be six figures); the watermark advances to truth and a
-        // failed mark is reported through the returned lag rather than silently replayed.
-        let worker = crate::outbox::OutboxWorker::new(&*self.store);
-        if let Err(error) = worker.mark_all_applied() {
-            eprintln!("search index: could not clear the outbox backlog after rebuild: {error}");
-        }
         Ok((
             current_commit,
             self.indexed_commit()?.unwrap_or(current_commit),
@@ -705,21 +944,30 @@ impl<'a> SearchService<'a> {
         artifacts: &ArtifactStore,
         operation_id: &OperationId,
         snapshot_id: &SnapshotId,
-        query_hash: &ContentHash,
+        identity: &ChainIdentity,
         query: &QuerySpec,
-        ranker: Ranker,
+        index_state: &FreshIndexState,
     ) -> Result<SearchChain> {
         let __t0 = std::time::Instant::now();
         let plan = plan_query(&query.text);
-        let documents = self.current_documents()?;
+        let documents = self.current_documents(index_state.index_commit, index_state.generation)?;
         let __t_docs = __t0.elapsed();
-        let mut batch = self.candidate_batch(operation_id, snapshot_id, &plan, &query.text)?;
+        let (mut batch, degraded) =
+            self.candidate_batch(operation_id, snapshot_id, &plan, &query.text)?;
         let __t_batch = __t0.elapsed();
+        self.filter_retired_records(&mut batch)?;
         if query.max_depth > 0 && !batch.records.is_empty() {
             self.graph_expand(&mut batch, query.max_depth, &query.relation_allowlist)?;
         }
         let candidate_records = batch.records.len() as u64;
-        let fused = apply_dimensions(self.store, fuse(batch.records.clone()), query, ranker)?;
+        let fused = apply_dimensions(
+            self.store,
+            fuse(batch.records.clone()),
+            query,
+            identity.ranker,
+            identity.ranked_at,
+        )?;
+        let (fused, decision_recall_statuses) = self.filter_retired_fused(fused)?;
         let __t_fuse = __t0.elapsed();
         if std::env::var_os("GSWIKI_PROFILE").is_some() {
             eprintln!(
@@ -766,7 +1014,14 @@ impl<'a> SearchService<'a> {
             .collect();
         let chain = SearchChain {
             snapshot_id: snapshot_id.clone(),
-            query_hash: query_hash.to_string(),
+            query_hash: identity.request_hash.to_string(),
+            chain_key: identity.chain_key.as_ref().map(ToString::to_string),
+            format_version: identity.format_version,
+            rank_state_epoch: identity.rank_state_epoch,
+            memory_scope: identity.memory_scope.clone(),
+            ranked_at: identity.ranked_at,
+            degraded,
+            decision_recall_statuses,
             original_operation_id: operation_id.clone(),
             candidate_root,
             fusion_root,
@@ -787,9 +1042,10 @@ impl<'a> SearchService<'a> {
         snapshot_id: &SnapshotId,
         plan: &QueryPlan,
         query_text: &str,
-    ) -> Result<CandidateBatch> {
+    ) -> Result<(CandidateBatch, bool)> {
         let __bt = std::time::Instant::now();
         let mut records = Vec::new();
+        let mut degraded = false;
         // 精确匹配优先：原始查询整体与 concept 的 name/alias 完全匹配时，
         // 作为强候选（0.95）——别名精确匹配是强信号，不应被高频词的
         // BM25 淹没（R84 实测别名查询 recall@5 仅 50% 的根因）。
@@ -901,31 +1157,38 @@ impl<'a> SearchService<'a> {
             None => false,
         };
         if semantic_ready {
-            if let Ok(query_vector) = self
-                .embedder
-                .map(|embedder| embedder.embed_one(query_text))
-                .unwrap_or_else(|| Err(EngineError::InvalidState("no embedder".into())))
-            {
-                let vector_index = crate::vector::VectorIndex::new(self.store);
-                if let Ok(vector_candidates) =
-                    vector_index.search(&query_vector, MAX_VECTOR_CANDIDATES)
-                {
-                    for (rank, candidate) in vector_candidates.into_iter().enumerate() {
-                        if candidate.score < VECTOR_MIN_SCORE {
-                            continue;
+            if let Some(embedder) = self.embedder {
+                match embedder.embed_one(query_text) {
+                    Ok(query_vector) => {
+                        let vector_index = crate::vector::VectorIndex::new(self.store);
+                        match vector_index.search_for_provider(
+                            &query_vector,
+                            MAX_VECTOR_CANDIDATES,
+                            embedder.model(),
+                            embedder.dim(),
+                        ) {
+                            Ok(vector_candidates) => {
+                                for (rank, candidate) in vector_candidates.into_iter().enumerate() {
+                                    if candidate.score < VECTOR_MIN_SCORE {
+                                        continue;
+                                    }
+                                    records.push(CandidateRecord {
+                                        occurrence_id: format!("vector:{}", candidate.knowledge_id),
+                                        knowledge_id: candidate.knowledge_id,
+                                        revision_id: Some(candidate.revision_id),
+                                        route: "vector".into(),
+                                        score_bits: candidate.score.to_bits(),
+                                        rank: rank as u32,
+                                        status: CandidateStatus::Emitted,
+                                        reason: None,
+                                        parent_occurrence_id: None,
+                                    });
+                                }
+                            }
+                            Err(_) => degraded = true,
                         }
-                        records.push(CandidateRecord {
-                            occurrence_id: format!("vector:{}", candidate.knowledge_id),
-                            knowledge_id: candidate.knowledge_id,
-                            revision_id: Some(candidate.revision_id),
-                            route: "vector".into(),
-                            score_bits: candidate.score.to_bits(),
-                            rank: rank as u32,
-                            status: CandidateStatus::Emitted,
-                            reason: None,
-                            parent_occurrence_id: None,
-                        });
                     }
+                    Err(_) => degraded = true,
                 }
             }
         }
@@ -943,22 +1206,30 @@ impl<'a> SearchService<'a> {
                 (__bt.elapsed() - __t_like).as_millis()
             );
         }
-        Ok(CandidateBatch {
-            operation_id: operation_id.clone(),
-            stage: "lexical_candidates".into(),
-            index_revision: snapshot_id.to_string(),
-            records,
-        })
+        Ok((
+            CandidateBatch {
+                operation_id: operation_id.clone(),
+                stage: "lexical_candidates".into(),
+                index_revision: snapshot_id.to_string(),
+                records,
+            },
+            degraded,
+        ))
     }
 
-    fn current_documents(&self) -> Result<std::sync::Arc<BTreeMap<KnowledgeId, SearchDocument>>> {
+    fn current_documents(
+        &self,
+        index_commit: u64,
+        generation: u64,
+    ) -> Result<std::sync::Arc<BTreeMap<KnowledgeId, SearchDocument>>> {
         // 全量文档加载在 13.6 万对象时要 ~630ms（R69 profiling 实测），
-        // 是冷查询的绝对大头。进程级缓存以「库路径+index_commit」为 key：
-        // commit 变化（新 publish/重建）自动失效，重复冷查询命中缓存近零成本。
+        // 是冷查询的绝对大头。进程级缓存以「库路径+index_commit+G」为 key：
+        // 同 commit 的重投影与 writer 推进 G 后也不复用旧文档。
         let key = format!(
-            "{}:{}",
+            "{}:{}:{}",
             self.store.root().display(),
-            self.indexed_commit()?.unwrap_or(0)
+            index_commit,
+            generation
         );
         let cache = documents_cache();
         if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
@@ -1007,6 +1278,16 @@ impl<'a> SearchService<'a> {
         batch: &mut CandidateBatch,
         max_depth: u16,
         allowlist: &[String],
+    ) -> Result<()> {
+        self.graph_expand_with_limit(batch, max_depth, allowlist, MAX_GRAPH_CANDIDATES)
+    }
+
+    fn graph_expand_with_limit(
+        &self,
+        batch: &mut CandidateBatch,
+        max_depth: u16,
+        allowlist: &[String],
+        max_candidates: u32,
     ) -> Result<()> {
         let seed_ids: Vec<String> = batch
             .records
@@ -1058,16 +1339,39 @@ impl<'a> SearchService<'a> {
                     " AND json_extract((SELECT payload_json FROM knowledge_revision WHERE revision_id = rp1.revision_id), '$.value.relation.predicate_id') IN ({allowed})"
                 ));
             }
+            if self.memory_scope.is_some() {
+                // Missing rows are neutral. Retired targets and retired relation
+                // objects are removed in SQL, before the bounded LIMIT is applied.
+                sql.push_str(
+                    " AND NOT EXISTS (
+                        SELECT 1 FROM canonical_memory_access_state target_memory
+                        WHERE target_memory.knowledge_id=target_obj.knowledge_id
+                          AND target_memory.scope_type=? AND target_memory.scope_id=?
+                          AND target_memory.recall_status='retired')
+                      AND NOT EXISTS (
+                        SELECT 1 FROM canonical_memory_access_state relation_memory
+                        WHERE relation_memory.knowledge_id=relation_obj.knowledge_id
+                          AND relation_memory.scope_type=? AND relation_memory.scope_id=?
+                          AND relation_memory.recall_status='retired')",
+                );
+            }
             // Every retrieval route needs a bound; this one had none, so a hub node could
             // expand into an unbounded frontier.
-            sql.push_str(&format!(
-                " ORDER BY rp2.target_id LIMIT {MAX_GRAPH_CANDIDATES}"
-            ));
+            sql.push_str(&format!(" ORDER BY rp2.target_id LIMIT {max_candidates}"));
             let mut statement = self.store.connection().prepare(&sql)?;
-            let params_vec: Vec<&dyn rusqlite::ToSql> = frontier
+            let mut values: Vec<Box<dyn rusqlite::ToSql>> = frontier
                 .iter()
-                .map(|id| id as &dyn rusqlite::ToSql)
+                .cloned()
+                .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>)
                 .collect();
+            if let Some(scope) = &self.memory_scope {
+                for _ in 0..2 {
+                    values.push(Box::new(scope.scope_type.as_str()));
+                    values.push(Box::new(scope.scope_id.clone()));
+                }
+            }
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|value| value.as_ref()).collect();
             let rows = statement.query_map(params_vec.as_slice(), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -1208,32 +1512,438 @@ impl<'a> SearchService<'a> {
         Ok(active)
     }
 
-    fn snapshot_commit(&self, snapshot: &SnapshotId) -> Result<u64> {
-        Ok(self.store.connection().query_row(
-            "SELECT commit_seq FROM canonical_snapshot WHERE snapshot_id=?1",
-            [snapshot.as_str()],
-            |row| row.get::<_, i64>(0),
-        )? as u64)
+    fn filter_retired_records(&self, batch: &mut CandidateBatch) -> Result<()> {
+        let Some(scope) = &self.memory_scope else {
+            return Ok(());
+        };
+        let ids: Vec<String> = batch
+            .records
+            .iter()
+            .map(|record| record.knowledge_id.as_str().to_owned())
+            .collect();
+        let statuses = batch_recall_statuses(self.store, scope, &ids)?;
+        batch.records.retain(|record| {
+            statuses
+                .get(record.knowledge_id.as_str())
+                .copied()
+                .unwrap_or(RecallStatus::Active)
+                != RecallStatus::Retired
+        });
+        Ok(())
     }
 
-    fn find_chain(
-        &self,
-        snapshot: &SnapshotId,
-        query_hash: &ContentHash,
-    ) -> Result<Option<SearchChain>> {
+    fn filter_retired_fused(&self, fused: Vec<FusedCandidate>) -> Result<FilteredFused> {
+        let Some(scope) = &self.memory_scope else {
+            return Ok((fused, None));
+        };
+        let ids: Vec<String> = fused
+            .iter()
+            .map(|candidate| candidate.knowledge_id.as_str().to_owned())
+            .collect();
+        let statuses = batch_recall_statuses(self.store, scope, &ids)?;
+        let mut kept = Vec::with_capacity(fused.len());
+        let mut decision_statuses = BTreeMap::new();
+        for candidate in fused {
+            let status = statuses
+                .get(candidate.knowledge_id.as_str())
+                .copied()
+                .unwrap_or(RecallStatus::Active);
+            if status == RecallStatus::Retired {
+                continue;
+            }
+            decision_statuses.insert(
+                candidate.knowledge_id.as_str().to_owned(),
+                status.as_str().to_owned(),
+            );
+            kept.push(candidate);
+        }
+        Ok((kept, Some(decision_statuses)))
+    }
+
+    fn snapshot_commits(&self, snapshot: &SnapshotId) -> Result<(u64, u64)> {
+        self.store
+            .connection()
+            .query_row(
+                "SELECT commit_seq,index_commit_seq FROM canonical_snapshot WHERE snapshot_id=?1",
+                [snapshot.as_str()],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            )
+            .map_err(Into::into)
+    }
+
+    fn find_chain(&self, snapshot: &SnapshotId, storage_key: &str) -> Result<Option<SearchChain>> {
         let value = self.store.connection().query_row(
             "SELECT chain_json FROM canonical_search_chain WHERE snapshot_id=?1 AND query_hash=?2",
-            params![snapshot.as_str(), query_hash.as_str()], |row| row.get::<_, String>(0),
+            params![snapshot.as_str(), storage_key], |row| row.get::<_, String>(0),
         ).optional()?;
         value
-            .map(|json| Ok(serde_json::from_str(&json)?))
+            .map(|json| {
+                let chain = serde_json::from_str(&json)?;
+                validate_chain_storage_key(&chain, storage_key)?;
+                Ok(chain)
+            })
             .transpose()
     }
 
     fn load_chain(&self, snapshot: &SnapshotId, query_hash: &ContentHash) -> Result<SearchChain> {
-        self.find_chain(snapshot, query_hash)?
+        self.find_chain(snapshot, query_hash.as_str())?
             .ok_or_else(|| EngineError::NotFound(format!("retained search chain {snapshot}")))
     }
+
+    /// Select the newest retained generation for an explicit historical snapshot.
+    /// The request hash already separates legacy/scoped identity; v2/v3/v4 chains
+    /// deliberately share this lookup because SnapshotSelector::At predates G.
+    fn find_latest_chain_for_request(
+        &self,
+        snapshot: &SnapshotId,
+        request_hash: &ContentHash,
+        request_scope: &Option<MemoryScope>,
+    ) -> Result<Option<SearchChain>> {
+        let json = self
+            .store
+            .connection()
+            .query_row(
+                "SELECT chain_json FROM canonical_search_chain
+                 WHERE snapshot_id=?1 AND json_extract(chain_json,'$.query_hash')=?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![snapshot.as_str(), request_hash.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        json.map(|json| {
+            let chain: SearchChain = serde_json::from_str(&json)?;
+            chain_format(&chain)?;
+            if chain.snapshot_id != *snapshot
+                || chain.query_hash != request_hash.as_str()
+                || chain.memory_scope != *request_scope
+            {
+                return Err(decision_conflict());
+            }
+            Ok(chain)
+        })
+        .transpose()
+    }
+
+    fn chain_is_active(&self, chain: &SearchChain) -> Result<bool> {
+        // A cached chain is reusable only as a whole. Filtering it here would change
+        // page boundaries while its decision cursor still names the unfiltered chain.
+        let ids: Vec<String> = chain
+            .documents
+            .iter()
+            .map(|doc| doc.knowledge_id.as_str().to_owned())
+            .collect();
+        let active = self.active_ids(&ids)?;
+        Ok(chain
+            .documents
+            .iter()
+            .all(|doc| active.contains(doc.knowledge_id.as_str())))
+    }
+
+    fn load_decision_chain(&self, cursor: &SearchCursor) -> Result<SearchChain> {
+        let decision_id = cursor.decision_id.as_ref().ok_or_else(decision_conflict)?;
+        let record = load_decision_record_on_connection(self.store.connection(), decision_id)?;
+        if record.snapshot_id != cursor.snapshot_id {
+            return Err(decision_conflict());
+        }
+        let format = chain_format(&record.chain)?;
+        match format {
+            ChainFormat::V2 => {
+                if cursor.chain_key.is_some()
+                    || cursor.format_version.is_some()
+                    || record.query_hash != cursor.query_hash
+                {
+                    return Err(decision_conflict());
+                }
+            }
+            ChainFormat::V3 | ChainFormat::V4 => {
+                let expected_version = match format {
+                    ChainFormat::V3 => SCOPED_CHAIN_FORMAT_VERSION,
+                    ChainFormat::V4 => GENERATION_CHAIN_FORMAT_VERSION,
+                    ChainFormat::V2 => unreachable!(),
+                };
+                if cursor.format_version != Some(expected_version)
+                    || cursor.chain_key.as_deref() != Some(record.query_hash.as_str())
+                    || record.chain.query_hash != cursor.query_hash
+                {
+                    return Err(decision_conflict());
+                }
+            }
+        }
+        if record.chain.memory_scope != cursor.memory_scope {
+            return Err(decision_conflict());
+        }
+        Ok(record.chain)
+    }
+}
+
+#[derive(Debug)]
+struct PersistedDecision {
+    snapshot_id: SnapshotId,
+    query_hash: String,
+    fusion_root: ArtifactRef,
+    chain: SearchChain,
+}
+
+fn decision_conflict() -> EngineError {
+    EngineError::InvalidState("DecisionConflict".into())
+}
+
+pub(crate) fn decision_attribution_error() -> EngineError {
+    EngineError::InvalidData("memory event is not attributable to the supplied decision".into())
+}
+
+fn validate_decision_scope(chain: &SearchChain, event_scope: &MemoryScope) -> Result<()> {
+    let Some(expected) = &chain.memory_scope else {
+        // Legacy unscoped decisions retain their original attribution semantics.
+        return Ok(());
+    };
+    let actual = MemoryScope::new(event_scope.scope_type, &event_scope.scope_id)?;
+    if expected != &actual {
+        return Err(decision_attribution_error());
+    }
+    Ok(())
+}
+
+fn load_decision_record_on_connection(
+    connection: &rusqlite::Connection,
+    decision_id: &DecisionId,
+) -> Result<PersistedDecision> {
+    let row = connection
+        .query_row(
+            "SELECT snapshot_id,query_hash,original_operation_id,fusion_root_json,chain_json
+             FROM canonical_recall_decision WHERE decision_id=?1",
+            [decision_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| EngineError::NotFound("retained recall decision".into()))?;
+    let snapshot_id = SnapshotId::from_value(row.0).map_err(|_| decision_conflict())?;
+    let original_operation_id = OperationId::from_value(row.2).map_err(|_| decision_conflict())?;
+    let fusion_root: ArtifactRef = serde_json::from_str(&row.3).map_err(|_| decision_conflict())?;
+    let chain: SearchChain = serde_json::from_str(&row.4).map_err(|_| decision_conflict())?;
+    let storage_key = chain_storage_key(&chain)?;
+    if chain.snapshot_id != snapshot_id
+        || storage_key != row.1
+        || chain.original_operation_id != original_operation_id
+        || chain.fusion_root.hash != fusion_root.hash
+        || decision_id_for_chain(&chain)? != *decision_id
+    {
+        return Err(decision_conflict());
+    }
+    Ok(PersistedDecision {
+        snapshot_id,
+        query_hash: row.1,
+        fusion_root,
+        chain,
+    })
+}
+
+#[derive(Debug)]
+struct ExposureEvidence {
+    decision: PersistedDecision,
+    run_slice: KnowledgeSlice,
+    fused: Vec<FusedCandidate>,
+}
+
+fn artifact_attachments(
+    connection: &rusqlite::Connection,
+    operation_id: &OperationId,
+) -> Result<Vec<ArtifactRef>> {
+    let mut statement = connection.prepare(
+        "SELECT artifact_id,hash,bytes,media_type FROM audit_artifacts
+         WHERE operation_id=?1 AND kind='fusion_root'",
+    )?;
+    let rows = statement.query_map([operation_id.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut attachments = Vec::new();
+    for row in rows {
+        let (artifact_id, hash, bytes, media_type) = row?;
+        attachments.push(ArtifactRef {
+            artifact_id: ArtifactId::from_value(artifact_id).map_err(EngineError::InvalidData)?,
+            hash: ContentHash::from_value(hash).map_err(EngineError::InvalidData)?,
+            bytes: u64::try_from(bytes)
+                .map_err(|_| EngineError::InvalidData("negative fusion artifact size".into()))?,
+            media_type,
+        });
+    }
+    Ok(attachments)
+}
+
+fn load_exposure_evidence(
+    artifacts: &ArtifactStore,
+    connection: &rusqlite::Connection,
+    decision_id: &str,
+    operation_id: &str,
+) -> Result<ExposureEvidence> {
+    (|| {
+        let decision_id = DecisionId::from_value(decision_id).map_err(EngineError::InvalidData)?;
+        let operation_id =
+            OperationId::from_value(operation_id).map_err(EngineError::InvalidData)?;
+        let decision = load_decision_record_on_connection(connection, &decision_id)?;
+        let current_attachments = artifact_attachments(connection, &operation_id)?;
+        if !current_attachments.contains(&decision.fusion_root) {
+            return Err(decision_attribution_error());
+        }
+        let (snapshot_id, query_hash, slice_json) = connection
+            .query_row(
+                "SELECT snapshot_id,query_hash,slice_json FROM canonical_search_run
+                 WHERE operation_id=?1",
+                [operation_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(decision_attribution_error)?;
+        if snapshot_id != decision.snapshot_id.as_str() || query_hash != decision.query_hash {
+            return Err(decision_attribution_error());
+        }
+        let run_slice: KnowledgeSlice = serde_json::from_str(&slice_json)?;
+        if run_slice.operation_id != operation_id || run_slice.snapshot_id != decision.snapshot_id {
+            return Err(decision_attribution_error());
+        }
+        let fused: Vec<FusedCandidate> =
+            serde_json::from_slice(&artifacts.get(&decision.fusion_root)?)?;
+        Ok(ExposureEvidence {
+            decision,
+            run_slice,
+            fused,
+        })
+    })()
+    .map_err(|_| decision_attribution_error())
+}
+
+/// Long-term membership uses the decision's own artifact. Original operation ids
+/// remain provenance only because audit retention may remove their attachments.
+pub(crate) fn validate_decision_member(
+    artifacts: &ArtifactStore,
+    connection: &rusqlite::Connection,
+    decision_id: &str,
+    knowledge_id: &str,
+    revision_id: &str,
+    event_scope: &MemoryScope,
+) -> Result<()> {
+    (|| {
+        let decision_id = DecisionId::from_value(decision_id).map_err(EngineError::InvalidData)?;
+        let decision = load_decision_record_on_connection(connection, &decision_id)?;
+        validate_decision_scope(&decision.chain, event_scope)?;
+        let fused: Vec<FusedCandidate> =
+            serde_json::from_slice(&artifacts.get(&decision.fusion_root)?)?;
+        if fused.iter().any(|candidate| {
+            candidate.knowledge_id.as_str() == knowledge_id
+                && candidate.revision_id.as_str() == revision_id
+        }) {
+            Ok(())
+        } else {
+            Err(decision_attribution_error())
+        }
+    })()
+    .map_err(|_| decision_attribution_error())
+}
+
+/// Validate that an event names an item on the persisted final page, not merely
+/// a candidate hidden elsewhere in the full fusion artifact.
+pub(crate) fn validate_decision_exposure(
+    artifacts: &ArtifactStore,
+    connection: &rusqlite::Connection,
+    decision_id: &str,
+    operation_id: &str,
+    knowledge_id: &str,
+    revision_id: &str,
+    event_scope: &MemoryScope,
+) -> Result<()> {
+    let evidence = load_exposure_evidence(artifacts, connection, decision_id, operation_id)?;
+    validate_decision_scope(&evidence.decision.chain, event_scope)?;
+    let on_page = evidence.run_slice.items.iter().any(|item| {
+        item.knowledge_id.as_str() == knowledge_id && item.revision_id.as_str() == revision_id
+    });
+    let in_fusion = evidence.fused.iter().any(|candidate| {
+        candidate.knowledge_id.as_str() == knowledge_id
+            && candidate.revision_id.as_str() == revision_id
+    });
+    if on_page && in_fusion {
+        Ok(())
+    } else {
+        Err(decision_attribution_error())
+    }
+}
+
+/// A typed SearchOutcome must describe exactly the page persisted under its own
+/// operation. Re-fetching a page creates a new operation and therefore a new
+/// exposure id; replaying the same SearchOutcome remains idempotent.
+pub(crate) fn validate_search_outcome_exposure(
+    artifacts: &ArtifactStore,
+    connection: &rusqlite::Connection,
+    outcome: &SearchOutcome,
+    event_scope: &MemoryScope,
+) -> Result<()> {
+    let decision_id = outcome
+        .decision_id
+        .as_ref()
+        .ok_or_else(decision_attribution_error)?;
+    let evidence = load_exposure_evidence(
+        artifacts,
+        connection,
+        decision_id.as_str(),
+        outcome.operation_id.as_str(),
+    )?;
+    let epoch_matches = match chain_format(&evidence.decision.chain)? {
+        // A pre-epoch v2 SearchOutcome has no field to compare; its chain format
+        // already proves the legacy zero-epoch identity.
+        ChainFormat::V2 => outcome.rank_state_epoch.unwrap_or(0) == 0,
+        ChainFormat::V3 | ChainFormat::V4 => {
+            outcome.rank_state_epoch == Some(chain_epoch(&evidence.decision.chain))
+        }
+    };
+    if outcome.snapshot_id != evidence.decision.snapshot_id
+        || outcome.fusion_root.hash != evidence.decision.fusion_root.hash
+        || outcome.memory_scope != evidence.decision.chain.memory_scope
+        || !epoch_matches
+    {
+        return Err(decision_attribution_error());
+    }
+    validate_decision_scope(&evidence.decision.chain, event_scope)?;
+    let outcome_items: Vec<_> = outcome
+        .slice
+        .items
+        .iter()
+        .map(|item| (&item.knowledge_id, &item.revision_id))
+        .collect();
+    let run_items: Vec<_> = evidence
+        .run_slice
+        .items
+        .iter()
+        .map(|item| (&item.knowledge_id, &item.revision_id))
+        .collect();
+    if outcome_items != run_items {
+        return Err(decision_attribution_error());
+    }
+    for item in &outcome.slice.items {
+        if !evidence.fused.iter().any(|candidate| {
+            candidate.knowledge_id == item.knowledge_id && candidate.revision_id == item.revision_id
+        }) {
+            return Err(decision_attribution_error());
+        }
+    }
+    Ok(())
 }
 
 fn candidate_record(
@@ -1275,6 +1985,41 @@ fn stage(
     }
 }
 
+fn batch_recall_statuses(
+    store: &Store,
+    scope: &MemoryScope,
+    ids: &[String],
+) -> Result<BTreeMap<String, RecallStatus>> {
+    let mut statuses = BTreeMap::new();
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT knowledge_id,recall_status FROM canonical_memory_access_state
+             WHERE scope_type=?1 AND scope_id=?2 AND knowledge_id IN ({placeholders})"
+        );
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(scope.scope_type.as_str()),
+            Box::new(scope.scope_id.clone()),
+        ];
+        values.extend(
+            chunk
+                .iter()
+                .cloned()
+                .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
+        );
+        let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
+        let mut statement = store.connection().prepare(&sql)?;
+        let rows = statement.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, status) = row?;
+            statuses.insert(id, RecallStatus::parse(&status)?);
+        }
+    }
+    Ok(statuses)
+}
+
 fn paginate(
     store: &Store,
     chain: &SearchChain,
@@ -1308,8 +2053,13 @@ fn paginate(
         .collect();
     let integrity = crate::integrity::batch_integrity(store, &page_ids)?;
     let domains = crate::domain::batch_domains(store, &page_ids)?;
+    let current_recall_statuses = match &chain.memory_scope {
+        Some(scope) => batch_recall_statuses(store, scope, &page_ids)?,
+        None => BTreeMap::new(),
+    };
     let mut end = offset;
     let mut items = Vec::new();
+    let mut budget_items = Vec::new();
     let mut slice = KnowledgeSlice {
         slice_id: format!(
             "slice_{}",
@@ -1332,7 +2082,31 @@ fn paginate(
         let document = documents
             .get(&candidate.knowledge_id)
             .ok_or_else(|| EngineError::InvalidData("candidate missing document".into()))?;
-        items.push(KnowledgeItem {
+        let base_guidance = guidance_for(
+            integrity
+                .get(candidate.knowledge_id.as_str())
+                .map(|(grounding, _)| grounding.as_str()),
+            integrity
+                .get(candidate.knowledge_id.as_str())
+                .map(|(_, usability)| *usability),
+        );
+        let current_status = chain.memory_scope.as_ref().map(|_| {
+            current_recall_statuses
+                .get(candidate.knowledge_id.as_str())
+                .copied()
+                .unwrap_or(RecallStatus::Active)
+                .as_str()
+                .to_owned()
+        });
+        let original_status = chain.memory_scope.as_ref().map(|_| {
+            chain
+                .decision_recall_statuses
+                .as_ref()
+                .and_then(|statuses| statuses.get(candidate.knowledge_id.as_str()))
+                .cloned()
+                .unwrap_or_else(|| "active".into())
+        });
+        let item = KnowledgeItem {
             knowledge_id: candidate.knowledge_id.clone(),
             revision_id: candidate.revision_id.clone(),
             kind: match document.kind.as_str() {
@@ -1348,25 +2122,35 @@ fn paginate(
             usability: integrity
                 .get(candidate.knowledge_id.as_str())
                 .map(|(_, usability)| *usability),
+            relevance: Some(candidate.relevance),
+            direct_relevance: Some(candidate.direct_relevance),
+            match_routes: candidate.match_routes.clone(),
             domains: domains
                 .get(candidate.knowledge_id.as_str())
                 .cloned()
                 .unwrap_or_default(),
-            guidance: Some(guidance_for(
-                integrity
-                    .get(candidate.knowledge_id.as_str())
-                    .map(|(grounding, _)| grounding.as_str()),
-                integrity
-                    .get(candidate.knowledge_id.as_str())
-                    .map(|(_, usability)| *usability),
+            recall_status: current_status.clone(),
+            guidance: Some(guidance_with_recall_status(
+                base_guidance.clone(),
+                current_status.as_deref(),
             )),
-        });
+        };
+        let mut budget_item = item.clone();
+        budget_item.recall_status = original_status.clone();
+        budget_item.guidance = Some(guidance_with_recall_status(
+            base_guidance,
+            original_status.as_deref(),
+        ));
+        items.push(item);
+        budget_items.push(budget_item);
         end += 1;
         slice.items = items.clone();
         slice.next_cursor = next_cursor(chain, end)?;
-        // Measure the items only: the cursor is transport state, not payload.
-        if serde_json::to_vec(&slice.items)?.len() > byte_budget {
+        // Page packing is pinned to decision-time annotations. Current retire/restore
+        // labels never move an already-issued cursor's item boundaries.
+        if serde_json::to_vec(&budget_items)?.len() > byte_budget {
             items.pop();
+            budget_items.pop();
             end -= 1;
             if items.is_empty() {
                 return Err(EngineError::InvalidData(
@@ -1378,7 +2162,9 @@ fn paginate(
     }
     slice.items = items;
     slice.next_cursor = next_cursor(chain, end)?;
-    if serde_json::to_vec(&slice)?.len() > byte_budget {
+    let mut budget_slice = slice.clone();
+    budget_slice.items = budget_items;
+    if serde_json::to_vec(&budget_slice)?.len() > byte_budget {
         return Err(EngineError::InvalidData(
             "cursor exceeds byte budget".into(),
         ));
@@ -1408,6 +2194,10 @@ fn next_cursor(chain: &SearchChain, end: usize) -> Result<Option<String>> {
         snapshot_id: chain.snapshot_id.clone(),
         query_hash: chain.query_hash.clone(),
         offset: end as u64,
+        decision_id: Some(decision_id_for_chain(chain)?),
+        chain_key: chain.chain_key.clone(),
+        format_version: chain.format_version,
+        memory_scope: chain.memory_scope.clone(),
     })?))
 }
 
@@ -1427,6 +2217,7 @@ fn apply_dimensions(
     fused: Vec<FusedCandidate>,
     query: &QuerySpec,
     ranker: Ranker,
+    activation_ranked_at: Option<chrono::DateTime<Utc>>,
 ) -> Result<Vec<FusedCandidate>> {
     if fused.is_empty() {
         return Ok(fused);
@@ -1445,7 +2236,14 @@ fn apply_dimensions(
             sort_candidates(&mut ranked);
             Ok(ranked)
         }
-        Ranker::Activation => rerank_with_dimensions(store, fused, query, &adjustments, true),
+        Ranker::Activation => rerank_with_dimensions_at(
+            store,
+            fused,
+            query,
+            &adjustments,
+            true,
+            activation_ranked_at.unwrap_or_else(Utc::now),
+        ),
         Ranker::Fusion => rerank_with_dimensions(store, fused, query, &adjustments, false),
     }
 }
@@ -1493,6 +2291,17 @@ fn rerank_with_dimensions(
     query: &QuerySpec,
     adjustments: &std::collections::HashMap<String, f64>,
     multiply: bool,
+) -> Result<Vec<FusedCandidate>> {
+    rerank_with_dimensions_at(store, fused, query, adjustments, multiply, Utc::now())
+}
+
+fn rerank_with_dimensions_at(
+    store: &Store,
+    fused: Vec<FusedCandidate>,
+    query: &QuerySpec,
+    adjustments: &std::collections::HashMap<String, f64>,
+    multiply: bool,
+    ranked_at: chrono::DateTime<Utc>,
 ) -> Result<Vec<FusedCandidate>> {
     // Encoding specificity: the cue's own vocabulary names the context it was formed in.
     let query_domains: Vec<&str> = crate::domain::domains_from_text(&query.text);
@@ -1647,7 +2456,7 @@ fn rerank_with_dimensions(
             .map(|(count, at)| {
                 let days = chrono::DateTime::parse_from_rfc3339(at)
                     .map(|parsed| {
-                        (chrono::Utc::now() - parsed.with_timezone(&chrono::Utc))
+                        (ranked_at - parsed.with_timezone(&chrono::Utc))
                             .num_seconds()
                             .max(0) as f64
                             / 86_400.0
@@ -1933,6 +2742,14 @@ fn guidance_for(grounding: Option<&str>, usability: Option<f64>) -> String {
     .to_owned()
 }
 
+fn guidance_with_recall_status(base: String, recall_status: Option<&str>) -> String {
+    if recall_status == Some("retired") {
+        format!("{base}；历史项，不可作为当前记忆")
+    } else {
+        base
+    }
+}
+
 /// Relevance multiplier from how completely the query covers the document title.
 ///
 /// Returns 1.0 when the title is unknown, so objects without a title are not
@@ -2030,6 +2847,8 @@ fn fuse(records: Vec<CandidateRecord>) -> Vec<FusedCandidate> {
             .or_insert_with(|| FusionBuilder {
                 revision_id: revision.clone(),
                 score: 0.0,
+                direct_relevance: 0.0,
+                match_routes: BTreeSet::new(),
                 occurrence_ids: vec![],
             });
         builder.revision_id = revision;
@@ -2046,16 +2865,27 @@ fn fuse(records: Vec<CandidateRecord>) -> Vec<FusedCandidate> {
             "graph" => 0.5,
             _ => 0.6,
         };
-        builder.score += route_weight * (1.0 / (60.0 + f64::from(record.rank) + 1.0));
+        let contribution = route_weight * (1.0 / (60.0 + f64::from(record.rank) + 1.0));
+        builder.score += contribution;
+        if matches!(record.route.as_str(), "exact" | "fts5" | "vector") {
+            builder.direct_relevance += contribution;
+        }
+        builder.match_routes.insert(record.route);
         builder.occurrence_ids.push(record.occurrence_id);
     }
     let mut fused: Vec<_> = builders
         .into_iter()
-        .map(|(knowledge_id, builder)| FusedCandidate {
-            knowledge_id,
-            revision_id: builder.revision_id,
-            score: builder.score,
-            occurrence_ids: builder.occurrence_ids,
+        .map(|(knowledge_id, builder)| {
+            let relevance = builder.score;
+            FusedCandidate {
+                knowledge_id,
+                revision_id: builder.revision_id,
+                score: relevance,
+                relevance,
+                direct_relevance: builder.direct_relevance,
+                match_routes: builder.match_routes.into_iter().collect(),
+                occurrence_ids: builder.occurrence_ids,
+            }
         })
         .collect();
     fused.sort_by(|a, b| {
@@ -2417,16 +3247,19 @@ fn strip_links(value: &str) -> String {
 /// (`payload["name"]`) that a serde-tagged `CanonicalPayload` does not expose, so every
 /// incrementally indexed object was stored with an empty title and summary while the full
 /// rebuild produced readable rows. Going through the typed payload keeps both paths equal.
-pub(crate) fn index_object(store: &Store, knowledge_id: &str, commit_seq: i64) -> Result<()> {
-    let (revision_id, kind, payload_json): (String, String, String) =
-        store.connection().query_row(
-            "SELECT kr.revision_id, ko.kind, kr.payload_json
+pub(crate) fn index_object(
+    connection: &Connection,
+    knowledge_id: &str,
+    commit_seq: i64,
+) -> Result<()> {
+    let (revision_id, kind, payload_json): (String, String, String) = connection.query_row(
+        "SELECT kr.revision_id, ko.kind, kr.payload_json
              FROM knowledge_object ko
              JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
              WHERE ko.knowledge_id = ?1 AND ko.state = 'active'",
-            [knowledge_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        [knowledge_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     let document = document_from_payload(
         KnowledgeId::from_value(knowledge_id).map_err(EngineError::InvalidData)?,
         RevisionId::from_value(revision_id).map_err(EngineError::InvalidData)?,
@@ -2435,7 +3268,7 @@ pub(crate) fn index_object(store: &Store, knowledge_id: &str, commit_seq: i64) -
         None,
         &std::collections::HashMap::new(),
     )?;
-    store.connection().execute(
+    connection.execute(
         "INSERT INTO canonical_search_document(
             knowledge_id, revision_id, kind, title, summary, search_text, commit_seq
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -2456,11 +3289,11 @@ pub(crate) fn index_object(store: &Store, knowledge_id: &str, commit_seq: i64) -
             commit_seq
         ],
     )?;
-    store.connection().execute(
+    connection.execute(
         "DELETE FROM canonical_search_fts WHERE knowledge_id = ?1",
         [knowledge_id],
     )?;
-    store.connection().execute(
+    connection.execute(
         "INSERT INTO canonical_search_fts(content, knowledge_id, revision_id) VALUES (?1, ?2, ?3)",
         params![
             document.search_text,
@@ -2572,8 +3405,10 @@ fn document_from_payload(
 /// normalised the activation cue before it meets the spread term. 15 added the fusion
 /// ranker and put the index version and embedder identity into the hash. 16 stopped
 /// clamping the relevance multipliers in fusion; only the six dimensions are bounded.
-/// 17 widened the dimension band so an unsupported claim is actually demoted.
-const RANKING_VERSION: u32 = 19;
+/// 17 widened the dimension band so an unsupported claim is actually demoted. 20 retains
+/// raw RRF relevance and route provenance alongside the final ranker score. 21 separates
+/// direct-only RRF from indirect LIKE/graph contributions for automatic-injection gates.
+const RANKING_VERSION: u32 = 21;
 
 /// Reported in evaluation manifests so two runs can be compared only when the ranking
 /// algorithm is the same.
@@ -2619,6 +3454,146 @@ fn query_hash(query: &QuerySpec, ranker: Ranker, embedder: Option<&str>) -> Resu
     }))?))
 }
 
+fn request_hash_for_scope(
+    static_hash: &ContentHash,
+    scope: Option<&MemoryScope>,
+) -> Result<ContentHash> {
+    match scope {
+        Some(scope) => Ok(ContentHash::from_bytes(&serde_json::to_vec(&(
+            static_hash.as_str(),
+            scope,
+        ))?)),
+        None => Ok(static_hash.clone()),
+    }
+}
+
+fn chain_key_for_scope(
+    request_hash: &ContentHash,
+    scope: Option<&MemoryScope>,
+    epoch: u64,
+) -> Result<ContentHash> {
+    Ok(ContentHash::from_bytes(&serde_json::to_vec(&(
+        request_hash.as_str(),
+        scope,
+        epoch,
+    ))?))
+}
+
+fn chain_key_for_generation(
+    request_hash: &ContentHash,
+    scope: Option<&MemoryScope>,
+    generation: u64,
+    activation_ranked_at: Option<chrono::DateTime<Utc>>,
+) -> Result<ContentHash> {
+    match activation_ranked_at {
+        Some(ranked_at) => Ok(ContentHash::from_bytes(&serde_json::to_vec(&(
+            request_hash.as_str(),
+            scope,
+            generation,
+            ranked_at.to_rfc3339(),
+        ))?)),
+        None => chain_key_for_scope(request_hash, scope, generation),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainFormat {
+    V2,
+    V3,
+    V4,
+}
+
+fn chain_format(chain: &SearchChain) -> Result<ChainFormat> {
+    match chain.format_version {
+        None if chain.chain_key.is_none()
+            && chain.rank_state_epoch.is_none()
+            && chain.memory_scope.is_none()
+            && chain.ranked_at.is_none() =>
+        {
+            Ok(ChainFormat::V2)
+        }
+        Some(SCOPED_CHAIN_FORMAT_VERSION)
+            if chain.chain_key.is_some()
+                && chain.rank_state_epoch.is_some()
+                && chain.ranked_at.is_none() =>
+        {
+            if let Some(scope) = &chain.memory_scope {
+                let normalized = MemoryScope::new(scope.scope_type, &scope.scope_id)?;
+                if normalized != *scope {
+                    return Err(decision_conflict());
+                }
+            }
+            Ok(ChainFormat::V3)
+        }
+        Some(GENERATION_CHAIN_FORMAT_VERSION)
+            if chain.chain_key.is_some() && chain.rank_state_epoch.is_some() =>
+        {
+            if let Some(scope) = &chain.memory_scope {
+                let normalized = MemoryScope::new(scope.scope_type, &scope.scope_id)?;
+                if normalized != *scope {
+                    return Err(decision_conflict());
+                }
+            }
+            Ok(ChainFormat::V4)
+        }
+        _ => Err(decision_conflict()),
+    }
+}
+
+fn chain_storage_key(chain: &SearchChain) -> Result<String> {
+    match chain_format(chain)? {
+        ChainFormat::V2 => Ok(chain.query_hash.clone()),
+        ChainFormat::V3 | ChainFormat::V4 => chain.chain_key.clone().ok_or_else(decision_conflict),
+    }
+}
+
+fn validate_chain_storage_key(chain: &SearchChain, expected: &str) -> Result<()> {
+    if chain_storage_key(chain)? != expected {
+        return Err(decision_conflict());
+    }
+    Ok(())
+}
+
+fn chain_epoch(chain: &SearchChain) -> u64 {
+    chain.rank_state_epoch.unwrap_or(0)
+}
+
+const DECISION_ID_DOMAIN_V2: &[u8] = b"gswiki.decision.v2\0";
+const DECISION_ID_DOMAIN_V3: &[u8] = b"gswiki.decision.v3\0";
+const DECISION_ID_DOMAIN_V4: &[u8] = b"gswiki.decision.v4\0";
+
+/// Derive logical identity from the complete retained-chain key. Concurrent cold
+/// computations and whichever chain wins persistence therefore return the same ID.
+fn decision_id_for_chain(chain: &SearchChain) -> Result<DecisionId> {
+    let (domain, chain_key) = match chain_format(chain)? {
+        ChainFormat::V2 => (DECISION_ID_DOMAIN_V2, chain.query_hash.as_str()),
+        ChainFormat::V3 => (
+            DECISION_ID_DOMAIN_V3,
+            chain.chain_key.as_deref().ok_or_else(decision_conflict)?,
+        ),
+        ChainFormat::V4 => (
+            DECISION_ID_DOMAIN_V4,
+            chain.chain_key.as_deref().ok_or_else(decision_conflict)?,
+        ),
+    };
+    let mut material = Vec::with_capacity(
+        domain.len()
+            + chain.snapshot_id.as_str().len()
+            + 1
+            + chain_key.len()
+            + 1
+            + chain.fusion_root.hash.as_str().len(),
+    );
+    material.extend_from_slice(domain);
+    material.extend_from_slice(chain.snapshot_id.as_str().as_bytes());
+    material.push(0);
+    material.extend_from_slice(chain_key.as_bytes());
+    material.push(0);
+    material.extend_from_slice(chain.fusion_root.hash.as_str().as_bytes());
+    let hash = ContentHash::from_bytes(&material);
+    DecisionId::from_value(format!("dec_{}", hash.hex_suffix())).map_err(EngineError::InvalidData)
+}
+
 fn encode_cursor(cursor: &SearchCursor) -> Result<String> {
     Ok(hex::encode(serde_json::to_vec(cursor)?))
 }
@@ -2627,6 +3602,79 @@ fn decode_cursor(value: &str) -> Result<SearchCursor> {
     let bytes =
         hex::decode(value).map_err(|_| EngineError::InvalidData("cursor is not hex".into()))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Cursor validation always uses the epoch-independent request identity. Rank
+/// epochs may select a new chain for a fresh query, but must not invalidate the
+/// static identity of an already-issued decision cursor.
+fn validate_cursor_request_identity(
+    cursor: &SearchCursor,
+    query: &QuerySpec,
+    request_hash: &ContentHash,
+    request_scope: &Option<MemoryScope>,
+) -> Result<()> {
+    if cursor.query_hash != request_hash.as_str() {
+        return Err(EngineError::InvalidData(
+            "cursor query hash mismatch".into(),
+        ));
+    }
+    if let SnapshotSelector::At(requested) = &query.snapshot {
+        if requested != &cursor.snapshot_id {
+            return Err(EngineError::InvalidData("cursor snapshot mismatch".into()));
+        }
+    }
+    let cursor_scope = cursor
+        .memory_scope
+        .as_ref()
+        .map(|scope| MemoryScope::new(scope.scope_type, &scope.scope_id))
+        .transpose()?;
+    if cursor_scope != *request_scope {
+        return Err(EngineError::InvalidData(
+            "cursor memory scope mismatch".into(),
+        ));
+    }
+    match (&cursor.decision_id, cursor.format_version) {
+        (None, None) => {
+            if request_scope.is_some()
+                || cursor.chain_key.is_some()
+                || cursor.memory_scope.is_some()
+            {
+                return Err(EngineError::InvalidData(
+                    "legacy cursor requires legacy unscoped search".into(),
+                ));
+            }
+        }
+        (Some(_), None) => {
+            if request_scope.is_some()
+                || cursor.chain_key.is_some()
+                || cursor.memory_scope.is_some()
+            {
+                return Err(EngineError::InvalidData(
+                    "v2 cursor requires legacy unscoped search".into(),
+                ));
+            }
+        }
+        (Some(_), Some(SCOPED_CHAIN_FORMAT_VERSION)) => {
+            if cursor.chain_key.is_none() {
+                return Err(EngineError::InvalidData(
+                    "v3 cursor is missing chain_key".into(),
+                ));
+            }
+        }
+        (Some(_), Some(GENERATION_CHAIN_FORMAT_VERSION)) => {
+            if cursor.chain_key.is_none() {
+                return Err(EngineError::InvalidData(
+                    "v4 cursor is missing chain_key".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(EngineError::InvalidData(
+                "cursor format/decision mismatch".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn escape_like(value: &str) -> String {
@@ -2814,8 +3862,8 @@ mod documents_cache_tests {
         let (first, second) = {
             let service = SearchService::new(&mut store);
             (
-                service.current_documents().unwrap(),
-                service.current_documents().unwrap(),
+                service.current_documents(0, 0).unwrap(),
+                service.current_documents(0, 0).unwrap(),
             )
         };
         assert!(
@@ -2841,7 +3889,10 @@ mod documents_cache_tests {
         let _ = crate::outbox::OutboxWorker::new(&store).process_pending();
         let third = {
             let service = SearchService::new(&mut store);
-            service.current_documents().unwrap()
+            let index_commit = service.indexed_commit().unwrap().unwrap_or(0);
+            let generation =
+                crate::retrieval::retrieval_generation(service.store.connection()).unwrap();
+            service.current_documents(index_commit, generation).unwrap()
         };
         assert!(
             !std::sync::Arc::ptr_eq(&first, &third),
@@ -2900,6 +3951,103 @@ mod tests {
     }
 
     #[test]
+    fn activation_uses_the_exact_request_ranked_at() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t30 = chrono::DateTime::parse_from_rfc3339("2026-01-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let knowledge_id = KnowledgeId::from_value("kno_activation_clock").unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO canonical_access_stat(knowledge_id,access_count,last_accessed_at)
+                 VALUES (?1,0,?2)",
+                params![knowledge_id.as_str(), t0.to_rfc3339()],
+            )
+            .unwrap();
+        let candidate = FusedCandidate {
+            knowledge_id,
+            revision_id: RevisionId::from_value("rev_activation_clock").unwrap(),
+            score: 0.1,
+            relevance: 0.1,
+            direct_relevance: 0.1,
+            match_routes: vec!["fts5".into()],
+            occurrence_ids: vec![],
+        };
+        let query = QuerySpec::for_text("activation", 1);
+        let adjustments = std::collections::HashMap::new();
+
+        let first = rerank_with_dimensions_at(
+            &store,
+            vec![candidate.clone()],
+            &query,
+            &adjustments,
+            true,
+            t0,
+        )
+        .unwrap();
+        let later =
+            rerank_with_dimensions_at(&store, vec![candidate], &query, &adjustments, true, t30)
+                .unwrap();
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(later.len(), 1);
+        let ratio = later[0].score / first[0].score;
+        assert!(
+            (ratio - 0.5).abs() < 1e-12,
+            "exact ranked_at ratio: {ratio}"
+        );
+    }
+
+    #[test]
+    fn activation_uses_v4_at_g0_without_adding_clock_to_other_rankers() {
+        let static_hash = ContentHash::from_bytes(b"fixed activation request");
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let first = ChainIdentity::new(
+            static_hash.clone(),
+            None,
+            0,
+            0,
+            Ranker::Activation,
+            Some(t0),
+        )
+        .unwrap();
+        let later = ChainIdentity::new(
+            static_hash.clone(),
+            None,
+            0,
+            0,
+            Ranker::Activation,
+            Some(t1),
+        )
+        .unwrap();
+        let fusion =
+            ChainIdentity::new(static_hash.clone(), None, 0, 0, Ranker::Fusion, None).unwrap();
+        let rrf = ChainIdentity::new(static_hash, None, 0, 0, Ranker::Rrf, None).unwrap();
+
+        assert_eq!(first.format_version, Some(GENERATION_CHAIN_FORMAT_VERSION));
+        assert_eq!(first.ranked_at, Some(t0));
+        assert_eq!(later.ranked_at, Some(t1));
+        assert_ne!(first.chain_key, later.chain_key);
+        assert_eq!(first.request_hash, fusion.request_hash);
+        assert_eq!(fusion.format_version, None);
+        assert_eq!(fusion.chain_key, None);
+        assert_eq!(fusion.ranked_at, None);
+        assert_eq!(rrf.format_version, fusion.format_version);
+        assert_eq!(rrf.chain_key, fusion.chain_key);
+        assert_eq!(rrf.ranked_at, None);
+    }
+
+    #[test]
     fn the_ranker_and_embedder_are_part_of_the_query_hash() {
         let query = QuerySpec::for_text("ranked query", 5);
         let rrf = query_hash(&query, Ranker::Rrf, None).unwrap();
@@ -2912,5 +4060,121 @@ mod tests {
             query_hash(&query, Ranker::Fusion, Some("model-a:1024")).unwrap(),
             query_hash(&query, Ranker::Fusion, Some("model-b:768")).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod scoped_graph_tests {
+    use super::*;
+    use crate::{CanonicalEngine, CommandControl};
+    use gswiki_domain::{
+        AssertionForm, AssertionPayload, CanonicalPayload, ParticipantTarget, RelationPayload,
+        RoleParticipant, ValidInterval,
+    };
+
+    fn publish_concept(store: &mut Store, id: &str, name: &str) -> (KnowledgeId, RevisionId) {
+        let id = KnowledgeId::from_value(id).unwrap();
+        let receipt = CanonicalEngine::new(store)
+            .publish(
+                id.clone(),
+                CanonicalPayload::Concept {
+                    name: name.into(),
+                    aliases: vec![],
+                    summary: "scoped graph limit fixture".into(),
+                },
+                None,
+                CommandControl::new("scoped-graph-limit", "publish", id.as_str()),
+            )
+            .unwrap();
+        (id, receipt.head_revisions[0].revision_id.clone())
+    }
+
+    fn publish_relation(store: &mut Store, source: &KnowledgeId, target: &KnowledgeId) {
+        CanonicalEngine::new(store)
+            .publish(
+                KnowledgeId::new(),
+                CanonicalPayload::Assertion(AssertionPayload {
+                    form: AssertionForm::Relation,
+                    claim_text: None,
+                    relation: Some(RelationPayload {
+                        predicate_id: "depends_on".into(),
+                        participants: vec![
+                            RoleParticipant {
+                                role_id: "source".into(),
+                                ordinal: 0,
+                                target: ParticipantTarget::Knowledge {
+                                    id: source.clone(),
+                                    basis_revision: None,
+                                },
+                            },
+                            RoleParticipant {
+                                role_id: "dependency".into(),
+                                ordinal: 1,
+                                target: ParticipantTarget::Knowledge {
+                                    id: target.clone(),
+                                    basis_revision: None,
+                                },
+                            },
+                        ],
+                        strength: None,
+                        distribution: None,
+                    }),
+                    valid: ValidInterval::unknown(),
+                }),
+                None,
+                CommandControl::new(
+                    "scoped-graph-limit",
+                    "relation",
+                    &format!("relation-{}", target.as_str()),
+                ),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn retired_graph_targets_are_filtered_before_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let (root, root_revision) = publish_concept(&mut store, "kno_limit_root", "Limit Root");
+        let (retired, _) = publish_concept(&mut store, "kno_limit_a_retired", "Limit Retired");
+        let (allowed, _) = publish_concept(&mut store, "kno_limit_z_active", "Limit Active");
+        publish_relation(&mut store, &root, &retired);
+        publish_relation(&mut store, &root, &allowed);
+        let scope = MemoryScope::harness("limit").unwrap();
+        store.connection().execute(
+            "INSERT INTO canonical_memory_access_state(
+                knowledge_id,scope_type,scope_id,recall_status,created_at,updated_at
+             ) VALUES (?1,'harness','limit','retired','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [retired.as_str()],
+        ).unwrap();
+        let mut batch = CandidateBatch {
+            operation_id: OperationId::new(),
+            stage: "recall".into(),
+            index_revision: "test".into(),
+            records: vec![candidate_record(
+                "exact:root".into(),
+                root.as_str(),
+                root_revision.as_str(),
+                "exact",
+                0.95,
+                0,
+            )
+            .unwrap()],
+        };
+
+        SearchService::new(&mut store)
+            .with_memory_scope(scope)
+            .unwrap()
+            .graph_expand_with_limit(&mut batch, 1, &[], 1)
+            .unwrap();
+
+        assert!(batch
+            .records
+            .iter()
+            .any(|record| record.knowledge_id == allowed));
+        assert!(!batch
+            .records
+            .iter()
+            .any(|record| record.knowledge_id == retired));
     }
 }

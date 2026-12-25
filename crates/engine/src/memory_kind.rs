@@ -99,7 +99,8 @@ pub fn mark_kind(
     confidence: f64,
 ) -> Result<()> {
     ensure_table(store)?;
-    let exists: bool = store.connection().query_row(
+    let transaction = store.connection().unchecked_transaction()?;
+    let exists: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM knowledge_object WHERE knowledge_id = ?1)",
         [knowledge_id],
         |row| row.get(0),
@@ -109,7 +110,27 @@ pub fn mark_kind(
             "记忆分类指向不存在的知识对象: {knowledge_id}"
         )));
     }
-    store.connection().execute(
+    let existing: Option<(String, Option<String>, Option<String>, f64)> = transaction
+        .query_row(
+            "SELECT memory_kind,source_kind,session_id,confidence
+             FROM canonical_memory_kind WHERE knowledge_id=?1",
+            [knowledge_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    // The upsert preserves occurred_at, so an identical row has no retrieval effect.
+    if existing.is_some_and(
+        |(current_kind, current_source, current_session, current_confidence)| {
+            current_kind == kind.as_str()
+                && current_source.as_deref() == source_kind
+                && current_session.as_deref() == session_id
+                && current_confidence == confidence
+        },
+    ) {
+        transaction.commit()?;
+        return Ok(());
+    }
+    transaction.execute(
         "INSERT INTO canonical_memory_kind(knowledge_id, memory_kind, source_kind, session_id, occurred_at, confidence)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(knowledge_id) DO UPDATE SET
@@ -126,6 +147,8 @@ pub fn mark_kind(
             confidence
         ],
     )?;
+    crate::retrieval::advance_retrieval_generation(&transaction)?;
+    transaction.commit()?;
     // The kind participates in retrieval, so a cached lookup that predates this
     // classification must not be served again.
     crate::store::note_write();
@@ -143,12 +166,48 @@ pub fn get_kind(store: &Store, knowledge_id: &str) -> Result<Option<MemoryKind>>
             |row| row.get(0),
         )
         .optional()?;
-    Ok(kind.and_then(|k| match k.as_str() {
+    Ok(kind.and_then(|k| parse_kind(&k)))
+}
+
+fn parse_kind(raw: &str) -> Option<MemoryKind> {
+    match raw {
         "semantic" => Some(MemoryKind::Semantic),
         "episodic" => Some(MemoryKind::Episodic),
         "procedural" => Some(MemoryKind::Procedural),
         _ => None,
-    }))
+    }
+}
+
+/// [修改内容→影响范围→验证方式]
+/// 单条 `IN (...)` 批量读取记忆类型（值为 `MemoryKind::as_str`），替代注入路径的逐条查询。
+/// 仅影响批量调用方；空输入不执行任何 SQL，转换规则与 `get_kind` 一致。
+/// 验证方式：`kinds_for_matches_get_kind_and_handles_empty_without_sql` 与注入集成测试。
+pub fn kinds_for(
+    store: &Store,
+    knowledge_ids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    if knowledge_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    ensure_table(store)?;
+    let placeholders = std::iter::repeat_n("?", knowledge_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT knowledge_id, memory_kind FROM canonical_memory_kind WHERE knowledge_id IN ({placeholders})"
+    );
+    let mut statement = store.connection().prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(knowledge_ids.iter()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (knowledge_id, raw) = row?;
+        if let Some(kind) = parse_kind(&raw) {
+            out.insert(knowledge_id, kind.as_str().to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// 情景记忆检索：按时间窗口取最近的事件
@@ -175,24 +234,70 @@ pub fn recent_episodic(
          ORDER BY mk.occurred_at DESC
          LIMIT ?2",
     )?;
-    let rows = statement.query_map(params![cutoff, limit as i64, session_id], |row| {
-        let kind_str: String = row.get(1)?;
-        Ok(EpisodicEvent {
-            knowledge_id: row.get(0)?,
-            kind: match kind_str.as_str() {
-                "episodic" => MemoryKind::Episodic,
-                "procedural" => MemoryKind::Procedural,
-                _ => MemoryKind::Semantic,
-            },
-            content: row.get(6)?,
-            subject: row.get(2)?,
-            occurred_at: row.get(4)?,
-            session_id: row.get(3)?,
-            confidence: row.get(5)?,
-        })
-    })?;
+    let rows = statement.query_map(
+        params![cutoff, limit as i64, session_id],
+        map_episodic_event,
+    )?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+/// 只在指定会话的命中项中取最近事件；hit 过滤先于 LIMIT。
+pub(crate) fn recent_episodic_for_hits(
+    store: &Store,
+    session_id: &str,
+    hit_ids: &std::collections::HashSet<String>,
+    limit: usize,
+    days: u32,
+) -> Result<Vec<EpisodicEvent>> {
+    if hit_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    ensure_table(store)?;
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+    let placeholders = hit_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT mk.knowledge_id, mk.memory_kind, mk.source_kind, mk.session_id,
+                mk.occurred_at, mk.confidence,
+                COALESCE(json_extract(kr.payload_json,'$.value.claim_text'),
+                         json_extract(kr.payload_json,'$.value.name'),'') AS content
+         FROM canonical_memory_kind mk
+         JOIN knowledge_object ko ON ko.knowledge_id = mk.knowledge_id AND ko.state = 'active'
+         JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+         WHERE mk.occurred_at >= ?
+           AND mk.session_id = ?
+           AND mk.knowledge_id IN ({placeholders})
+         ORDER BY mk.occurred_at DESC
+         LIMIT ?"
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> =
+        vec![Box::new(cutoff), Box::new(session_id.to_owned())];
+    for id in hit_ids {
+        params.push(Box::new(id.clone()));
+    }
+    params.push(Box::new(limit as i64));
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|param| param.as_ref()).collect();
+    let mut statement = store.connection().prepare(&sql)?;
+    let rows = statement.query_map(param_refs.as_slice(), map_episodic_event)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn map_episodic_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicEvent> {
+    let kind_str: String = row.get(1)?;
+    Ok(EpisodicEvent {
+        knowledge_id: row.get(0)?,
+        kind: match kind_str.as_str() {
+            "episodic" => MemoryKind::Episodic,
+            "procedural" => MemoryKind::Procedural,
+            _ => MemoryKind::Semantic,
+        },
+        content: row.get(6)?,
+        subject: row.get(2)?,
+        occurred_at: row.get(4)?,
+        session_id: row.get(3)?,
+        confidence: row.get(5)?,
+    })
 }
 
 /// 批量标记 capture 为记忆类型（从 canonical_capture 回填）
@@ -290,6 +395,47 @@ mod tests {
         .unwrap();
         let kind = get_kind(&store, "kno_test_kind_001").unwrap();
         assert_eq!(kind, Some(MemoryKind::Episodic));
+    }
+
+    #[test]
+    fn kinds_for_matches_get_kind_and_handles_empty_without_sql() {
+        let (_d, mut store) = store();
+        // Empty input must return immediately without touching SQLite at all.
+        drop_canonical_memory_kind_if_present(&store);
+        assert!(kinds_for(&store, &[]).unwrap().is_empty());
+
+        for (id, kind) in [
+            ("kno_kind_sem", MemoryKind::Semantic),
+            ("kno_kind_epi", MemoryKind::Episodic),
+            ("kno_kind_pro", MemoryKind::Procedural),
+        ] {
+            publish_object(&mut store, id);
+            mark_kind(&store, id, kind, None, None, 0.8).unwrap();
+        }
+        publish_object(&mut store, "kno_kind_unmarked");
+
+        let ids = vec![
+            "kno_kind_sem".to_string(),
+            "kno_kind_epi".to_string(),
+            "kno_kind_pro".to_string(),
+            "kno_kind_unmarked".to_string(),
+            "kno_missing".to_string(),
+        ];
+        let batch = kinds_for(&store, &ids).unwrap();
+        for id in &ids {
+            let expected = get_kind(&store, id)
+                .unwrap()
+                .map(|kind| kind.as_str().to_string());
+            assert_eq!(batch.get(id).cloned(), expected, "mismatch for {id}");
+        }
+        assert_eq!(batch.len(), 3);
+    }
+
+    fn drop_canonical_memory_kind_if_present(store: &Store) {
+        store
+            .connection()
+            .execute_batch("DROP TABLE IF EXISTS canonical_memory_kind")
+            .unwrap();
     }
 
     #[test]

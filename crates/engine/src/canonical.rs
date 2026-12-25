@@ -597,6 +597,8 @@ pub(crate) fn finalize(
             receipt.commit_seq as i64
         ],
     )?;
+    // Idempotent replays return before finalize; real Canonical changes and G commit together.
+    crate::retrieval::advance_retrieval_generation(transaction)?;
     Ok(())
 }
 

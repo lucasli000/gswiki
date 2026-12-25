@@ -54,6 +54,14 @@ export interface MspResult {
   flushed?: number;
   promoted?: string[];
   elapsed_ms?: number;
+  operation_id?: string;
+  decision_id?: string | null;
+  rank_state_epoch?: number | null;
+  memory_scope?: Record<string, unknown> | null;
+  rendered_ids?: string[];
+  inserted?: number;
+  duplicate?: number;
+  ignored_unrendered?: number;
 }
 
 export interface GSWikiOptions {
@@ -174,6 +182,7 @@ export class GSWiki {
       dueLimit?: number;
       allowlist?: string[];
       exclude?: string[];
+      memoryScope?: Record<string, unknown> | null;
     } = {},
   ): Promise<MspResult> {
     const payload: Record<string, unknown> = {
@@ -184,7 +193,23 @@ export class GSWiki {
     };
     if (options.allowlist) payload.allowlist = options.allowlist;
     if (options.exclude) payload.exclude = options.exclude;
+    if (options.memoryScope != null) payload.memory_scope = options.memoryScope;
     return this.send("context.request", payload);
+  }
+
+  /** 记录最终渲染内容的曝光反馈（memory.access）。 */
+  exposed(input: Record<string, unknown>): Promise<MspResult> {
+    return this.send("memory.access", { ...input, action: "exposed" });
+  }
+
+  /** 记录对象被主动打开（memory.access）。 */
+  opened(input: Record<string, unknown>): Promise<MspResult> {
+    return this.send("memory.access", { ...input, action: "opened" });
+  }
+
+  /** 记录经验被实际采纳应用（memory.access）。 */
+  applied(input: Record<string, unknown>): Promise<MspResult> {
+    return this.send("memory.access", { ...input, action: "applied" });
   }
 
   /** 记一次成功做法。 */
@@ -234,6 +259,40 @@ export class GSWiki {
    */
   endSession(): Promise<MspResult> {
     return this.send("lifecycle.end", {});
+  }
+
+  /** 复习一条记忆；传固定 eventId + occurredAt 时重投请求体保持一致。 */
+  async review(
+    knowledgeId: string,
+    quality: number,
+    options: {
+      memoryScope?: Record<string, unknown> | null;
+      eventId?: string;
+      occurredAt?: string;
+      importance?: number;
+      harnessId?: string;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    const scope = options.memoryScope ?? undefined;
+    const scopeHarness =
+      scope && scope.scope_type === "harness" && typeof scope.scope_id === "string"
+        ? scope.scope_id
+        : undefined;
+    const body: Record<string, unknown> = {
+      quality,
+      harness_id: options.harnessId ?? scopeHarness ?? "sdk",
+    };
+    if (options.importance !== undefined) body.importance = options.importance;
+    if (scope) body.memory_scope = scope;
+    if (options.eventId) {
+      body.event_id = options.eventId;
+      body.occurred_at = options.occurredAt ?? new Date().toISOString();
+    }
+    return this.request(
+      "POST",
+      `/api/v1/memory/${encodeURIComponent(knowledgeId)}/review`,
+      body,
+    );
   }
 
   private async request(

@@ -621,6 +621,12 @@ pub fn rebuild_dimensions(store: &Store) -> Result<u64> {
     let now = chrono::Utc::now().to_rfc3339();
 
     let transaction = store.connection().unchecked_transaction()?;
+    const EFFECTIVE_PROJECTION: &str = "SELECT json_array(
+            relation_id,predicate,family,types_json,type_count,polarity,symmetry,transitivity,
+            strength,level,modality,subject_id,object_id,subject_domain,object_domain,
+            cross_domain,chainable
+         ) FROM canonical_relation_dim ORDER BY relation_id";
+    let before = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
     transaction.execute("DELETE FROM canonical_relation_dim", [])?;
     {
         let mut statement = transaction.prepare(
@@ -675,7 +681,13 @@ pub fn rebuild_dimensions(store: &Store) -> Result<u64> {
             ])?;
         }
     }
-    transaction.commit()?;
+    let after = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
+    if before == after {
+        transaction.rollback()?;
+    } else {
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+        transaction.commit()?;
+    }
     crate::outbox::record_projection(store, "relation_dim")?;
     Ok(relation_rows.len() as u64)
 }

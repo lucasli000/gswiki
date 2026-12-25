@@ -34,6 +34,26 @@ pub const MUTATION_RULES: &[RouteRule] = &[
         expensive: false,
     },
     RouteRule {
+        pattern: "/api/v1/search/*/exposed",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/memory/*/recall",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/memory/decay",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/documents/import",
+        capability: Capability::Ingest,
+        expensive: false,
+    },
+    RouteRule {
         pattern: "/api/v1/recall",
         capability: Capability::Search,
         expensive: false,
@@ -46,6 +66,16 @@ pub const MUTATION_RULES: &[RouteRule] = &[
     RouteRule {
         pattern: "/api/v1/memory/capture",
         capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/memory/context",
+        capability: Capability::Search,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/memory/inject",
+        capability: Capability::Search,
         expensive: false,
     },
     RouteRule {
@@ -80,7 +110,7 @@ pub const MUTATION_RULES: &[RouteRule] = &[
     },
     RouteRule {
         pattern: "/api/v1/memory/consolidate",
-        capability: Capability::Publish,
+        capability: Capability::WriteProposal,
         expensive: true,
     },
     RouteRule {
@@ -276,7 +306,27 @@ mod tests {
         );
         assert_eq!(
             mutation_rule("/api/v1/memory/consolidate").map(|rule| rule.capability),
-            Some(Capability::Publish)
+            Some(Capability::WriteProposal)
+        );
+        assert!(mutation_rule("/api/v1/memory/consolidate").is_some_and(|rule| rule.expensive));
+        for path in ["/api/v1/memory/context", "/api/v1/memory/inject"] {
+            assert_eq!(
+                mutation_rule(path).map(|rule| rule.capability),
+                Some(Capability::Search),
+                "{path} must be classified as Search"
+            );
+        }
+        assert_eq!(
+            mutation_rule("/api/v1/search/op_1/exposed").map(|rule| rule.capability),
+            Some(Capability::WriteProposal)
+        );
+        assert_eq!(
+            mutation_rule("/api/v1/memory/kno_1/recall").map(|rule| rule.capability),
+            Some(Capability::WriteProposal)
+        );
+        assert_eq!(
+            mutation_rule("/api/v1/documents/import").map(|rule| rule.capability),
+            Some(Capability::Ingest)
         );
         // Fail closed: an unclassified mutation has no rule.
         assert!(mutation_rule("/api/v1/some-new-mutation").is_none());

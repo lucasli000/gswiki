@@ -22,7 +22,8 @@ pub const PROTOCOL_VERSION: &str = "msp/1";
 /// 事件类型。
 ///
 /// 命名规则：`领域.动作`。四个信号事件对应记忆系统的四种学习来源，
-/// `context.request` 是唯一被拉取的主动作，`lifecycle.end` 是收尾结算。
+/// `context.request` 是主动拉取上下文，`memory.access` 是显式访问反馈写事件，
+/// `lifecycle.end` 是收尾结算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -38,6 +39,8 @@ pub enum EventKind {
     SignalFeedback,
     /// 会话或任务结束，触发结算与巩固。payload: 可空。
     LifecycleEnd,
+    /// 渲染引用访问反馈。payload: action/operation_id/decision_id/rank_state_epoch/memory_scope/knowledge_ids/event_id/occurred_at。
+    MemoryAccess,
 }
 
 impl EventKind {
@@ -49,6 +52,7 @@ impl EventKind {
             Self::SignalCorrected => "signal.corrected",
             Self::SignalFeedback => "signal.feedback",
             Self::LifecycleEnd => "lifecycle.end",
+            Self::MemoryAccess => "memory.access",
         }
     }
 
@@ -60,13 +64,14 @@ impl EventKind {
             "signal.corrected" => Some(Self::SignalCorrected),
             "signal.feedback" => Some(Self::SignalFeedback),
             "lifecycle.end" => Some(Self::LifecycleEnd),
+            "memory.access" => Some(Self::MemoryAccess),
             _ => None,
         }
     }
 
     /// 该事件是否需要写权限。
     ///
-    /// 取上下文是读；其余都是写。连接器据此决定是否必须出示 owner 凭据。
+    /// 取上下文是读；其余（含 memory.access 反馈写入）都是写。连接器据此决定是否必须出示 owner 凭据。
     pub fn requires_write(&self) -> bool {
         !matches!(self, Self::ContextRequest)
     }
@@ -149,13 +154,14 @@ impl Envelope {
 }
 
 /// 协议支持的全部事件。
-pub const ALL_EVENTS: [EventKind; 6] = [
+pub const ALL_EVENTS: [EventKind; 7] = [
     EventKind::ContextRequest,
     EventKind::SignalSuccess,
     EventKind::SignalFailure,
     EventKind::SignalCorrected,
     EventKind::SignalFeedback,
     EventKind::LifecycleEnd,
+    EventKind::MemoryAccess,
 ];
 
 /// 协议错误。`code` 是稳定的机器可读标识，连接器可据此分支。
@@ -233,6 +239,25 @@ pub struct EventResult {
     /// 耗时。
     #[serde(default)]
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<gswiki_domain::DecisionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_state_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<crate::memory_event::MemoryScope>,
+    #[serde(default)]
+    pub rendered_ids: Vec<String>,
+    #[serde(default)]
+    pub inserted: u64,
+    #[serde(default)]
+    pub duplicate: u64,
+    #[serde(default)]
+    pub ignored_unrendered: u64,
+    /// (knowledge_id, revision_id) 内部携带给 render manifest 持久化，不进 JSON。
+    #[serde(skip)]
+    pub render_items: Vec<(String, String)>,
 }
 
 impl EventResult {
@@ -250,6 +275,15 @@ impl EventResult {
             flushed: 0,
             promoted: vec![],
             elapsed_ms: 0,
+            operation_id: None,
+            decision_id: None,
+            rank_state_epoch: None,
+            memory_scope: None,
+            rendered_ids: vec![],
+            inserted: 0,
+            duplicate: 0,
+            ignored_unrendered: 0,
+            render_items: vec![],
         }
     }
 }
@@ -265,7 +299,8 @@ pub fn handle(store: &mut Store, envelope: &Envelope) -> Result<EventResult> {
         .map_err(|error| crate::EngineError::InvalidData(error.message))?;
 
     let mut result = match kind {
-        EventKind::ContextRequest => handle_context(store, envelope)?,
+        EventKind::ContextRequest => handle_context_with_embedder(store, envelope, None)?,
+        EventKind::MemoryAccess => handle_memory_access(store, envelope)?,
         EventKind::SignalSuccess => handle_signal(store, envelope, LearnSignal::Success)?,
         EventKind::SignalFailure => handle_signal(store, envelope, LearnSignal::Failure)?,
         EventKind::SignalCorrected => handle_signal(store, envelope, LearnSignal::Corrected)?,
@@ -276,22 +311,132 @@ pub fn handle(store: &mut Store, envelope: &Envelope) -> Result<EventResult> {
     Ok(result)
 }
 
-fn handle_context(store: &mut Store, envelope: &Envelope) -> Result<EventResult> {
-    let (result, audit) = match handle_context_compute(store, envelope) {
+fn parse_memory_scope_value(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<crate::memory_event::MemoryScope>> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let scope: crate::memory_event::MemoryScope = serde_json::from_value(value.clone())
+                .map_err(|error| {
+                    crate::EngineError::InvalidData(format!("invalid memory_scope: {error}"))
+                })?;
+            crate::memory_event::MemoryScope::new(scope.scope_type, &scope.scope_id).map(Some)
+        }
+    }
+}
+
+fn handle_memory_access(store: &mut Store, envelope: &Envelope) -> Result<EventResult> {
+    let payload = &envelope.payload;
+    let action = match payload.get("action").and_then(|v| v.as_str()) {
+        Some("exposed") => crate::render_feedback::RenderFeedbackAction::Exposed,
+        Some("opened") => crate::render_feedback::RenderFeedbackAction::Opened,
+        Some("applied") => crate::render_feedback::RenderFeedbackAction::Applied,
+        _ => {
+            return Err(crate::EngineError::InvalidData(
+                "memory.access requires payload.action in exposed/opened/applied".into(),
+            ))
+        }
+    };
+    let operation_id = payload
+        .get("operation_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            crate::EngineError::InvalidData("memory.access requires operation_id".into())
+        })?
+        .to_owned();
+    let knowledge_ids: Vec<String> = payload
+        .get("knowledge_ids")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            crate::EngineError::InvalidData("memory.access requires knowledge_ids array".into())
+        })?
+        .iter()
+        .map(|item| {
+            item.as_str().map(str::to_owned).ok_or_else(|| {
+                crate::EngineError::InvalidData("knowledge_ids must be strings".into())
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let decision_id = payload
+        .get("decision_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let rank_state_epoch = match payload.get("rank_state_epoch") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            crate::EngineError::InvalidData(
+                "rank_state_epoch must be a non-negative integer".into(),
+            )
+        })?),
+    };
+    let memory_scope = parse_memory_scope_value(payload.get("memory_scope"))?;
+    let request = crate::render_feedback::RenderFeedbackRequest {
+        action,
+        operation_id: operation_id.clone(),
+        decision_id: decision_id.clone(),
+        rank_state_epoch,
+        memory_scope: memory_scope.clone(),
+        knowledge_ids,
+        event_id: payload
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        occurred_at: payload
+            .get("occurred_at")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+    };
+    let outcome = crate::render_feedback::record_render_feedback(store, &request)?;
+    let mut result = EventResult::new(EventKind::MemoryAccess);
+    result.operation_id = Some(operation_id);
+    result.decision_id =
+        decision_id.and_then(|value| gswiki_domain::DecisionId::from_value(value).ok());
+    result.rank_state_epoch = rank_state_epoch;
+    result.memory_scope = memory_scope;
+    result.inserted = outcome.inserted;
+    result.duplicate = outcome.duplicate;
+    result.ignored_unrendered = outcome.ignored_unrendered;
+    Ok(result)
+}
+
+pub fn handle_context_with_embedder(
+    store: &mut Store,
+    envelope: &Envelope,
+    embedder: Option<&dyn crate::model::Embedder>,
+) -> Result<EventResult> {
+    let (result, audit) = match handle_context_compute_with_embedder(store, envelope, embedder) {
         Ok(pair) => pair,
         Err(crate::EngineError::InvalidState(message))
             if message == crate::SearchService::NEEDS_INDEX_REBUILD =>
         {
-            // 索引未建/积压：一体路径先重建再计算（与 inject 一体同模式）。
             crate::SearchService::new(store).rebuild_index()?;
-            handle_context_compute(store, envelope)?
+            handle_context_compute_with_embedder(store, envelope, embedder)?
         }
         Err(error) => return Err(error),
     };
     if let Some(audit) = audit {
         crate::SearchService::persist_audit(store, audit)?;
     }
+    persist_event_render_manifest(store, &result)?;
     Ok(result)
+}
+
+/// 在 HTTP `persist_audit` 之后持久化 EventResult 的最终 render manifest。
+pub fn persist_event_render_manifest(store: &Store, result: &EventResult) -> Result<()> {
+    let Some(operation_id) = result.operation_id.as_deref() else {
+        return Ok(());
+    };
+    crate::memory_inject::persist_render_manifest_rows(
+        store,
+        operation_id,
+        result.decision_id.as_ref().map(|id| id.as_str()),
+        result.rank_state_epoch,
+        result.memory_scope.as_ref(),
+        &crate::memory_inject::render_items_for_ids(&result.render_items, &result.rendered_ids),
+    )
 }
 
 /// context.request 的只读计算版：检索在 reader 上执行（inject_compute），
@@ -299,6 +444,14 @@ fn handle_context(store: &mut Store, envelope: &Envelope) -> Result<EventResult>
 pub fn handle_context_compute(
     store: &mut Store,
     envelope: &Envelope,
+) -> Result<(EventResult, Option<crate::search::SearchAudit>)> {
+    handle_context_compute_with_embedder(store, envelope, None)
+}
+
+pub fn handle_context_compute_with_embedder(
+    store: &mut Store,
+    envelope: &Envelope,
+    embedder: Option<&dyn crate::model::Embedder>,
 ) -> Result<(EventResult, Option<crate::search::SearchAudit>)> {
     let prompt = envelope
         .payload
@@ -346,6 +499,7 @@ pub fn handle_context_compute(
                 .filter_map(|item| item.as_str().map(|s| s.to_owned()))
                 .collect::<Vec<_>>()
         });
+    let memory_scope = parse_memory_scope_value(envelope.payload.get("memory_scope"))?;
 
     let (injected, audit) = crate::memory_inject::inject_compute_with_embedder(
         store,
@@ -356,11 +510,20 @@ pub fn handle_context_compute(
             due_limit,
             allowlist,
             exclude,
+            memory_scope,
+            session_id: envelope.session_id.clone(),
         },
-        None,
+        embedder,
     )?;
 
     let mut result = EventResult::new(EventKind::ContextRequest);
+    result.operation_id = injected.operation_id.clone();
+    result.decision_id = injected.decision_id.clone();
+    result.rank_state_epoch = injected.rank_state_epoch;
+    result.memory_scope = injected.memory_scope.clone();
+    result.rendered_ids = injected.rendered_ids.clone();
+    result.render_items =
+        crate::memory_inject::render_items_for_ids(&injected.render_items, &injected.rendered_ids);
     result.should_inject = injected.should_inject;
     result.injection = injected.injection;
     result.hits = injected.hits;

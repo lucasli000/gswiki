@@ -47,6 +47,7 @@ mod capture;
 mod documents;
 mod evals;
 mod fsapi;
+mod import;
 mod jobs;
 mod memory;
 mod metrics;
@@ -64,6 +65,7 @@ use self::capture::*;
 use self::documents::*;
 use self::evals::*;
 use self::fsapi::*;
+use self::import::documents_import_post;
 use self::jobs::*;
 use self::memory::*;
 use self::openapi::*;
@@ -817,10 +819,15 @@ impl HttpService {
             )
             .route("/api/v1/stats", get(stats))
             .route("/api/v1/search", post(search))
+            .route(
+                "/api/v1/search/{operation_id}/exposed",
+                post(search_slice_exposed_post),
+            )
             .route("/api/v1/audit/{operation_id}", get(audit_status))
             .route("/api/v1/canonical/{knowledge_id}", get(canonical_get))
             .route("/api/v1/legacy/status", get(legacy_status))
             .route("/api/v1/documents", get(document_list))
+            .route("/api/v1/documents/import", post(documents_import_post))
             .route("/api/v1/documents/search", get(document_search))
             .route("/api/v1/documents/{document_id}", get(document_get))
             .route("/api/v1/quality", get(quality_report))
@@ -853,7 +860,12 @@ impl HttpService {
             .route("/api/v1/memory/capture", post(capture_post))
             .route("/api/v1/memory/captures", get(captures_get))
             .route("/api/v1/memory/consolidate", post(consolidate_post))
+            .route("/api/v1/memory/decay", post(memory_decay_post))
             .route("/api/v1/memory/{knowledge_id}/review", post(memory_review))
+            .route(
+                "/api/v1/memory/{knowledge_id}/recall",
+                post(memory_recall_post),
+            )
             .route("/api/v1/metrics", get(metrics_get))
             .route("/api/v1/timeline", get(timeline_get))
             .route("/api/v1/relations/report", get(relation_report))
@@ -1061,6 +1073,9 @@ fn search_error(error: EngineError) -> (StatusCode, Json<Value>) {
     };
     self::error(status, error)
 }
+
+#[cfg(test)]
+mod c4_stage3_tests;
 
 #[cfg(test)]
 mod tests {

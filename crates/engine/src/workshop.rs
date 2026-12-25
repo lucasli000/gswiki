@@ -486,6 +486,10 @@ impl<'a> WorkshopService<'a> {
                 "a proposal batch is limited to 100 items".into(),
             ));
         }
+        let input = ProposalBatchInput {
+            actor: input.actor.trim().to_owned(),
+            ..input
+        };
         let mut items = Vec::new();
         let mut duplicates = 0;
         for proposal in &input.relations {
@@ -583,9 +587,26 @@ impl<'a> WorkshopService<'a> {
             .ok_or_else(|| EngineError::NotFound(format!("workshop proposal {proposal_id}")))
     }
 
-    /// Apply a validated proposal. Merge/prune and relation creation all require confirmation.
-    /// A stable Canonical id and idempotency key make retries safe after a partial failure.
+    /// Legacy entry point retained for source compatibility. Approval without an
+    /// authenticated reviewer is always refused; callers must use `apply_reviewed`.
     pub fn apply(&mut self, proposal_id: &str, confirmed: bool) -> Result<ProposalRecord> {
+        self.apply_reviewed(proposal_id, confirmed, "")
+    }
+
+    /// Apply a validated proposal as an independent reviewer. Merge/prune and relation
+    /// creation all require confirmation. Stable ids make committed retries idempotent.
+    pub fn apply_reviewed(
+        &mut self,
+        proposal_id: &str,
+        confirmed: bool,
+        reviewer: &str,
+    ) -> Result<ProposalRecord> {
+        let reviewer = reviewer.trim();
+        if reviewer.is_empty() {
+            return Err(EngineError::InvalidData(
+                "applying a workshop proposal requires a non-empty reviewer".into(),
+            ));
+        }
         if !confirmed {
             return Err(EngineError::InvalidData(
                 "applying a workshop proposal requires confirmed=true".into(),
@@ -594,6 +615,23 @@ impl<'a> WorkshopService<'a> {
         let record = self.get(proposal_id)?;
         if record.status == ProposalStatus::Applied {
             return Ok(record);
+        }
+        if record.status == ProposalStatus::Proposed {
+            let author = proposal_author_binding(self.store, proposal_id)?.ok_or_else(|| {
+                EngineError::InvalidState(
+                    "proposal author binding is missing; submit a new proposal".into(),
+                )
+            })?;
+            if author != record.actor {
+                return Err(EngineError::InvalidState(
+                    "proposal author binding does not match the recorded actor".into(),
+                ));
+            }
+            if reviewer == author {
+                return Err(EngineError::InvalidState(
+                    "reviewer must differ from the bound proposal author".into(),
+                ));
+            }
         }
         if record.status != ProposalStatus::Proposed {
             return Err(EngineError::InvalidState(format!(
@@ -615,7 +653,7 @@ impl<'a> WorkshopService<'a> {
                         "relation validation changed; review the proposal again".into(),
                     ));
                 }
-                self.apply_relation(&record, &proposal)?
+                self.apply_relation(&record, &proposal, reviewer)?
             }
             WorkshopKind::Merge | WorkshopKind::Prune => {
                 let proposal: CleaningProposal = serde_json::from_value(record.payload.clone())?;
@@ -625,7 +663,7 @@ impl<'a> WorkshopService<'a> {
                         "cleaning validation changed; review the proposal again".into(),
                     ));
                 }
-                self.apply_cleaning(&record, &proposal)?
+                self.apply_cleaning(&record, &proposal, reviewer)?
             }
             WorkshopKind::Summary => {
                 let proposal: SummaryProposal = serde_json::from_value(record.payload.clone())?;
@@ -635,7 +673,7 @@ impl<'a> WorkshopService<'a> {
                         "summary validation changed; review the proposal again".into(),
                     ));
                 }
-                self.apply_summary(&record, &proposal)?
+                self.apply_summary(&record, &proposal, reviewer)?
             }
         };
         let result = serde_json::to_value(receipt)?;
@@ -644,6 +682,23 @@ impl<'a> WorkshopService<'a> {
     }
 
     pub fn reject(&mut self, proposal_id: &str, reason: &str) -> Result<ProposalRecord> {
+        self.reject_reviewed(proposal_id, reason, "local")
+    }
+
+    /// Reject a proposal while recording the authenticated reviewer separately
+    /// from the author and the human-readable reason.
+    pub fn reject_reviewed(
+        &mut self,
+        proposal_id: &str,
+        reason: &str,
+        reviewer: &str,
+    ) -> Result<ProposalRecord> {
+        let reviewer = reviewer.trim();
+        if reviewer.is_empty() {
+            return Err(EngineError::InvalidData(
+                "rejecting a workshop proposal requires a non-empty reviewer".into(),
+            ));
+        }
         if reason.trim().is_empty() {
             return Err(EngineError::InvalidData(
                 "rejection reason is required".into(),
@@ -674,7 +729,7 @@ impl<'a> WorkshopService<'a> {
              WHERE proposal_id=?1",
             params![
                 proposal_id,
-                serde_json::to_string(&json!({"reason": reason}))?,
+                serde_json::to_string(&json!({"reason": reason, "rejected_by": reviewer}))?,
                 Utc::now().to_rfc3339()
             ],
         )?;
@@ -682,7 +737,7 @@ impl<'a> WorkshopService<'a> {
     }
 
     fn persist_proposal(
-        &self,
+        &mut self,
         kind: WorkshopKind,
         payload: &Value,
         evidence: &[EvidenceId],
@@ -695,7 +750,13 @@ impl<'a> WorkshopService<'a> {
         let proposal_id = format!("prp_{}", Uuid::new_v4().simple());
         let now = Utc::now().to_rfc3339();
         let validation = json!({"errors": errors, "quality": quality});
-        let changed = self.store.connection().execute(
+        let payload_json = serde_json::to_string(payload)?;
+        let evidence_json = serde_json::to_string(evidence)?;
+        let validation_json = serde_json::to_string(&validation)?;
+        // A proposal without its authenticated author binding can never be applied.
+        // Commit both rows together so a failure cannot leave an unretryable duplicate.
+        let transaction = self.store.connection_mut().transaction()?;
+        let changed = transaction.execute(
             "INSERT INTO canonical_workshop_proposal(
                 proposal_id,kind,dataset_split,fingerprint,model,actor,payload_json,evidence_json,
                 status,validation_json,result_json,created_at,updated_at
@@ -708,16 +769,19 @@ impl<'a> WorkshopService<'a> {
                 fingerprint.as_str(),
                 batch.model,
                 batch.actor,
-                serde_json::to_string(payload)?,
-                serde_json::to_string(evidence)?,
+                payload_json,
+                evidence_json,
                 quality.gate.as_str(),
-                serde_json::to_string(&validation)?,
+                validation_json,
                 now
             ],
         )?;
         if changed == 0 {
+            transaction.commit()?;
             return Ok(None);
         }
+        bind_proposal_author(&transaction, &proposal_id, &batch.actor)?;
+        transaction.commit()?;
         self.get(&proposal_id).map(Some)
     }
 
@@ -796,10 +860,50 @@ impl<'a> WorkshopService<'a> {
         for id in &missing_evidence {
             errors.push(format!("evidence {id} does not exist"));
         }
+        // [修改内容→影响范围→验证方式] Relation evidence must support a current
+        // participant head; proposal and apply both use this validation, covered
+        // by the unlinked/stale/refuting relation regression tests.
+        let has_current_support =
+            if proposal.evidence_ids.is_empty() || !missing_evidence.is_empty() {
+                false
+            } else {
+                self.relation_has_current_support(proposal)?
+            };
         if errors.is_empty() && self.duplicate_relation(proposal)?.is_some() {
             errors.push("an equivalent active relation already exists".into());
         }
-        Ok((errors, proposal.evidence_ids.is_empty()))
+        Ok((errors, !has_current_support))
+    }
+
+    fn relation_has_current_support(&self, proposal: &RelationProposal) -> Result<bool> {
+        let evidence_ids = normalized_evidence(&proposal.evidence_ids);
+        if evidence_ids.is_empty() {
+            return Ok(false);
+        }
+        // [修改内容→影响范围→验证方式] One set query handles the complete,
+        // deduplicated evidence list without a new size cap or N+1 queries.
+        let linked: Option<i64> = self
+            .store
+            .connection()
+            .query_row(
+                "SELECT 1 FROM canonical_evidence_link el
+                 JOIN knowledge_object ko
+                   ON ko.knowledge_id=el.subject_id
+                  AND ko.head_revision=el.subject_revision
+                  AND ko.state='active'
+                 WHERE el.evidence_id IN (SELECT value FROM json_each(?1))
+                   AND el.subject_id IN (?2,?3)
+                   AND el.effect='supports'
+                 LIMIT 1",
+                params![
+                    serde_json::to_string(&evidence_ids)?,
+                    proposal.subject_id.as_str(),
+                    proposal.object_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(linked.is_some())
     }
 
     fn validate_cleaning(&self, proposal: &CleaningProposal) -> Result<(Vec<String>, bool)> {
@@ -954,6 +1058,7 @@ impl<'a> WorkshopService<'a> {
         &mut self,
         record: &ProposalRecord,
         proposal: &RelationProposal,
+        reviewer: &str,
     ) -> Result<CommandReceipt> {
         let relation_id = deterministic_relation_id(&record.fingerprint)?;
         let payload = CanonicalPayload::Assertion(AssertionPayload {
@@ -988,7 +1093,7 @@ impl<'a> WorkshopService<'a> {
             relation_id.clone(),
             payload,
             None,
-            workshop_control(record),
+            workshop_control(record, reviewer),
         )?;
         let revision = receipt.head_revisions.first().ok_or_else(|| {
             EngineError::InvalidState("relation receipt has no head revision".into())
@@ -1012,8 +1117,9 @@ impl<'a> WorkshopService<'a> {
         &mut self,
         record: &ProposalRecord,
         proposal: &CleaningProposal,
+        reviewer: &str,
     ) -> Result<CommandReceipt> {
-        let mut control = workshop_control(record);
+        let mut control = workshop_control(record, reviewer);
         match &proposal.action {
             CleaningAction::Merge {
                 survivor,
@@ -1045,6 +1151,7 @@ impl<'a> WorkshopService<'a> {
         &mut self,
         record: &ProposalRecord,
         proposal: &SummaryProposal,
+        reviewer: &str,
     ) -> Result<CommandReceipt> {
         let object = CanonicalEngine::new(&mut *self.store).load(&proposal.knowledge_id)?;
         let payload = match object.payload {
@@ -1067,7 +1174,7 @@ impl<'a> WorkshopService<'a> {
             proposal.knowledge_id.clone(),
             payload,
             Some(proposal.expected_revision.clone()),
-            workshop_control(record),
+            workshop_control(record, reviewer),
         )?;
         let revision = receipt.head_revisions.first().ok_or_else(|| {
             EngineError::InvalidState("summary receipt has no head revision".into())
@@ -1220,6 +1327,93 @@ fn normalized_evidence(ids: &[EvidenceId]) -> Vec<EvidenceId> {
     ids
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ProposalAuthorBinding {
+    version: u8,
+    proposal_id: String,
+    actor: String,
+}
+
+fn author_command_id(proposal_id: &str) -> String {
+    format!("workshop.author:{proposal_id}")
+}
+
+/// [修改内容→影响范围→验证方式] Bind every newly inserted proposal to the same
+/// normalized actor persisted on its row; legacy/forged/blank binding tests cover it.
+fn bind_proposal_author(
+    connection: &rusqlite::Connection,
+    proposal_id: &str,
+    actor: &str,
+) -> Result<()> {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Err(EngineError::InvalidData(
+            "proposal author binding requires a non-empty actor".into(),
+        ));
+    }
+    let detail = ProposalAuthorBinding {
+        version: 1,
+        proposal_id: proposal_id.to_owned(),
+        actor: actor.to_owned(),
+    };
+    let now = Utc::now().to_rfc3339();
+    connection.execute(
+        "INSERT INTO command_intent(command_id,kind,state,detail_json,created_at,updated_at)
+         VALUES (?1,'workshop.author','applied',?2,?3,?3)
+         ON CONFLICT(command_id) DO NOTHING",
+        params![
+            author_command_id(proposal_id),
+            serde_json::to_string(&detail)?,
+            now
+        ],
+    )?;
+    match proposal_author_binding_on_connection(connection, proposal_id)? {
+        Some(bound) if bound == actor => Ok(()),
+        _ => Err(EngineError::InvalidState(
+            "proposal author binding does not match its actor".into(),
+        )),
+    }
+}
+
+fn proposal_author_binding(store: &Store, proposal_id: &str) -> Result<Option<String>> {
+    proposal_author_binding_on_connection(store.connection(), proposal_id)
+}
+
+fn proposal_author_binding_on_connection(
+    connection: &rusqlite::Connection,
+    proposal_id: &str,
+) -> Result<Option<String>> {
+    let row: Option<(String, String, Option<String>)> = connection
+        .query_row(
+            "SELECT kind,state,detail_json FROM command_intent WHERE command_id=?1",
+            [author_command_id(proposal_id)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((kind, state, detail)) = row else {
+        return Ok(None);
+    };
+    if kind != "workshop.author" || state != "applied" {
+        return Err(EngineError::InvalidState(
+            "proposal author binding is not an applied author receipt".into(),
+        ));
+    }
+    let detail: ProposalAuthorBinding = serde_json::from_str(detail.as_deref().unwrap_or(""))
+        .map_err(|_| EngineError::InvalidState("proposal author binding is malformed".into()))?;
+    if detail.version != 1 || detail.proposal_id != proposal_id {
+        return Err(EngineError::InvalidState(
+            "proposal author binding does not match the proposal".into(),
+        ));
+    }
+    let actor = detail.actor.trim();
+    if actor.is_empty() {
+        return Err(EngineError::InvalidState(
+            "proposal author binding has a blank author".into(),
+        ));
+    }
+    Ok(Some(actor.to_owned()))
+}
+
 fn fingerprint(
     kind: WorkshopKind,
     payload: &Value,
@@ -1338,9 +1532,9 @@ pub fn reconcile_commands(store: &mut Store) -> Result<u64> {
     Ok(reconciled)
 }
 
-fn workshop_control(record: &ProposalRecord) -> CommandControl {
+fn workshop_control(record: &ProposalRecord, reviewer: &str) -> CommandControl {
     CommandControl::new(
-        &record.actor,
+        reviewer,
         &format!("apply workshop proposal {}", record.proposal_id),
         &format!("workshop:{}", record.proposal_id),
     )
@@ -1537,6 +1731,375 @@ mod tests {
         }
     }
 
+    fn propose_fixture_relation_as(
+        fixture: &mut Fixture,
+        rationale: &str,
+        actor: &str,
+    ) -> ProposalRecord {
+        WorkshopService::new(&mut fixture.store)
+            .propose(ProposalBatchInput {
+                model: "test-llm".into(),
+                actor: actor.into(),
+                relations: vec![RelationProposal {
+                    subject_id: fixture.subject.clone(),
+                    object_id: fixture.object.clone(),
+                    predicate_id: "projects_to".into(),
+                    rationale: rationale.into(),
+                    confidence: 0.9,
+                    evidence_ids: vec![fixture.evidence.clone()],
+                }],
+                cleaning: vec![],
+                summaries: vec![],
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn propose_fixture_relation(fixture: &mut Fixture, rationale: &str) -> ProposalRecord {
+        propose_fixture_relation_as(fixture, rationale, "agent-test")
+    }
+
+    #[test]
+    fn reject_reviewed_records_reviewer_and_legacy_reject_remains_compatible() {
+        let mut fixture = fixture();
+        let first =
+            propose_fixture_relation(&mut fixture, "First independently reviewed candidate");
+        let second = propose_fixture_relation(&mut fixture, "Second legacy rejected candidate");
+        let mut service = WorkshopService::new(&mut fixture.store);
+        let rejected = service
+            .reject_reviewed(&first.proposal_id, "insufficient support", "  reviewer-b  ")
+            .unwrap();
+        assert_eq!(rejected.status, ProposalStatus::Rejected);
+        assert_eq!(
+            rejected.result.as_ref().unwrap()["reason"],
+            "insufficient support"
+        );
+        assert_eq!(
+            rejected.result.as_ref().unwrap()["rejected_by"],
+            "reviewer-b"
+        );
+        assert!(service
+            .reject_reviewed(&second.proposal_id, "x", "  ")
+            .is_err());
+        let legacy = service
+            .reject(&second.proposal_id, "legacy rejection")
+            .unwrap();
+        assert_eq!(legacy.status, ProposalStatus::Rejected);
+        assert_eq!(
+            legacy.result.as_ref().unwrap()["reason"],
+            "legacy rejection"
+        );
+    }
+
+    #[test]
+    fn new_proposal_trims_and_binds_its_author_for_review() {
+        let mut fixture = fixture();
+        let proposal = propose_fixture_relation_as(
+            &mut fixture,
+            "The source explicitly describes the scene as a projection",
+            "  agent-test  ",
+        );
+        assert_eq!(proposal.actor, "agent-test");
+        let detail: String = fixture
+            .store
+            .connection()
+            .query_row(
+                "SELECT detail_json FROM command_intent
+                 WHERE command_id=?1 AND kind='workshop.author' AND state='applied'",
+                [format!("workshop.author:{}", proposal.proposal_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["proposal_id"], proposal.proposal_id);
+        assert_eq!(detail["actor"], "agent-test");
+
+        let self_review = WorkshopService::new(&mut fixture.store)
+            .apply_reviewed(&proposal.proposal_id, true, " agent-test ")
+            .unwrap_err();
+        assert!(
+            self_review.to_string().contains("reviewer"),
+            "{self_review}"
+        );
+        let applied = WorkshopService::new(&mut fixture.store)
+            .apply_reviewed(&proposal.proposal_id, true, " reviewer-test ")
+            .unwrap();
+        assert_eq!(applied.status, ProposalStatus::Applied);
+    }
+
+    #[test]
+    fn legacy_proposed_without_an_author_binding_fails_closed() {
+        let mut fixture = fixture();
+        let proposal = propose_fixture_relation(
+            &mut fixture,
+            "The source explicitly describes the scene as a projection",
+        );
+        fixture
+            .store
+            .connection()
+            .execute(
+                "DELETE FROM command_intent WHERE command_id=?1",
+                [format!("workshop.author:{}", proposal.proposal_id)],
+            )
+            .unwrap();
+
+        let error = WorkshopService::new(&mut fixture.store)
+            .apply_reviewed(&proposal.proposal_id, true, "reviewer-test")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("author binding"), "{error}");
+        assert_eq!(
+            WorkshopService::new(&mut fixture.store)
+                .get(&proposal.proposal_id)
+                .unwrap()
+                .status,
+            ProposalStatus::Proposed
+        );
+    }
+
+    #[test]
+    fn forged_and_blank_author_bindings_fail_closed() {
+        for (bound_actor, reviewer) in
+            [("remote:forged", "remote:forged"), ("   ", "reviewer-test")]
+        {
+            let mut fixture = fixture();
+            let proposal = propose_fixture_relation(
+                &mut fixture,
+                "The source explicitly describes the scene as a projection",
+            );
+            fixture
+                .store
+                .connection()
+                .execute(
+                    "UPDATE command_intent
+                     SET detail_json=json_set(detail_json,'$.actor',?2)
+                     WHERE command_id=?1",
+                    rusqlite::params![
+                        format!("workshop.author:{}", proposal.proposal_id),
+                        bound_actor
+                    ],
+                )
+                .unwrap();
+
+            let error = WorkshopService::new(&mut fixture.store)
+                .apply_reviewed(&proposal.proposal_id, true, reviewer)
+                .unwrap_err();
+            assert!(error.to_string().contains("author"), "{error}");
+        }
+    }
+
+    #[test]
+    fn proposal_and_author_binding_roll_back_together_and_retry() {
+        let mut fixture = fixture();
+        let batch = ProposalBatchInput {
+            model: "test-llm".into(),
+            actor: "agent-test".into(),
+            relations: vec![RelationProposal {
+                subject_id: fixture.subject.clone(),
+                object_id: fixture.object.clone(),
+                predicate_id: "projects_to".into(),
+                rationale: "The source explicitly describes the scene as a projection".into(),
+                confidence: 0.9,
+                evidence_ids: vec![fixture.evidence.clone()],
+            }],
+            cleaning: vec![],
+            summaries: vec![],
+        };
+        fixture
+            .store
+            .connection()
+            .execute(
+                "CREATE TRIGGER fail_workshop_author_binding
+                 BEFORE INSERT ON command_intent
+                 WHEN NEW.kind='workshop.author'
+                 BEGIN SELECT RAISE(ABORT,'synthetic author binding failure'); END",
+                [],
+            )
+            .unwrap();
+
+        let error = WorkshopService::new(&mut fixture.store)
+            .propose(batch.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("author binding"), "{error}");
+        let proposals: i64 = fixture
+            .store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM canonical_workshop_proposal",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(proposals, 0, "the unbound proposal must roll back");
+
+        fixture
+            .store
+            .connection()
+            .execute("DROP TRIGGER fail_workshop_author_binding", [])
+            .unwrap();
+        let retried = WorkshopService::new(&mut fixture.store)
+            .propose(batch)
+            .unwrap();
+        assert_eq!(retried.items.len(), 1);
+        assert_eq!(retried.duplicates, 0);
+        let proposal = &retried.items[0];
+        assert_eq!(
+            proposal_author_binding(&fixture.store, &proposal.proposal_id).unwrap(),
+            Some("agent-test".into())
+        );
+    }
+
+    #[test]
+    fn legacy_apply_fails_closed_without_a_reviewer() {
+        let mut fixture = fixture();
+        let proposal = propose_fixture_relation(
+            &mut fixture,
+            "The source explicitly describes the scene as a projection",
+        );
+
+        let error = WorkshopService::new(&mut fixture.store)
+            .apply(&proposal.proposal_id, true)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("reviewer"), "{error}");
+    }
+
+    #[test]
+    fn proposed_review_requires_an_independent_nonempty_reviewer() {
+        let mut fixture = fixture();
+        let proposal = propose_fixture_relation(
+            &mut fixture,
+            "The source explicitly describes the scene as a projection",
+        );
+
+        for reviewer in ["", "   ", "agent-test"] {
+            let error = WorkshopService::new(&mut fixture.store)
+                .apply_reviewed(&proposal.proposal_id, true, reviewer)
+                .unwrap_err();
+            assert!(error.to_string().contains("reviewer"), "{error}");
+        }
+        assert_eq!(
+            WorkshopService::new(&mut fixture.store)
+                .get(&proposal.proposal_id)
+                .unwrap()
+                .status,
+            ProposalStatus::Proposed
+        );
+    }
+
+    #[test]
+    fn independent_reviewer_is_audited_and_applied_retries_stay_idempotent() {
+        let mut fixture = fixture();
+        let proposal = propose_fixture_relation(
+            &mut fixture,
+            "The source explicitly describes the scene as a projection",
+        );
+
+        let applied = WorkshopService::new(&mut fixture.store)
+            .apply_reviewed(&proposal.proposal_id, true, "remote:reviewer")
+            .unwrap();
+        assert_eq!(applied.status, ProposalStatus::Applied);
+        let key = format!("workshop:{}", proposal.proposal_id);
+        let actor: String = fixture
+            .store
+            .connection()
+            .query_row(
+                "SELECT actor FROM cleaning_changeset WHERE idempotency_key=?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "remote:reviewer");
+
+        // Self-review is only a proposed-state transition guard. An already committed
+        // retry must return the stored receipt rather than creating a second changeset.
+        fixture
+            .store
+            .connection()
+            .execute(
+                "DELETE FROM command_intent WHERE command_id=?1",
+                [format!("workshop.author:{}", proposal.proposal_id)],
+            )
+            .unwrap();
+        let retried = WorkshopService::new(&mut fixture.store)
+            .apply_reviewed(&proposal.proposal_id, true, "agent-test")
+            .unwrap();
+        assert_eq!(retried.status, ProposalStatus::Applied);
+        let changesets: i64 = fixture
+            .store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM cleaning_changeset WHERE idempotency_key=?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(changesets, 1);
+    }
+
+    #[test]
+    fn relation_with_unlinked_existing_evidence_needs_review() {
+        let mut fixture = fixture();
+        fixture
+            .store
+            .connection()
+            .execute(
+                "DELETE FROM canonical_evidence_link WHERE evidence_id=?1",
+                [fixture.evidence.as_str()],
+            )
+            .unwrap();
+
+        let proposal = propose_fixture_relation(&mut fixture, "Evidence exists but is unlinked");
+
+        assert_eq!(proposal.status, ProposalStatus::NeedsEvidence);
+    }
+
+    #[test]
+    fn relation_with_stale_participant_evidence_needs_review() {
+        let mut fixture = fixture();
+        let old_head = CanonicalEngine::new(&mut fixture.store)
+            .load(&fixture.subject)
+            .unwrap()
+            .head_revision
+            .unwrap();
+        CanonicalEngine::new(&mut fixture.store)
+            .publish(
+                fixture.subject.clone(),
+                CanonicalPayload::Concept {
+                    name: "Gaussian Splatting Revised".into(),
+                    aliases: vec![],
+                    summary: "A revised rendering technique".into(),
+                },
+                Some(old_head),
+                CommandControl::new("test", "revise subject", "workshop-subject-v2"),
+            )
+            .unwrap();
+
+        let proposal = propose_fixture_relation(&mut fixture, "Evidence supports an old revision");
+
+        assert_eq!(proposal.status, ProposalStatus::NeedsEvidence);
+    }
+
+    #[test]
+    fn relation_with_refuting_evidence_still_needs_support() {
+        let mut fixture = fixture();
+        fixture
+            .store
+            .connection()
+            .execute(
+                "UPDATE canonical_evidence_link SET effect='refutes' WHERE evidence_id=?1",
+                [fixture.evidence.as_str()],
+            )
+            .unwrap();
+
+        let proposal = propose_fixture_relation(&mut fixture, "Refutation is not support");
+
+        assert_eq!(proposal.status, ProposalStatus::NeedsEvidence);
+    }
+
     #[test]
     fn relation_proposals_are_grounded_idempotent_and_applied() {
         let fixture = fixture();
@@ -1570,7 +2133,7 @@ mod tests {
         let second = WorkshopService::new(&mut store).propose(input).unwrap();
         assert_eq!(second.duplicates, 1);
         let applied = WorkshopService::new(&mut store)
-            .apply(&first.items[0].proposal_id, true)
+            .apply_reviewed(&first.items[0].proposal_id, true, "reviewer-test")
             .unwrap();
         assert_eq!(applied.status, ProposalStatus::Applied);
         let receipt: CommandReceipt = serde_json::from_value(applied.result.unwrap()).unwrap();
@@ -1614,9 +2177,18 @@ mod tests {
             .proposal_id
             .clone();
         let applied = WorkshopService::new(&mut store)
-            .apply(&proposal_id, true)
+            .apply_reviewed(&proposal_id, true, "reviewer-test")
             .unwrap();
         assert_eq!(applied.status, ProposalStatus::Applied);
+
+        // Reconciliation may restore this receipt, but it must not mint a new author grant.
+        store
+            .connection()
+            .execute(
+                "DELETE FROM command_intent WHERE command_id=?1",
+                [format!("workshop.author:{proposal_id}")],
+            )
+            .unwrap();
 
         // Rewind to the crash window the intent exists for: Canonical committed (the
         // receipt is there) but the proposal status and intent were not recorded.
@@ -1645,6 +2217,15 @@ mod tests {
         let record = WorkshopService::new(&mut store).get(&proposal_id).unwrap();
         assert_eq!(record.status, ProposalStatus::Applied);
         assert!(record.result.is_some());
+        let author_bindings: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM command_intent WHERE command_id=?1",
+                [format!("workshop.author:{proposal_id}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(author_bindings, 0);
         let state: String = store
             .connection()
             .query_row(
@@ -1680,7 +2261,7 @@ mod tests {
         assert!(ungrounded.items[0].quality.score < 0.5);
         assert_eq!(ungrounded.items[0].quality.model_confidence, 0.4);
         assert!(WorkshopService::new(&mut store)
-            .apply(&ungrounded.items[0].proposal_id, true)
+            .apply_reviewed(&ungrounded.items[0].proposal_id, true, "reviewer-test")
             .is_err());
 
         let object_revision = CanonicalEngine::new(&mut store)
@@ -1708,10 +2289,10 @@ mod tests {
             .unwrap();
         let merge_id = merge.items[0].proposal_id.clone();
         assert!(WorkshopService::new(&mut store)
-            .apply(&merge_id, false)
+            .apply_reviewed(&merge_id, false, "reviewer-test")
             .is_err());
         let applied = WorkshopService::new(&mut store)
-            .apply(&merge_id, true)
+            .apply_reviewed(&merge_id, true, "reviewer-test")
             .unwrap();
         assert_eq!(applied.status, ProposalStatus::Applied);
         assert_eq!(
@@ -1784,7 +2365,7 @@ mod tests {
         assert_eq!(proposed.items[0].kind, WorkshopKind::Summary);
         assert_eq!(proposed.items[0].status, ProposalStatus::Proposed);
         let applied = WorkshopService::new(&mut store)
-            .apply(&proposed.items[0].proposal_id, true)
+            .apply_reviewed(&proposed.items[0].proposal_id, true, "reviewer-test")
             .unwrap();
         assert_eq!(applied.status, ProposalStatus::Applied);
         let revised = CanonicalEngine::new(&mut store)

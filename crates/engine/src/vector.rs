@@ -1,3 +1,7 @@
+//! [修改内容→影响范围→验证方式]
+//! 增加活动代际过滤、TEMP staging 原子发布与同事务 G 推进。
+//! 仅改向量索引路径；通过定向向量、故障注入与跨进程回归验证。
+//!
 //! Vector embeddings for semantic recall.
 //!
 //! One vector per knowledge object. Assertions are represented by their reading
@@ -17,6 +21,8 @@
 
 use crate::{EngineError, Result, Store};
 use gswiki_domain::{ContentHash, KnowledgeId, RevisionId};
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
 
 /// Maximum objects embedded per `backfill` call. The provider batches
 /// internally; this bounds how much work one request performs.
@@ -46,6 +52,41 @@ pub struct BackfillProgress {
 
 pub struct VectorIndex<'a> {
     store: &'a Store,
+}
+
+/// Connection-local staging needs no main-schema migration and disappears on a
+/// real process crash, leaving the last committed active generation untouched.
+const STAGING_TABLE: &str = "temp.canonical_search_vector_staging";
+
+fn ensure_staging_table(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS canonical_search_vector_staging (
+             knowledge_id TEXT PRIMARY KEY,
+             revision_id TEXT NOT NULL,
+             model TEXT NOT NULL,
+             dim INTEGER NOT NULL,
+             embedding BLOB NOT NULL,
+             content_hash TEXT NOT NULL,
+             commit_seq INTEGER NOT NULL,
+             created_at TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+fn validate_vector_values(values: &[f32], expected_dim: usize, subject: &str) -> Result<()> {
+    if values.len() != expected_dim {
+        return Err(EngineError::InvalidData(format!(
+            "{subject} dimension {} does not match expected dimension {expected_dim}",
+            values.len()
+        )));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(EngineError::InvalidData(format!(
+            "{subject} contains NaN or infinite values"
+        )));
+    }
+    Ok(())
 }
 
 impl<'a> VectorIndex<'a> {
@@ -182,6 +223,54 @@ impl<'a> VectorIndex<'a> {
     pub fn rebuild_units(&self) -> Result<u64> {
         let units = self.collect_units()?;
         let now = chrono::Utc::now().to_rfc3339();
+        let existing = {
+            let mut statement = self.store.connection().prepare(
+                "SELECT knowledge_id,revision_id,unit_kind,text,content_hash
+                 FROM canonical_vector_unit ORDER BY knowledge_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ),
+                ))
+            })?;
+            rows.collect::<std::result::Result<BTreeMap<_, _>, _>>()?
+        };
+        let desired: BTreeMap<String, (String, String, String, String)> = units
+            .iter()
+            .map(|unit| {
+                (
+                    unit.knowledge_id.as_str().to_owned(),
+                    (
+                        unit.revision_id.as_str().to_owned(),
+                        unit.unit_kind.clone(),
+                        unit.text.clone(),
+                        ContentHash::from_bytes(unit.text.as_bytes())
+                            .as_str()
+                            .to_owned(),
+                    ),
+                )
+            })
+            .collect();
+        let units_changed = existing != desired;
+        let orphan_vectors: i64 = self.store.connection().query_row(
+            "SELECT COUNT(*) FROM canonical_search_vector v
+             LEFT JOIN canonical_vector_unit u USING(knowledge_id)
+             WHERE u.knowledge_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if !units_changed && orphan_vectors == 0 {
+            return Ok(units.len() as u64);
+        }
+        if units_changed {
+            ensure_staging_table(self.store.connection())?;
+        }
         let transaction = self.store.connection().unchecked_transaction()?;
         transaction.execute("DELETE FROM canonical_vector_unit", [])?;
         {
@@ -209,6 +298,12 @@ impl<'a> VectorIndex<'a> {
              WHERE knowledge_id NOT IN (SELECT knowledge_id FROM canonical_vector_unit)",
             [],
         )?;
+        if units_changed {
+            // A staged generation is valid only for the exact units it was built
+            // from. Invisible staging is discarded without advancing G again.
+            transaction.execute("DELETE FROM temp.canonical_search_vector_staging", [])?;
+        }
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
         transaction.commit()?;
         Ok(units.len() as u64)
     }
@@ -218,24 +313,43 @@ impl<'a> VectorIndex<'a> {
     /// Topics sort first, then concepts, then assertions: a partial index is far
     /// more useful for mining when the short, definitional objects are covered.
     pub fn pending_units(&self, limit: usize) -> Result<Vec<VectorUnit>> {
-        let mut statement = self.store.connection().prepare(
-            "SELECT u.knowledge_id, u.revision_id, u.unit_kind, u.text
+        self.pending_units_from("canonical_search_vector", None, limit)
+    }
+
+    fn pending_units_from(
+        &self,
+        vector_table: &str,
+        provider: Option<(&str, usize)>,
+        limit: usize,
+    ) -> Result<Vec<VectorUnit>> {
+        let sql = format!(
+            "SELECT u.knowledge_id,u.revision_id,u.unit_kind,u.text
              FROM canonical_vector_unit u
-             LEFT JOIN canonical_search_vector v ON v.knowledge_id = u.knowledge_id
-             WHERE v.knowledge_id IS NULL OR v.content_hash <> u.content_hash
-             ORDER BY
-               CASE u.unit_kind WHEN 'topic' THEN 0 WHEN 'concept' THEN 1 ELSE 2 END,
-               u.knowledge_id
-             LIMIT ?1",
+             LEFT JOIN {vector_table} v ON v.knowledge_id=u.knowledge_id
+             WHERE v.knowledge_id IS NULL
+                OR v.content_hash<>u.content_hash
+                OR v.revision_id<>u.revision_id
+                OR (?2=1 AND (v.model<>?3 OR v.dim<>?4))
+             ORDER BY CASE u.unit_kind WHEN 'topic' THEN 0 WHEN 'concept' THEN 1 ELSE 2 END,
+                      u.knowledge_id
+             LIMIT ?1"
+        );
+        let mut statement = self.store.connection().prepare(&sql)?;
+        let (match_provider, model, dim) = provider
+            .map_or((0_i64, String::new(), 0_i64), |(model, dim)| {
+                (1, model.to_owned(), dim as i64)
+            });
+        let rows = statement.query_map(
+            rusqlite::params![limit as i64, match_provider, model, dim],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
         )?;
-        let rows = statement.query_map([limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
         let mut units = Vec::new();
         for row in rows {
             let (knowledge_id, revision_id, unit_kind, text) = row?;
@@ -251,18 +365,181 @@ impl<'a> VectorIndex<'a> {
         Ok(units)
     }
 
+    fn remaining_for(&self, vector_table: &str, model: &str, dim: usize) -> Result<u64> {
+        let sql = format!(
+            "SELECT COUNT(*) FROM canonical_vector_unit u
+             LEFT JOIN {vector_table} v ON v.knowledge_id=u.knowledge_id
+             WHERE v.knowledge_id IS NULL
+                OR v.content_hash<>u.content_hash
+                OR v.revision_id<>u.revision_id
+                OR v.model<>?1 OR v.dim<>?2"
+        );
+        let remaining: i64 = self.store.connection().query_row(
+            &sql,
+            rusqlite::params![model, dim as i64],
+            |row| row.get(0),
+        )?;
+        Ok(remaining.max(0) as u64)
+    }
+
+    fn requires_staging(&self, model: &str, dim: usize) -> Result<bool> {
+        let active_vectors: i64 = self.store.connection().query_row(
+            "SELECT COUNT(*) FROM canonical_search_vector",
+            [],
+            |row| row.get(0),
+        )?;
+        let active_model = meta_value_on(self.store.connection(), "vector_model")?;
+        let active_dim = meta_value_on(self.store.connection(), "vector_dim")?
+            .and_then(|value| value.parse::<usize>().ok());
+        Ok(match (active_model, active_dim) {
+            (Some(active_model), Some(active_dim)) => active_model != model || active_dim != dim,
+            _ => active_vectors > 0,
+        })
+    }
+
+    fn prepare_staging(&self, model: &str, dim: usize) -> Result<()> {
+        ensure_staging_table(self.store.connection())?;
+        let incompatible: i64 = self.store.connection().query_row(
+            "SELECT COUNT(*) FROM temp.canonical_search_vector_staging
+             WHERE model<>?1 OR dim<>?2",
+            rusqlite::params![model, dim as i64],
+            |row| row.get(0),
+        )?;
+        if incompatible > 0 {
+            self.store
+                .connection()
+                .execute("DELETE FROM temp.canonical_search_vector_staging", [])?;
+        }
+        // Another connection may rebuild the shared unit set while this
+        // connection's TEMP staging survives. Drop rows that no longer belong
+        // to the current set; changed rows are re-embedded by pending_units.
+        self.store.connection().execute(
+            "DELETE FROM temp.canonical_search_vector_staging
+             WHERE knowledge_id NOT IN (SELECT knowledge_id FROM canonical_vector_unit)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn staging_complete_on(connection: &Connection, model: &str, dim: usize) -> Result<bool> {
+        let units: i64 =
+            connection.query_row("SELECT COUNT(*) FROM canonical_vector_unit", [], |row| {
+                row.get(0)
+            })?;
+        let staged: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM temp.canonical_search_vector_staging",
+            [],
+            |row| row.get(0),
+        )?;
+        let valid: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM canonical_vector_unit u
+             JOIN temp.canonical_search_vector_staging s ON s.knowledge_id=u.knowledge_id
+             WHERE s.revision_id=u.revision_id AND s.content_hash=u.content_hash
+               AND s.model=?1 AND s.dim=?2 AND LENGTH(s.embedding)=?2*4",
+            rusqlite::params![model, dim as i64],
+            |row| row.get(0),
+        )?;
+        if staged > units {
+            return Err(EngineError::InvalidState(format!(
+                "stale staged vector set contains {staged} rows for {units} current units"
+            )));
+        }
+        if staged == units && valid != units {
+            return Err(EngineError::InvalidData(
+                "staged vector generation failed revision, hash, model, or dimension validation"
+                    .into(),
+            ));
+        }
+        Ok(staged == units && valid == units)
+    }
+
+    fn activate_staging_in(connection: &Connection, model: &str, dim: usize) -> Result<()> {
+        if !Self::staging_complete_on(connection, model, dim)? {
+            return Err(EngineError::InvalidState(
+                "cannot activate an incomplete staged vector generation".into(),
+            ));
+        }
+        let expected: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM temp.canonical_search_vector_staging",
+            [],
+            |row| row.get(0),
+        )?;
+        connection.execute("DELETE FROM canonical_search_vector", [])?;
+        connection.execute(
+            "INSERT INTO canonical_search_vector(
+                knowledge_id,revision_id,model,dim,embedding,content_hash,commit_seq,created_at
+             )
+             SELECT knowledge_id,revision_id,model,dim,embedding,content_hash,commit_seq,created_at
+             FROM temp.canonical_search_vector_staging",
+            [],
+        )?;
+        let activated: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM canonical_search_vector WHERE model=?1 AND dim=?2",
+            rusqlite::params![model, dim as i64],
+            |row| row.get(0),
+        )?;
+        if activated != expected {
+            return Err(EngineError::InvalidState(format!(
+                "activated {activated} vectors but staged {expected}"
+            )));
+        }
+        record_validated_index_identity_on(connection, model, dim, expected.max(0) as u64)?;
+        crate::retrieval::advance_retrieval_generation(connection)?;
+        connection.execute("DELETE FROM temp.canonical_search_vector_staging", [])?;
+        Ok(())
+    }
+
     /// Embed up to `limit` pending units and report how many remain.
     ///
     /// Returns after each bounded batch so the caller stays responsive and a
-    /// crash loses at most one batch.
+    /// same-model crash loses at most one committed batch. A cross-model crash
+    /// discards connection-local staging and preserves the old active generation.
     pub fn backfill(
         &self,
         embedder: &dyn crate::model::Embedder,
         limit: usize,
     ) -> Result<BackfillProgress> {
-        let units = self.pending_units(limit.clamp(1, BACKFILL_CHUNK))?;
+        let staging = self.requires_staging(embedder.model(), embedder.dim())?;
+        if staging {
+            self.prepare_staging(embedder.model(), embedder.dim())?;
+        }
+        let vector_table = if staging {
+            STAGING_TABLE
+        } else {
+            "canonical_search_vector"
+        };
+        let units = self.pending_units_from(
+            vector_table,
+            Some((embedder.model(), embedder.dim())),
+            limit.clamp(1, BACKFILL_CHUNK),
+        )?;
         let mut embedded = 0_u64;
-        if !units.is_empty() {
+        let mut activated = false;
+        if units.is_empty() {
+            // A previous activation may have failed after the final staging
+            // write. Retrying must be able to publish an already-complete stage.
+            let staged_rows = if staging {
+                self.store.connection().query_row(
+                    "SELECT COUNT(*) FROM temp.canonical_search_vector_staging",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?
+            } else {
+                0
+            };
+            if staged_rows > 0
+                && Self::staging_complete_on(
+                    self.store.connection(),
+                    embedder.model(),
+                    embedder.dim(),
+                )?
+            {
+                let transaction = self.store.connection().unchecked_transaction()?;
+                Self::activate_staging_in(&transaction, embedder.model(), embedder.dim())?;
+                transaction.commit()?;
+                activated = true;
+            }
+        } else {
             let texts: Vec<String> = units.iter().map(|unit| unit.text.clone()).collect();
             let embeddings = embedder.embed(&texts)?;
             if embeddings.len() != units.len() {
@@ -272,31 +549,45 @@ impl<'a> VectorIndex<'a> {
                     units.len()
                 )));
             }
+            for embedding in &embeddings {
+                validate_vector_values(embedding, embedder.dim(), "document embedding")?;
+            }
             let transaction = self.store.connection().unchecked_transaction()?;
             for (unit, embedding) in units.iter().zip(embeddings.iter()) {
                 let hash = ContentHash::from_bytes(unit.text.as_bytes());
-                self.upsert_embedding_in(
+                let changed = Self::upsert_embedding_row_in(
                     &transaction,
+                    vector_table,
                     &unit.knowledge_id,
                     &unit.revision_id,
                     embedding,
                     &hash,
                     embedder.model(),
                 )?;
-                embedded += 1;
+                embedded += u64::from(changed);
+            }
+            if staging {
+                if Self::staging_complete_on(&transaction, embedder.model(), embedder.dim())? {
+                    Self::activate_staging_in(&transaction, embedder.model(), embedder.dim())?;
+                    activated = true;
+                }
+            } else if embedded > 0 {
+                crate::retrieval::advance_retrieval_generation(&transaction)?;
             }
             transaction.commit()?;
         }
-        let remaining: i64 = self.store.connection().query_row(
-            "SELECT COUNT(*) FROM canonical_vector_unit u
-             LEFT JOIN canonical_search_vector v ON v.knowledge_id = u.knowledge_id
-             WHERE v.knowledge_id IS NULL OR v.content_hash <> u.content_hash",
-            [],
-            |row| row.get(0),
+        let remaining = self.remaining_for(
+            if staging && !activated {
+                STAGING_TABLE
+            } else {
+                "canonical_search_vector"
+            },
+            embedder.model(),
+            embedder.dim(),
         )?;
         Ok(BackfillProgress {
             embedded,
-            remaining: remaining.max(0) as u64,
+            remaining,
         })
     }
 
@@ -360,28 +651,70 @@ impl<'a> VectorIndex<'a> {
     /// At this corpus size an ANN index would cost more than it saves; the scan
     /// stays in the low tens of milliseconds.
     pub fn search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorCandidate>> {
-        let mut statement = self
-            .store
-            .connection()
-            .prepare("SELECT knowledge_id, revision_id, embedding FROM canonical_search_vector")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
+        let Some(model) = meta_value_on(self.store.connection(), "vector_model")? else {
+            return Ok(Vec::new());
+        };
+        let Some(dim) = meta_value_on(self.store.connection(), "vector_dim")?
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return Ok(Vec::new());
+        };
+        self.search_for_provider(query, limit, &model, dim)
+    }
+
+    /// Search only the generation explicitly selected by both stored metadata
+    /// and the request provider. All predicates share one SQLite statement, so
+    /// a concurrent activation can yield an empty route but never a mixed one.
+    pub fn search_for_provider(
+        &self,
+        query: &[f32],
+        limit: usize,
+        provider_model: &str,
+        provider_dim: usize,
+    ) -> Result<Vec<VectorCandidate>> {
+        validate_vector_values(query, provider_dim, "query")?;
+        let mut statement = self.store.connection().prepare(
+            "SELECT v.knowledge_id,v.revision_id,v.embedding
+                 FROM canonical_search_vector v
+                 JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+                   AND ko.head_revision=v.revision_id AND ko.state='active'
+                 JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
+                   AND u.revision_id=v.revision_id AND u.content_hash=v.content_hash
+                 JOIN canonical_search_meta active_model
+                   ON active_model.key='vector_model' AND active_model.value=?1
+                 JOIN canonical_search_meta active_dim
+                   ON active_dim.key='vector_dim' AND active_dim.value=CAST(?2 AS TEXT)
+                 JOIN canonical_search_meta active_state
+                   ON active_state.key='vector_state' AND active_state.value='ready'
+                 WHERE v.model=?1 AND v.dim=?2",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![provider_model, provider_dim as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )?;
         let mut candidates = Vec::new();
         for row in rows {
             let (knowledge_id, revision_id, blob) = row?;
-            let Some(revision_id) = revision_id else {
-                continue;
-            };
-            let embedding = unpack_f32(&blob);
-            if embedding.len() != query.len() {
-                continue;
+            if blob.len() != provider_dim * 4 {
+                return Err(EngineError::InvalidData(format!(
+                    "active vector blob length {} does not match dimension {provider_dim}",
+                    blob.len()
+                )));
             }
+            let embedding = unpack_f32(&blob);
+            validate_vector_values(&embedding, provider_dim, "active embedding")?;
             let score = cosine_similarity(query, &embedding);
+            if !score.is_finite() {
+                return Err(EngineError::InvalidData(
+                    "active vector produced a non-finite cosine score".into(),
+                ));
+            }
             candidates.push(VectorCandidate {
                 knowledge_id: KnowledgeId::from_value(knowledge_id)
                     .map_err(EngineError::InvalidData)?,
@@ -393,13 +726,44 @@ impl<'a> VectorIndex<'a> {
         candidates.sort_by(|left, right| {
             right
                 .score
-                .partial_cmp(&left.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&left.score)
+                .then_with(|| left.knowledge_id.cmp(&right.knowledge_id))
         });
         candidates.truncate(limit);
         Ok(candidates)
     }
 
+    fn ensure_active_writer_compatible(
+        connection: &Connection,
+        model: &str,
+        dim: usize,
+    ) -> Result<()> {
+        let active_model = meta_value_on(connection, "vector_model")?;
+        let active_dim =
+            meta_value_on(connection, "vector_dim")?.and_then(|value| value.parse::<usize>().ok());
+        let incompatible_identity = active_model
+            .as_deref()
+            .is_some_and(|active_model| active_model != model)
+            || active_dim.is_some_and(|active_dim| active_dim != dim);
+        let incompatible_row = connection
+            .query_row(
+                "SELECT model,dim FROM canonical_search_vector
+                 WHERE model<>?1 OR dim<>?2 LIMIT 1",
+                rusqlite::params![model, dim as i64],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        if incompatible_identity || incompatible_row.is_some() {
+            return Err(EngineError::InvalidState(format!(
+                "active vector model/dimension rejects low-level {model}:{dim} write; use staged refresh"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Low-level active-table writer for the current model and dimension; it
+    /// does not activate a staged generation. Cross-model maintenance must use
+    /// `backfill` or `refresh_with` instead of overwriting an active row.
     pub fn upsert_embedding(
         &self,
         knowledge_id: &KnowledgeId,
@@ -408,37 +772,76 @@ impl<'a> VectorIndex<'a> {
         content_hash: &ContentHash,
         model: &str,
     ) -> Result<()> {
-        self.upsert_embedding_in(
-            self.store.connection(),
+        let transaction = self.store.connection().unchecked_transaction()?;
+        Self::ensure_active_writer_compatible(&transaction, model, embedding.len())?;
+        let changed = Self::upsert_embedding_row_in(
+            &transaction,
+            "canonical_search_vector",
             knowledge_id,
             revision_id,
             embedding,
             content_hash,
             model,
-        )
+        )?;
+        if changed {
+            crate::retrieval::advance_retrieval_generation(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
-    fn upsert_embedding_in(
-        &self,
-        connection: &rusqlite::Connection,
+    fn upsert_embedding_row_in(
+        connection: &Connection,
+        table: &str,
         knowledge_id: &KnowledgeId,
         revision_id: &RevisionId,
         embedding: &[f32],
         content_hash: &ContentHash,
         model: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        validate_vector_values(embedding, embedding.len(), "document embedding")?;
         let blob = pack_f32(embedding);
-        connection.execute(
-            "INSERT INTO canonical_search_vector(
+        let existing = connection
+            .query_row(
+                &format!(
+                    "SELECT revision_id,model,dim,embedding,content_hash
+                     FROM {table} WHERE knowledge_id=?1"
+                ),
+                [knowledge_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if existing.as_ref().is_some_and(|current| {
+            current.0 == revision_id.as_str()
+                && current.1 == model
+                && current.2 == embedding.len() as i64
+                && current.3 == blob
+                && current.4 == content_hash.as_str()
+        }) {
+            return Ok(false);
+        }
+        let sql = format!(
+            "INSERT INTO {table}(
                 knowledge_id, revision_id, model, dim, embedding, content_hash, commit_seq, created_at
              ) VALUES (?1,?2,?3,?4,?5,?6,0,?7)
              ON CONFLICT(knowledge_id) DO UPDATE SET
                 revision_id = excluded.revision_id,
                 embedding = excluded.embedding,
                 content_hash = excluded.content_hash,
-                model = excluded.model,
-                dim = excluded.dim,
-                created_at = excluded.created_at",
+                 model = excluded.model,
+                 dim = excluded.dim,
+                 created_at = excluded.created_at"
+        );
+        connection.execute(
+            &sql,
             rusqlite::params![
                 knowledge_id.as_str(),
                 revision_id.as_str(),
@@ -449,7 +852,7 @@ impl<'a> VectorIndex<'a> {
                 chrono::Utc::now().to_rfc3339()
             ],
         )?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -514,19 +917,19 @@ pub struct VectorState {
     pub usable: bool,
 }
 
-fn meta_value(store: &Store, key: &str) -> Option<String> {
-    store
-        .connection()
+fn meta_value_on(connection: &Connection, key: &str) -> Result<Option<String>> {
+    connection
         .query_row(
             "SELECT value FROM canonical_search_meta WHERE key=?1",
             [key],
             |row| row.get(0),
         )
-        .ok()
+        .optional()
+        .map_err(Into::into)
 }
 
-fn set_meta(store: &Store, key: &str, value: &str) -> Result<()> {
-    store.connection().execute(
+fn set_meta_on(connection: &Connection, key: &str, value: &str) -> Result<()> {
+    connection.execute(
         "INSERT INTO canonical_search_meta(key,value) VALUES (?1,?2)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [key, value],
@@ -536,16 +939,110 @@ fn set_meta(store: &Store, key: &str, value: &str) -> Result<()> {
 
 /// Record which provider produced the current vectors.
 pub fn record_index_identity(store: &Store, model: &str, dim: usize, inserted: u64) -> Result<()> {
-    set_meta(store, "vector_model", model)?;
-    set_meta(store, "vector_dim", &dim.to_string())?;
-    set_meta(store, "vector_state", "ready")?;
-    set_meta(store, "vector_refreshed", &inserted.to_string())?;
+    let transaction = store.connection().unchecked_transaction()?;
+    let identity_changed = record_validated_index_identity_on(&transaction, model, dim, inserted)?;
+    if identity_changed {
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+    }
+    transaction.commit()?;
     Ok(())
+}
+
+fn validate_active_generation_on(connection: &Connection, model: &str, dim: usize) -> Result<()> {
+    let units: i64 =
+        connection.query_row("SELECT COUNT(*) FROM canonical_vector_unit", [], |row| {
+            row.get(0)
+        })?;
+    let vectors: i64 =
+        connection.query_row("SELECT COUNT(*) FROM canonical_search_vector", [], |row| {
+            row.get(0)
+        })?;
+    let valid: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM canonical_vector_unit u
+         JOIN knowledge_object ko ON ko.knowledge_id=u.knowledge_id
+           AND ko.head_revision=u.revision_id AND ko.state='active'
+         JOIN canonical_search_vector v ON v.knowledge_id=u.knowledge_id
+           AND v.revision_id=u.revision_id AND v.content_hash=u.content_hash
+         WHERE v.model=?1 AND v.dim=?2 AND LENGTH(v.embedding)=?2*4",
+        rusqlite::params![model, dim as i64],
+        |row| row.get(0),
+    )?;
+    if units != vectors || units != valid {
+        return Err(EngineError::InvalidState(format!(
+            "incomplete active vector generation: units={units}, vectors={vectors}, valid={valid}"
+        )));
+    }
+    let mut statement = connection.prepare(
+        "SELECT knowledge_id,embedding FROM canonical_search_vector ORDER BY knowledge_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (knowledge_id, blob) = row?;
+        if blob.len() != dim * 4 {
+            return Err(EngineError::InvalidData(format!(
+                "active vector {knowledge_id} has invalid blob length {}",
+                blob.len()
+            )));
+        }
+        validate_vector_values(&unpack_f32(&blob), dim, "active embedding")?;
+    }
+    Ok(())
+}
+
+fn record_validated_index_identity_on(
+    connection: &Connection,
+    model: &str,
+    dim: usize,
+    inserted: u64,
+) -> Result<bool> {
+    validate_active_generation_on(connection, model, dim)?;
+    record_index_identity_on(connection, model, dim, inserted)
+}
+
+/// Persist active identity in the caller's transaction. The refresh count is
+/// diagnostic only: changing it never supplies a retrieval version.
+fn record_index_identity_on(
+    connection: &Connection,
+    model: &str,
+    dim: usize,
+    inserted: u64,
+) -> Result<bool> {
+    let old_model = meta_value_on(connection, "vector_model")?;
+    let old_dim = meta_value_on(connection, "vector_dim")?;
+    let old_state = meta_value_on(connection, "vector_state")?;
+    let old_refreshed = meta_value_on(connection, "vector_refreshed")?;
+    let dim = dim.to_string();
+    let refreshed = inserted.to_string();
+    let identity_changed = old_model.as_deref() != Some(model)
+        || old_dim.as_deref() != Some(dim.as_str())
+        || old_state.as_deref() != Some("ready");
+    if old_model.as_deref() != Some(model) {
+        set_meta_on(connection, "vector_model", model)?;
+    }
+    if old_dim.as_deref() != Some(dim.as_str()) {
+        set_meta_on(connection, "vector_dim", &dim)?;
+    }
+    if old_state.as_deref() != Some("ready") {
+        set_meta_on(connection, "vector_state", "ready")?;
+    }
+    if old_refreshed.as_deref() != Some(refreshed.as_str()) {
+        set_meta_on(connection, "vector_refreshed", &refreshed)?;
+    }
+    Ok(identity_changed)
 }
 
 /// Mark the index stale, e.g. after the embedding configuration changed.
 pub fn mark_stale(store: &Store) -> Result<()> {
-    set_meta(store, "vector_state", "stale")
+    let transaction = store.connection().unchecked_transaction()?;
+    let changed = meta_value_on(&transaction, "vector_state")?.as_deref() != Some("stale");
+    if changed {
+        set_meta_on(&transaction, "vector_state", "stale")?;
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 /// Resolve the current lifecycle against the active provider.
@@ -555,8 +1052,10 @@ pub fn state(store: &Store, provider: Option<(String, usize)>) -> Result<VectorS
         [],
         |row| row.get(0),
     )?;
-    let index_model = meta_value(store, "vector_model");
-    let index_dim = meta_value(store, "vector_dim").and_then(|value| value.parse().ok());
+    let index_model = meta_value_on(store.connection(), "vector_model")?;
+    let index_dim =
+        meta_value_on(store.connection(), "vector_dim")?.and_then(|value| value.parse().ok());
+    let index_state = meta_value_on(store.connection(), "vector_state")?;
     let Some((provider_model, provider_dim)) = provider else {
         return Ok(VectorState {
             lifecycle: VectorLifecycle::Disabled,
@@ -568,12 +1067,31 @@ pub fn state(store: &Store, provider: Option<(String, usize)>) -> Result<VectorS
             usable: false,
         });
     };
-    let matches =
-        index_model.as_deref() == Some(provider_model.as_str()) && index_dim == Some(provider_dim);
+    let matches = index_model.as_deref() == Some(provider_model.as_str())
+        && index_dim == Some(provider_dim)
+        && index_state.as_deref() == Some("ready");
+    let current_vectors = if matches {
+        store.connection().query_row(
+            "SELECT COUNT(*) FROM canonical_search_vector v
+             JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+               AND ko.head_revision=v.revision_id AND ko.state='active'
+             JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
+               AND u.revision_id=v.revision_id AND u.content_hash=v.content_hash
+             WHERE v.model=?1 AND v.dim=?2",
+            rusqlite::params![provider_model, provider_dim as i64],
+            |row| row.get::<_, i64>(0),
+        )?
+    } else {
+        0
+    };
     let lifecycle = if vectors == 0 {
         VectorLifecycle::Empty
     } else if matches {
-        VectorLifecycle::Ready
+        if current_vectors == 0 {
+            VectorLifecycle::Empty
+        } else {
+            VectorLifecycle::Ready
+        }
     } else {
         VectorLifecycle::Stale
     };

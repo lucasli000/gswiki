@@ -12,7 +12,11 @@
 //! 3. 时间维度：session_id 锚定情景记忆
 //! 4. 任务维度：task_type 分类（question/task/reference）
 
-use crate::{memory_kind, Result, SearchService, Store};
+use crate::{
+    memory_event::{MemoryScope, MemoryScopeType},
+    memory_inject, memory_kind, Result, Store,
+};
+use gswiki_domain::DecisionId;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -21,8 +25,8 @@ use std::collections::HashSet;
 
 pub const DEFAULT_BUDGET: usize = 1200;
 pub const DEFAULT_MEMORY_LIMIT: usize = 5;
-pub const MIN_PROMPT_CHARS: usize = 6;
-pub const MAX_PROMPT_CHARS: usize = 2000;
+pub const MIN_PROMPT_CHARS: usize = memory_inject::MIN_PROMPT_CHARS;
+pub const MAX_PROMPT_CHARS: usize = memory_inject::MAX_PROMPT_CHARS;
 pub const SUMMARY_CLIP_CHARS: usize = 160;
 
 // ── 数据结构 ──────────────────────────────────────────────────────────
@@ -72,6 +76,8 @@ pub struct MemoryContextRequest {
     pub memory_limit: Option<usize>,
     /// 白名单（只注入这些 ID）
     pub allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    pub memory_scope: Option<MemoryScope>,
 }
 
 /// 记忆上下文项（带信任标注）
@@ -82,6 +88,14 @@ pub struct ContextItem {
     pub title: String,
     pub summary: String,
     pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_relevance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_relevance: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub match_routes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usability: Option<f64>,
     pub memory_kind: Option<String>,
     pub trust: TrustLevel,
     pub evidence_count: u32,
@@ -92,6 +106,8 @@ pub struct ContextItem {
 /// 记忆上下文响应（多 Agent 协调）
 #[derive(Debug, Clone, Serialize)]
 pub struct MemoryContextResponse {
+    /// 是否存在通过主注入门控的 direct hit。
+    pub should_inject: bool,
     /// 注入文本
     pub injection: String,
     /// 命中记忆（带信任标注）
@@ -105,6 +121,16 @@ pub struct MemoryContextResponse {
     /// 会话上下文（情景记忆）
     pub session_context: Vec<SessionEvent>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<DecisionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_state_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub rendered_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,72 +163,131 @@ pub fn build_context(
     store: &mut Store,
     request: MemoryContextRequest,
 ) -> Result<MemoryContextResponse> {
+    build_context_with_embedder(store, request, None)
+}
+
+/// 一体路径：先 compute，再 persist audit，最后按 Context 自己的最终 formatter
+/// 写 render manifest（绝不照抄 primary Inject 的 rendered_ids）。
+pub fn build_context_with_embedder(
+    store: &mut Store,
+    request: MemoryContextRequest,
+    embedder: Option<&dyn crate::model::Embedder>,
+) -> Result<MemoryContextResponse> {
     let start = std::time::Instant::now();
-    let prompt = request.prompt.trim();
-
-    // 边界防护
-    if prompt.chars().count() < MIN_PROMPT_CHARS {
-        return Ok(empty_response());
-    }
-    if prompt.chars().count() > MAX_PROMPT_CHARS {
-        return Err(crate::EngineError::InvalidData("prompt too long".into()));
-    }
-
     let budget = request.budget.unwrap_or(DEFAULT_BUDGET);
-    let memory_limit = request.memory_limit.unwrap_or(DEFAULT_MEMORY_LIMIT).min(20);
-    let allowlist: Option<HashSet<String>> = request.allowlist.map(|ids| ids.into_iter().collect());
     let task_type = request.task_type.unwrap_or(TaskType::Unknown);
     let agent_id = request.agent_id.unwrap_or_else(|| "main".into());
+    if let Some(scope) = request.memory_scope.as_ref() {
+        let normalized = MemoryScope::new(scope.scope_type, &scope.scope_id)?;
+        if normalized.scope_type == MemoryScopeType::Session
+            && request.session_id.as_deref() != Some(normalized.scope_id.as_str())
+        {
+            return Err(crate::EngineError::InvalidData(
+                "session memory scope must match request.session_id".into(),
+            ));
+        }
+    }
 
-    // 1. 检索（委托 SearchService）
-    let spec = gswiki_domain::QuerySpec::for_text(prompt, (memory_limit * 3) as u32);
-    let mut service = SearchService::new(store);
-    let outcome = service.search(spec)?;
+    let _ = crate::outbox::OutboxWorker::new(&*store).process_pending();
+    let inject_request = memory_inject::InjectRequest {
+        prompt: request.prompt,
+        max_chars: Some(budget),
+        memory_limit: Some(request.memory_limit.unwrap_or(DEFAULT_MEMORY_LIMIT)),
+        due_limit: Some(3),
+        allowlist: request.allowlist,
+        exclude: None,
+        memory_scope: request.memory_scope,
+        session_id: request.session_id.clone(),
+    };
+    let (primary, audit) = match memory_inject::inject_compute_with_embedder(
+        store,
+        inject_request.clone(),
+        embedder,
+    ) {
+        Ok(pair) => pair,
+        Err(crate::EngineError::InvalidState(message))
+            if message == crate::SearchService::NEEDS_INDEX_REBUILD =>
+        {
+            crate::SearchService::new(store).rebuild_index()?;
+            memory_inject::inject_compute_with_embedder(store, inject_request, embedder)?
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(audit) = audit {
+        crate::SearchService::persist_audit(store, audit)?;
+    }
 
-    // 2. 转换为 ContextItem + 信任标注
-    let mut items: Vec<ContextItem> = outcome
-        .slice
-        .items
+    let persist_manifest = |store: &Store, response: &MemoryContextResponse| -> Result<()> {
+        if let Some(operation_id) = response.operation_id.as_deref() {
+            memory_inject::persist_render_manifest_rows(
+                store,
+                operation_id,
+                response.decision_id.as_ref().map(|id| id.as_str()),
+                response.rank_state_epoch,
+                response.memory_scope.as_ref(),
+                &memory_inject::render_items_for_ids(&primary.render_items, &response.rendered_ids),
+            )?;
+        }
+        Ok(())
+    };
+
+    // 图邻居可由主入口附带展示，但不能升级为 context 的当前事实。
+    let direct_hits: Vec<_> = primary.hits.iter().filter(|hit| !hit.from_graph).collect();
+    if direct_hits.is_empty() {
+        let response = MemoryContextResponse {
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            ..empty_response(&primary)
+        };
+        persist_manifest(store, &response)?;
+        return Ok(response);
+    }
+
+    let direct_ids: Vec<String> = direct_hits
         .iter()
-        .map(|item| {
-            let knowledge_id = item.knowledge_id.as_str().to_owned();
-            let trust = assess_trust(item);
-            let evidence_count = estimate_evidence(store, &knowledge_id);
-            ContextItem {
-                knowledge_id,
-                kind: format!("{:?}", item.kind).to_lowercase(),
-                title: item.title.clone(),
-                summary: item.summary.clone(),
-                score: item.usability.unwrap_or(0.5),
-                memory_kind: memory_kind::get_kind(store, item.knowledge_id.as_str())
-                    .ok()
-                    .flatten()
-                    .map(|k| k.as_str().to_string()),
-                trust,
-                evidence_count,
-                agent_hint: generate_agent_hint(&agent_id, &item.title),
-            }
+        .map(|hit| hit.knowledge_id.clone())
+        .collect();
+    let integrity = crate::integrity::integrity_for_many(store, &direct_ids)?;
+    let mut items = Vec::with_capacity(direct_hits.len());
+    for hit in direct_hits {
+        // 状态只统计当前 head 的 supports；正常缺行才是未知，数据库错误向上传播。
+        let state = integrity.get(&hit.knowledge_id);
+        let trust = assess_trust(state.map(|state| state.grounding.as_str()));
+        let evidence_count = state.map_or(0, |state| state.evidence_count);
+        items.push(ContextItem {
+            knowledge_id: hit.knowledge_id.clone(),
+            kind: hit.kind.clone(),
+            title: hit.title.clone(),
+            summary: hit.summary.clone(),
+            score: hit.direct_relevance.unwrap_or(0.0),
+            total_relevance: Some(hit.score),
+            direct_relevance: hit.direct_relevance,
+            match_routes: hit.match_routes.clone(),
+            usability: hit.usability,
+            memory_kind: hit.memory_kind.clone(),
+            trust,
+            evidence_count,
+            agent_hint: generate_agent_hint(&agent_id, &hit.title),
+        });
+    }
+
+    let hit_ids: HashSet<String> = direct_ids.into_iter().collect();
+    let due_items = match primary.memory_scope.as_ref() {
+        Some(scope) => memory_inject::due_for_hits_scoped(store, &hit_ids, 3, scope)?,
+        None => memory_inject::due_for_hits(store, &hit_ids, 3)?,
+    };
+    let due: Vec<DueReview> = due_items
+        .into_iter()
+        .map(|item| DueReview {
+            knowledge_id: item.knowledge_id,
+            title: item.title,
+            due_at: item.due_at,
+            importance: item.importance,
         })
         .collect();
 
-    // 3. 白名单过滤
-    if let Some(allowed) = &allowlist {
-        items.retain(|c| allowed.contains(&c.knowledge_id));
-    }
-
-    // 4. 任务感知排序（question→精确 > task→流程 > reference→全面）
-    apply_task_ranking(&mut items, task_type);
-
-    // 5. Agent 感知截断
-    items.truncate(memory_limit);
-
-    // 6. 到期复习
-    let hit_ids: HashSet<String> = items.iter().map(|i| i.knowledge_id.clone()).collect();
-    let due = due_for_hits(store, &hit_ids, 3)?;
-
-    // 7. 会话上下文（情景记忆）
+    // 只保留 direct hit 自己的近期事件，无关 session 历史不能搭车。
     let session_context = if let Some(ref session_id) = request.session_id {
-        memory_kind::recent_episodic(store, Some(session_id), 5, 7)?
+        memory_kind::recent_episodic_for_hits(store, session_id, &hit_ids, 5, 7)?
             .into_iter()
             .map(|e| SessionEvent {
                 knowledge_id: e.knowledge_id,
@@ -215,7 +300,6 @@ pub fn build_context(
         vec![]
     };
 
-    // 8. 信任摘要
     let trust_summary = TrustSummary {
         verified: items
             .iter()
@@ -235,13 +319,21 @@ pub fn build_context(
             .count() as u32,
     };
 
-    // 9. Agent 专属提示
     let agent_notes = generate_agent_notes(&agent_id, task_type, &trust_summary);
+    let Some((injection, rendered_ids)) =
+        format_context(&items, &due, &session_context, &agent_notes, budget)
+    else {
+        let response = MemoryContextResponse {
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            ..empty_response(&primary)
+        };
+        persist_manifest(store, &response)?;
+        return Ok(response);
+    };
+    let should_inject = !items.is_empty() && !injection.is_empty();
 
-    // 10. 格式化注入
-    let injection = format_context(&items, &due, &session_context, &agent_notes, budget);
-
-    Ok(MemoryContextResponse {
+    let response = MemoryContextResponse {
+        should_inject,
         injection,
         items,
         due,
@@ -249,11 +341,19 @@ pub fn build_context(
         trust_summary,
         session_context,
         elapsed_ms: start.elapsed().as_millis() as u64,
-    })
+        decision_id: primary.decision_id.clone(),
+        rank_state_epoch: primary.rank_state_epoch,
+        memory_scope: primary.memory_scope.clone(),
+        operation_id: primary.operation_id.clone(),
+        rendered_ids,
+    };
+    persist_manifest(store, &response)?;
+    Ok(response)
 }
 
-fn empty_response() -> MemoryContextResponse {
+fn empty_response(primary: &memory_inject::InjectResult) -> MemoryContextResponse {
     MemoryContextResponse {
+        should_inject: false,
         injection: String::new(),
         items: vec![],
         due: vec![],
@@ -266,29 +366,22 @@ fn empty_response() -> MemoryContextResponse {
         },
         session_context: vec![],
         elapsed_ms: 0,
+        decision_id: primary.decision_id.clone(),
+        rank_state_epoch: primary.rank_state_epoch,
+        memory_scope: primary.memory_scope.clone(),
+        operation_id: primary.operation_id.clone(),
+        rendered_ids: vec![],
     }
 }
 
 // ── 信任评估 ──────────────────────────────────────────────────────────
 
-fn assess_trust(item: &gswiki_domain::KnowledgeItem) -> TrustLevel {
-    match item.grounding.as_deref() {
-        Some("well_corroborated") => TrustLevel::Verified,
-        Some("corroborated") => TrustLevel::Corroborated,
+fn assess_trust(grounding: Option<&str>) -> TrustLevel {
+    match grounding {
+        Some("well_corroborated") | Some("corroborated") => TrustLevel::Corroborated,
         Some("single_source") => TrustLevel::SingleSource,
         _ => TrustLevel::Unverified,
     }
-}
-
-fn estimate_evidence(store: &Store, knowledge_id: &str) -> u32 {
-    store
-        .connection()
-        .query_row(
-            "SELECT COUNT(*) FROM canonical_evidence_link WHERE subject_id = ?1",
-            [knowledge_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as u32
 }
 
 // ── Agent 感知 ────────────────────────────────────────────────────────
@@ -299,65 +392,6 @@ fn generate_agent_hint(agent_id: &str, title: &str) -> Option<String> {
         "risk" => Some(format!("风控视角：关注「{}」的规则与阈值", title)),
         "main" => Some(format!("主视角：综合「{}」的全貌", title)),
         _ => None,
-    }
-}
-
-fn apply_task_ranking(items: &mut [ContextItem], task_type: TaskType) {
-    // 任务感知：question 偏精确，task 偏流程，reference 偏全面
-    match task_type {
-        TaskType::Question => {
-            // 问题：信任度优先
-            items.sort_by(|a, b| {
-                let ta = trust_score(a.trust);
-                let tb = trust_score(b.trust);
-                tb.partial_cmp(&ta)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal),
-                    )
-            });
-        }
-        TaskType::Task => {
-            // 任务：程序记忆优先
-            items.sort_by(|a, b| {
-                let ka = if a.memory_kind.as_deref() == Some("procedural") {
-                    1.0
-                } else {
-                    0.0
-                };
-                let kb = if b.memory_kind.as_deref() == Some("procedural") {
-                    1.0
-                } else {
-                    0.0
-                };
-                kb.partial_cmp(&ka)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal),
-                    )
-            });
-        }
-        _ => {
-            // 参考/默认：评分排序
-            items.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-    }
-}
-
-fn trust_score(trust: TrustLevel) -> f64 {
-    match trust {
-        TrustLevel::Verified => 1.0,
-        TrustLevel::Corroborated => 0.7,
-        TrustLevel::SingleSource => 0.4,
-        TrustLevel::Unverified => 0.1,
     }
 }
 
@@ -394,44 +428,6 @@ fn generate_agent_notes(agent_id: &str, task_type: TaskType, trust: &TrustSummar
     }
 }
 
-// ── 到期复习 ──────────────────────────────────────────────────────────
-
-fn due_for_hits(store: &Store, hit_ids: &HashSet<String>, limit: usize) -> Result<Vec<DueReview>> {
-    if hit_ids.is_empty() {
-        return Ok(vec![]);
-    }
-    let placeholders = hit_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT ms.knowledge_id, ms.due_at, ms.importance,
-                COALESCE(json_extract(kr.payload_json,'$.value.name'),
-                         json_extract(kr.payload_json,'$.value.claim_text'),'') AS title
-         FROM canonical_memory_state ms
-         JOIN knowledge_object ko ON ko.knowledge_id = ms.knowledge_id AND ko.state = 'active'
-         JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-         WHERE ms.due_at <= ?1 AND ms.knowledge_id IN ({placeholders})
-         ORDER BY ms.due_at LIMIT ?"
-    );
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    params.push(Box::new(now));
-    for id in hit_ids {
-        params.push(Box::new(id.clone()));
-    }
-    params.push(Box::new(limit as i64));
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let mut statement = store.connection().prepare(&sql)?;
-    let rows = statement.query_map(param_refs.as_slice(), |row| {
-        Ok(DueReview {
-            knowledge_id: row.get(0)?,
-            due_at: row.get(1)?,
-            importance: row.get(2)?,
-            title: row.get(3)?,
-        })
-    })?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
-}
-
 // ── 格式化 ────────────────────────────────────────────────────────────
 
 fn format_context(
@@ -440,7 +436,7 @@ fn format_context(
     session: &[SessionEvent],
     agent_notes: &str,
     budget: usize,
-) -> String {
+) -> Option<(String, Vec<String>)> {
     let prefix = "[GS Wiki 记忆上下文]\n";
 
     // 会话上下文（情景记忆）
@@ -478,7 +474,7 @@ fn format_context(
             .take(SUMMARY_CLIP_CHARS)
             .collect();
         let kind_str = item.memory_kind.as_deref().unwrap_or("semantic");
-        lines.push(format!(
+        let block = format!(
             "- {} [{}] **{}** ({}) [{}/{}]\n  {}",
             trust_icon,
             kind_str,
@@ -487,10 +483,9 @@ fn format_context(
             item.evidence_count,
             item.score,
             summary
-        ));
+        );
+        lines.push((block, item.knowledge_id.clone()));
     }
-    let context = lines.join("\n");
-
     // 到期复习
     let due_block = if due.is_empty() {
         String::new()
@@ -502,28 +497,40 @@ fn format_context(
         block
     };
 
-    let all = format!(
-        "{}{}{}{}{}",
-        prefix, session_block, notes_block, context, due_block
-    );
-    let budget = budget.max(80);
+    let base = format!("{prefix}{session_block}{notes_block}");
+    let mut rendered = String::new();
+    if !push_complete_block(&mut rendered, base.trim_end(), budget) {
+        return None;
+    }
 
-    // 按行截断
-    let mut truncated = String::new();
-    let mut used = 0;
-    for line in all.split('\n') {
-        let line_len = line.chars().count();
-        if used + line_len + 1 > budget {
+    // direct item 的两行必须完整写入，不能只留标题或摘要残片。
+    let mut rendered_ids = Vec::new();
+    for (block, knowledge_id) in lines {
+        if !push_complete_block(&mut rendered, &block, budget) {
             break;
         }
-        if !truncated.is_empty() {
-            truncated.push('\n');
-            used += 1;
-        }
-        truncated.push_str(line);
-        used += line_len;
+        rendered_ids.push(knowledge_id);
     }
-    truncated.trim_end().to_owned()
+    if rendered_ids.is_empty() {
+        return None;
+    }
+    if !due_block.is_empty() {
+        push_complete_block(&mut rendered, due_block.trim_end(), budget);
+    }
+    Some((rendered, rendered_ids))
+}
+
+fn push_complete_block(rendered: &mut String, block: &str, budget: usize) -> bool {
+    let separator = usize::from(!rendered.is_empty());
+    let next_len = rendered.chars().count() + separator + block.chars().count();
+    if next_len > budget {
+        return false;
+    }
+    if separator == 1 {
+        rendered.push('\n');
+    }
+    rendered.push_str(block);
+    true
 }
 
 // ── 设备社交（跨设备记忆同步）────────────────────────────────────────
@@ -765,6 +772,7 @@ mod tests {
             budget: None,
             memory_limit: None,
             allowlist: None,
+            memory_scope: None,
         }
     }
 
@@ -784,50 +792,11 @@ mod tests {
     }
 
     #[test]
-    fn trust_levels_ordered() {
-        assert!(trust_score(TrustLevel::Verified) > trust_score(TrustLevel::Corroborated));
-        assert!(trust_score(TrustLevel::Corroborated) > trust_score(TrustLevel::SingleSource));
-    }
-
-    #[test]
     fn agent_hints_generated() {
         let hint = generate_agent_hint("research", "订单异常");
         assert!(hint.is_some());
         let hint = generate_agent_hint("risk", "风控规则");
         assert!(hint.is_some());
-    }
-
-    #[test]
-    fn task_ranking_prefers_procedural_for_tasks() {
-        let mut items = vec![
-            ContextItem {
-                knowledge_id: "a".into(),
-                kind: "assertion".into(),
-                title: "t".into(),
-                summary: "".into(),
-                score: 0.8,
-                memory_kind: Some("semantic".into()),
-                trust: TrustLevel::Verified,
-                evidence_count: 5,
-                agent_hint: None,
-            },
-            ContextItem {
-                knowledge_id: "b".into(),
-                kind: "assertion".into(),
-                title: "t".into(),
-                summary: "".into(),
-                score: 0.6,
-                memory_kind: Some("procedural".into()),
-                trust: TrustLevel::Corroborated,
-                evidence_count: 2,
-                agent_hint: None,
-            },
-        ];
-        apply_task_ranking(&mut items, TaskType::Task);
-        assert_eq!(
-            items[0].knowledge_id, "b",
-            "procedural should rank first for tasks"
-        );
     }
 
     #[test]
@@ -883,6 +852,10 @@ mod tests {
             title: "标题".into(),
             summary: "摘要".into(),
             score: 0.9,
+            total_relevance: None,
+            direct_relevance: None,
+            match_routes: vec![],
+            usability: None,
             memory_kind: Some("episodic".into()),
             trust: TrustLevel::Verified,
             evidence_count: 3,
@@ -894,7 +867,9 @@ mod tests {
             occurred_at: "2026-01-01".into(),
             memory_kind: "episodic".into(),
         }];
-        let text = format_context(&items, &[], &session, "⚠️ 1 条未验证", 500);
+        let text = format_context(&items, &[], &session, "⚠️ 1 条未验证", 500)
+            .expect("one complete direct item must fit")
+            .0;
         assert!(text.contains("✅"));
         assert!(text.contains("会话记忆"));
         assert!(text.contains("Agent 提示"));
@@ -931,6 +906,7 @@ mod tests {
                 budget: None,
                 memory_limit: None,
                 allowlist: None,
+                memory_scope: None,
             },
         )
         .unwrap();

@@ -32,6 +32,7 @@ fn dsh_full_workflow() {
             budget: Some(800),
             memory_limit: Some(3),
             allowlist: None,
+            memory_scope: None,
         },
     )
     .unwrap();
@@ -87,6 +88,7 @@ fn cross_harness_memory_sharing() {
             budget: Some(600),
             memory_limit: Some(3),
             allowlist: None,
+            memory_scope: None,
         },
     )
     .unwrap();

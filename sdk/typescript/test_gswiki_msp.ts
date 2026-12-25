@@ -15,6 +15,7 @@ interface RecordedRequest {
   method: string;
   path: string;
   auth: string | undefined;
+  rawBody: string;
   body: Record<string, unknown>;
 }
 
@@ -33,6 +34,7 @@ async function fakeServer(
         method: req.method ?? "",
         path: req.url ?? "",
         auth: req.headers.authorization,
+        rawBody: raw,
         body: raw ? JSON.parse(raw) : {},
       };
       const payload = JSON.stringify(responseBody);
@@ -180,4 +182,105 @@ test("unreachable server rejects with a fetch error", async () => {
 test("explicit token beats discovery", async () => {
   const wiki = new GSWiki("h", { url: "http://x", token: "  explicit  " });
   assert.equal(await wiki.token(), "explicit");
+});
+
+test("context sends memory_scope only when non-null and never derives it", async () => {
+  const server = await fakeServer();
+  try {
+    const wiki = new GSWiki("h", { url: server.url, token: "", sessionId: "s1", agentId: "a1" });
+    const scope = { scope_type: "session", scope_id: "s1" };
+    await wiki.context("q", { memoryScope: scope });
+    assert.deepEqual(
+      (server.last().body.payload as Record<string, unknown>).memory_scope,
+      scope,
+    );
+    for (const memoryScope of [undefined, null]) {
+      await wiki.context("q", { memoryScope });
+      const payload = server.last().body.payload as Record<string, unknown>;
+      assert.equal("memory_scope" in payload, false);
+    }
+    await wiki.context("q");
+    assert.equal(
+      "memory_scope" in (server.last().body.payload as Record<string, unknown>),
+      false,
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("review posts to the review endpoint with exact fields and stable replay body", async () => {
+  const server = await fakeServer(200, { repetitions: 1 });
+  try {
+    const wiki = new GSWiki("dsh", { url: server.url, token: "tk" });
+    const result = await wiki.review("kno a/中", 4, {
+      memoryScope: { scope_type: "session", scope_id: "s1" },
+      eventId: "ev-fixed-1",
+      occurredAt: "2026-12-24T09:00:00Z",
+      importance: 0.7,
+    });
+    assert.deepEqual(result, { repetitions: 1 });
+    assert.equal(server.last().method, "POST");
+    assert.equal(server.last().path, `/api/v1/memory/${encodeURIComponent("kno a/中")}/review`);
+    assert.deepEqual(server.last().body, {
+      quality: 4,
+      harness_id: "sdk",
+      memory_scope: { scope_type: "session", scope_id: "s1" },
+      event_id: "ev-fixed-1",
+      occurred_at: "2026-12-24T09:00:00Z",
+      importance: 0.7,
+    });
+    const firstRaw = server.last().rawBody;
+    await wiki.review("kno a/中", 4, {
+      memoryScope: { scope_type: "session", scope_id: "s1" },
+      eventId: "ev-fixed-1",
+      occurredAt: "2026-12-24T09:00:00Z",
+      importance: 0.7,
+    });
+    assert.equal(server.last().rawBody, firstRaw);
+
+    await wiki.review("k1", 5);
+    assert.deepEqual(server.last().body, { quality: 5, harness_id: "sdk" });
+    await wiki.review("k1", 3, {
+      memoryScope: { scope_type: "harness", scope_id: "claude" },
+      eventId: "ev-fixed-2",
+    });
+    const generated = server.last().body;
+    assert.equal(generated.harness_id, "claude");
+    assert.equal(generated.event_id, "ev-fixed-2");
+    assert.equal(typeof generated.occurred_at, "string");
+    assert.equal("importance" in generated, false);
+
+    await wiki.review("k1", 3, { harnessId: "custom", memoryScope: null });
+    assert.deepEqual(server.last().body, { quality: 3, harness_id: "custom" });
+  } finally {
+    await server.close();
+  }
+});
+
+test("exposed/opened/applied send memory.access with fixed action and no absent fields", async () => {
+  const server = await fakeServer(200, {
+    result: { inserted: 1, duplicate: 0, ignored_unrendered: 0, operation_id: "op-1" },
+  });
+  try {
+    const wiki = new GSWiki("h", { url: server.url, token: "tk", sessionId: "s1", agentId: "a1" });
+    for (const action of ["exposed", "opened", "applied"] as const) {
+      const result = await wiki[action]({
+        operation_id: "op-1",
+        knowledge_ids: ["k1"],
+        action: "forged",
+      });
+      assert.deepEqual(result, { inserted: 1, duplicate: 0, ignored_unrendered: 0, operation_id: "op-1" });
+      const body = server.last().body;
+      assert.equal(body.event, "memory.access");
+      assert.deepEqual(body.payload, {
+        operation_id: "op-1",
+        knowledge_ids: ["k1"],
+        action,
+      });
+      assert.equal(body.session_id, "s1");
+    }
+  } finally {
+    await server.close();
+  }
 });

@@ -34,6 +34,7 @@ class FakeServer:
                     "method": self.command,
                     "path": self.path,
                     "auth": self.headers.get("Authorization"),
+                    "raw_body": raw,
                     "body": json.loads(raw.decode() or "{}"),
                 }
                 payload = json.dumps(outer.body).encode()
@@ -113,6 +114,99 @@ class EnvelopeTest(unittest.TestCase):
     def test_url_trailing_slash_stripped(self):
         wiki = GSWiki("h", url=self.server.url + "/", token="")
         self.assertFalse(wiki.url.endswith("/"))
+
+    def test_context_memory_scope_only_when_non_null_and_not_derived(self):
+        scope = {"scope_type": "session", "scope_id": "s1"}
+        self.wiki.with_session("s1").with_agent("a1").context("q", memory_scope=scope)
+        self.assertEqual(
+            self.server.last_request["body"]["payload"]["memory_scope"], scope
+        )
+        for value in (None,):
+            self.wiki.context("q", memory_scope=value)
+            self.assertNotIn(
+                "memory_scope", self.server.last_request["body"]["payload"]
+            )
+        self.wiki.context("q")
+        self.assertNotIn("memory_scope", self.server.last_request["body"]["payload"])
+        # Positional compatibility: exclude remains the 6th positional argument.
+        self.wiki.context("q", 1200, 3, 2, ["k1"], ["k2"])
+        payload = self.server.last_request["body"]["payload"]
+        self.assertEqual(payload["exclude"], ["k2"])
+        self.assertNotIn("memory_scope", payload)
+
+    def test_review_posts_fields_and_stable_replay_body(self):
+        scope = {"scope_type": "session", "scope_id": "s1"}
+        result = self.wiki.review(
+            "kno a/中",
+            4,
+            memory_scope=scope,
+            event_id="ev-fixed-1",
+            occurred_at="2026-12-24T09:00:00Z",
+            importance=0.7,
+        )
+        self.assertEqual(result, {"result": {"ok": True}})
+        req = self.server.last_request
+        self.assertEqual(req["method"], "POST")
+        self.assertEqual(
+            req["path"],
+            "/api/v1/memory/kno%20a%2F%E4%B8%AD/review",
+        )
+        self.assertEqual(
+            req["body"],
+            {
+                "quality": 4,
+                "harness_id": "sdk",
+                "memory_scope": scope,
+                "event_id": "ev-fixed-1",
+                "occurred_at": "2026-12-24T09:00:00Z",
+                "importance": 0.7,
+            },
+        )
+        first_raw = req["raw_body"]
+        self.wiki.review(
+            "kno a/中",
+            4,
+            memory_scope=scope,
+            event_id="ev-fixed-1",
+            occurred_at="2026-12-24T09:00:00Z",
+            importance=0.7,
+        )
+        self.assertEqual(self.server.last_request["raw_body"], first_raw)
+
+        self.wiki.review("k1", 5)
+        self.assertEqual(
+            self.server.last_request["body"], {"quality": 5, "harness_id": "sdk"}
+        )
+        self.wiki.review(
+            "k1",
+            3,
+            memory_scope={"scope_type": "harness", "scope_id": "claude"},
+            event_id="ev-fixed-2",
+        )
+        generated = self.server.last_request["body"]
+        self.assertEqual(generated["harness_id"], "claude")
+        self.assertEqual(generated["event_id"], "ev-fixed-2")
+        self.assertIsInstance(generated["occurred_at"], str)
+        self.assertNotIn("importance", generated)
+
+        self.wiki.review("k1", 3, memory_scope=None, harness_id="custom")
+        self.assertEqual(
+            self.server.last_request["body"], {"quality": 3, "harness_id": "custom"}
+        )
+
+    def test_memory_access_methods_fix_action_and_omit_absent_fields(self):
+        for action in ("exposed", "opened", "applied"):
+            method = getattr(self.wiki, action)
+            result = method(
+                {"operation_id": "op-1", "knowledge_ids": ["k1"], "action": "forged"}
+            )
+            self.assertEqual(result, {"ok": True})
+            body = self.server.last_request["body"]
+            self.assertEqual(body["event"], "memory.access")
+            self.assertEqual(
+                body["payload"],
+                {"operation_id": "op-1", "knowledge_ids": ["k1"], "action": action},
+            )
 
 
 class TokenDiscoveryTest(unittest.TestCase):

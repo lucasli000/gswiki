@@ -16,8 +16,8 @@ LangGraph、自研框架）实现一个 thin connector 就能接入，共用同�
 | 记失败 | 任务出错后 | `request-error`、`debug-end` |
 | 记反馈 | 用户表态后 | 点赞点踩、评论 |
 
-不同 Harness 只有**触发时机**不同，语义完全一样。协议因此只定义六个事件，
-不定义传输、不定义框架、不定义目录结构。
+不同 Harness 只有**触发时机**不同，语义完全一样。协议定义七个事件，
+不定义传输、不定义框架、不定义目录结构；旧客户端继续发送原有六个事件即可。
 
 ## 信封
 
@@ -47,14 +47,17 @@ LangGraph、自研框架）实现一个 thin connector 就能接入，共用同�
 
 | 事件 | 权限 | payload | result |
 |---|---|---|---|
-| `context.request` | 读 | `prompt`（必填）、`max_chars`、`memory_limit`、`due_limit`、`allowlist`、`exclude` | `should_inject`、`injection`、`hits[]`、`due[]` |
+| `context.request` | 读 | `prompt`（必填）、`max_chars`、`memory_limit`、`due_limit`、`allowlist`、`exclude`、`memory_scope` | `should_inject`、`injection`、`hits[]`、`due[]`；并增量返回 `operation_id`、`decision_id`、`rank_state_epoch`、`memory_scope`、`rendered_ids` |
 | `signal.success` | 写 | `task`（必填）、`action`、`result` | `captured_id`、`memory_kind`、`queued` |
 | `signal.failure` | 写 | `task`（必填）、`action`、`result`、`correction` | 同上 |
 | `signal.corrected` | 写 | `task`（必填）、`action`、`result`、`correction` | 同上 |
-| `signal.feedback` | 写 | `content`（必填）、`rating`、`feedback_type` | `feedback_id` |
+| `signal.feedback` | 写 | `content`（必填）、`rating`、`feedback_type`（仅记意见信箱，不改变排序） | `feedback_id` |
+| `memory.access` | 写 | `action`（`exposed`/`opened`/`applied`）、`operation_id`、`decision_id`、`knowledge_ids`；可选 `rank_state_epoch`（非负整数）、`memory_scope`、`event_id`、`occurred_at`（后两者 `opened`/`applied` 必填） | `inserted`、`duplicate`、`ignored_unrendered` |
 | `lifecycle.end` | 写 | 空 | `flushed`、`promoted[]` |
 
 `result` 统一带 `event` 与 `elapsed_ms`。
+
+`memory_scope` 是可选的 `{ "scope_type": "global|harness|agent|session", "scope_id": "..." }`。缺省或 `null` 表示兼容检索（legacy unscoped），服务端不会从信封的 `harness/session_id` 自动推导 scope；`session` scope 必须与非空且相等的信封 `session_id` 一起使用。`memory.access` 只把最终写入上下文的 `rendered_ids` 记为曝光，同一 `operation_id` 重投幂等，只有同 operation 先曝光后才能提交 `opened`/`applied`。
 
 ### 权限规则
 

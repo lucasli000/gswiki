@@ -15,7 +15,9 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
 PROTOCOL = "msp/1"
@@ -123,6 +125,7 @@ class GSWiki:
         due_limit: int = 2,
         allowlist: Optional[Iterable[str]] = None,
         exclude: Optional[Iterable[str]] = None,
+        memory_scope: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """取注入上下文。
 
@@ -143,7 +146,21 @@ class GSWiki:
             payload["allowlist"] = list(allowlist)
         if exclude is not None:
             payload["exclude"] = list(exclude)
+        if memory_scope is not None:
+            payload["memory_scope"] = memory_scope
         return self.send("context.request", payload)
+
+    def exposed(self, input: Dict[str, Any]) -> Dict[str, Any]:
+        """记录最终渲染内容的曝光反馈（``memory.access``）。"""
+        return self.send("memory.access", {**input, "action": "exposed"})
+
+    def opened(self, input: Dict[str, Any]) -> Dict[str, Any]:
+        """记录对象被主动打开（``memory.access``）。"""
+        return self.send("memory.access", {**input, "action": "opened"})
+
+    def applied(self, input: Dict[str, Any]) -> Dict[str, Any]:
+        """记录经验被实际采纳应用（``memory.access``）。"""
+        return self.send("memory.access", {**input, "action": "applied"})
 
     def success(self, task: str, action: str, result: str) -> Dict[str, Any]:
         """记一次成功做法。"""
@@ -184,6 +201,39 @@ class GSWiki:
         这一步必须调用，否则记住的观察停在暂存区，永远不会被检索到。
         """
         return self.send("lifecycle.end", {})
+
+    def review(
+        self,
+        knowledge_id: str,
+        quality: int,
+        memory_scope: Optional[Dict[str, str]] = None,
+        event_id: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        importance: Optional[float] = None,
+        harness_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """复习一条记忆；传固定 ``event_id`` + ``occurred_at`` 时重投请求体一致。"""
+        scope_harness = (
+            memory_scope.get("scope_id")
+            if memory_scope and memory_scope.get("scope_type") == "harness"
+            else None
+        )
+        body: Dict[str, Any] = {
+            "quality": quality,
+            "harness_id": harness_id or scope_harness or "sdk",
+        }
+        if importance is not None:
+            body["importance"] = importance
+        if memory_scope is not None:
+            body["memory_scope"] = memory_scope
+        if event_id:
+            body["event_id"] = event_id
+            body["occurred_at"] = occurred_at or datetime.now(timezone.utc).isoformat()
+        return self._request(
+            "POST",
+            f"/api/v1/memory/{urllib.parse.quote(knowledge_id, safe='')}/review",
+            body,
+        )
 
     # ── 传输 ────────────────────────────────────────────────────────
 

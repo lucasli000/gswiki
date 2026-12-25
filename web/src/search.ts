@@ -1,52 +1,209 @@
-//! 检索与场景：查询、结果列表、关系图例、三维场景合并。
+//! 检索与场景：查询、结果列表、关系图例、三维场景合并与无 WebGL 等价列表。
 
 import { state, element, setLoading, previewText, plainText, toast, hooks, KIND_NAMES, renderer, showDrawer, emptyScene } from './state';
 import { api } from './api';
+import { groundingLabel, recallStatusLabel, validityLabel, rankExplanation, emptySearchAdvice } from './present';
 import type { SceneData, RelationEdge } from './splat-renderer';
 import type { KnowledgeItem, SearchOutcome } from './types';
 
+// [修改内容→影响范围→验证方式] 检索请求仅显式携带 state.memoryScope；失败保留旧 DOM/items/query，
+// 结果卡复用于 #results 与 #universe-list，渲染后派发曝光事件；无新增定时器，按钮监听以 WeakSet 防重复绑定。
+// 验证：node --test web/tests/layout-search.test.mjs 与 npx tsc --noEmit。
+
 export function searchApi(query: string, cursor?: string): Promise<SearchOutcome> {
+  const body: Record<string, unknown> = { query, limit: 24, max_depth: 1 };
+  if (cursor) body.cursor = cursor;
+  if (state.memoryScope !== null) body.memory_scope = state.memoryScope;
   return api<SearchOutcome>('/search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, limit: 24, max_depth: 1, ...(cursor ? { cursor } : {}) }),
+    body: JSON.stringify(body),
   });
 }
 
-export function renderResults() {
-  const container = element('results');
+const retryBindings = new WeakSet<HTMLElement>();
+
+function bindRetryOnce(): void {
+  const button = element<HTMLButtonElement>('search-retry-button');
+  if (retryBindings.has(button)) return;
+  retryBindings.add(button);
+  button.addEventListener('click', () => {
+    void runSearch();
+  });
+}
+
+function appendRankExplanation(container: HTMLElement, item: KnowledgeItem): void {
+  const rows = rankExplanation({
+    directRelevance: item.direct_relevance,
+    matchRoutes: item.match_routes,
+    grounding: item.grounding,
+    usability: item.usability === undefined || item.usability === null ? null : String(item.usability),
+    memoryKind: KIND_NAMES[item.kind] ?? item.kind,
+  });
+  for (const row of rows) {
+    const line = document.createElement('div');
+    line.className = 'rank-row';
+    const label = document.createElement('b');
+    label.textContent = row.label;
+    const value = document.createElement('span');
+    value.textContent = row.value;
+    line.append(label, value);
+    container.append(line);
+  }
+}
+
+/** 构建带文字 badge、aria-selected 与“为什么出现”的统一卡片，供左栏和中央列表共用。 */
+export function createResultCard(item: KnowledgeItem, rank: number): HTMLElement {
+  const selected = item.knowledge_id === state.selectedId;
+  const card = document.createElement('article');
+  card.className = `result-card${selected ? ' active' : ''}`;
+  card.setAttribute('data-knowledge-id', item.knowledge_id);
+  card.setAttribute('role', 'option');
+  card.setAttribute('aria-selected', String(selected));
+  card.setAttribute('tabindex', '0');
+
+  const meta = document.createElement('div');
+  meta.className = 'result-meta';
+  const kind = document.createElement('span');
+  kind.className = 'text-badge kind-badge';
+  kind.setAttribute('data-badge', 'kind');
+  kind.textContent = KIND_NAMES[item.kind] ?? item.kind;
+  const rankNode = document.createElement('b');
+  rankNode.textContent = `#${rank}`;
+  meta.append(kind, rankNode);
+
+  const badges = document.createElement('div');
+  badges.className = 'badge-row';
+  const grounding = document.createElement('span');
+  grounding.className = 'text-badge grounding-badge';
+  grounding.setAttribute('data-badge', 'grounding');
+  const conflicted = Boolean(item.conflicted || item.conflict_state === 'conflicted');
+  grounding.textContent = groundingLabel(item.grounding, { conflicted });
+
+  const validity = document.createElement('span');
+  validity.className = 'text-badge validity-badge';
+  validity.setAttribute('data-badge', 'validity');
+  validity.textContent = validityLabel(item.validity);
+
+  const recall = document.createElement('span');
+  recall.className = 'text-badge recall-badge';
+  recall.setAttribute('data-badge', 'recall');
+  recall.textContent = recallStatusLabel(item.recall_status);
+  badges.append(grounding, validity, recall);
+
+  const title = document.createElement('h3');
+  title.textContent = plainText(item.title) || KIND_NAMES[item.kind] || '未命名';
+  const summary = document.createElement('p');
+  summary.textContent = previewText(item.summary);
+
+  const details = document.createElement('details');
+  details.className = 'rank-why';
+  const summaryToggle = document.createElement('summary');
+  summaryToggle.textContent = '为什么出现';
+  const rows = document.createElement('div');
+  rows.className = 'rank-rows';
+  appendRankExplanation(rows, item);
+  details.append(summaryToggle, rows);
+
+  card.append(meta, badges, title, summary, details);
+  card.addEventListener('click', (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.('details')) return;
+    void hooks.selectKnowledge(item.knowledge_id);
+  });
+  card.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      void hooks.selectKnowledge(item.knowledge_id);
+    }
+  });
+  return card;
+}
+
+function renderEmptyAdvice(container: HTMLElement): void {
+  const advice = emptySearchAdvice(state.query, state.memoryScope, state.kind === 'all' ? null : state.kind);
+  const box = document.createElement('section');
+  box.className = 'result-empty-advice';
+  const title = document.createElement('h3');
+  title.textContent = advice.title;
+  const detail = document.createElement('p');
+  detail.className = 'result-message';
+  detail.textContent = advice.detail;
+  const actions = document.createElement('div');
+  actions.className = 'empty-actions';
+
+  const labels: Record<string, string> = {
+    clear_filters: '清除筛选',
+    shorten_query: '缩短查询',
+    import: '导入知识',
+  };
+  for (const action of advice.actions) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-button';
+    button.setAttribute('data-empty-action', action);
+    button.textContent = labels[action] ?? action;
+    button.addEventListener('click', () => {
+      if (action === 'clear_filters') {
+        state.kind = 'all';
+        state.memoryScope = null;
+        const scopeSelect = document.getElementById('scope-select') as HTMLSelectElement | null;
+        if (scopeSelect) scopeSelect.value = 'legacy';
+        document.querySelectorAll<HTMLButtonElement>('[data-kind]').forEach((chip) => {
+          chip.classList.toggle('active', chip.dataset.kind === 'all');
+        });
+        void runSearch();
+      } else if (action === 'shorten_query') {
+        const trimmed = state.query.trim();
+        const firstToken = trimmed.split(/\s+/)[0] ?? trimmed;
+        const suggestion = firstToken.length > 12 ? firstToken.slice(0, 8) : firstToken;
+        const input = element<HTMLInputElement>('search-input');
+        if (suggestion && suggestion !== trimmed) {
+          input.value = suggestion;
+          state.query = suggestion;
+        }
+        input.focus();
+        toast('已给出较短查询示例并聚焦输入框，可调整后重新检索');
+      } else if (action === 'import') {
+        element<HTMLButtonElement>('import-open-button').click();
+      }
+    });
+    actions.append(button);
+  }
+  box.append(title, detail, actions);
+  container.append(box);
+}
+
+function renderCardList(container: HTMLElement, items: KnowledgeItem[]): void {
   container.replaceChildren();
+  if (items.length === 0) {
+    if (state.items.length === 0) renderEmptyAdvice(container);
+    else {
+      const message = document.createElement('p');
+      message.className = 'result-message';
+      message.textContent = '当前类型过滤下没有结果，可清除类型筛选。';
+      container.append(message);
+    }
+    return;
+  }
+  items.forEach((item, index) => container.append(createResultCard(item, index + 1)));
+}
+
+export function renderResults() {
+  bindRetryOnce();
   const items = state.items.filter((item) => state.kind === 'all' || item.kind === state.kind);
   element('result-count').textContent = String(items.length);
-  if (items.length === 0) {
-    const message = document.createElement('p');
-    message.className = 'result-message';
-    message.textContent = state.items.length === 0 ? '没有命中知识。可尝试更短的关键词或换一个概念。' : '当前类型下没有结果。';
-    container.append(message);
-  }
-  items.forEach((item) => {
-    const button = document.createElement('button');
-    button.className = `result-card${item.knowledge_id === state.selectedId ? ' active' : ''}`;
-    const meta = document.createElement('div');
-    meta.className = 'result-meta';
-    const dot = document.createElement('i');
-    dot.className = item.kind;
-    const kind = document.createElement('span');
-    kind.textContent = KIND_NAMES[item.kind] ?? item.kind;
-    const rank = document.createElement('b');
-    rank.textContent = `#${state.items.indexOf(item) + 1}`;
-    meta.append(dot, kind, rank);
-    const title = document.createElement('h3');
-    title.textContent = plainText(item.title) || KIND_NAMES[item.kind] || '未命名';
-    const summary = document.createElement('p');
-    // Raw payload text is markdown; showing `**bold**` and ``` fences in a result
-    // card makes the list look like a dump rather than a set of titles.
-    summary.textContent = previewText(item.summary);
-    button.append(meta, title, summary);
-    button.addEventListener('click', () => void hooks.selectKnowledge(item.knowledge_id));
-    container.append(button);
-  });
+  renderCardList(element('results'), items);
+  renderCardList(element('universe-list'), items);
   element('load-more').classList.toggle('hidden', !state.outcome?.slice.next_cursor);
+  window.dispatchEvent(new CustomEvent('gswiki:search-rendered', {
+    detail: {
+      operationId: state.outcome?.operation_id,
+      decisionId: state.outcome?.decision_id ?? null,
+      ids: items.map((item) => item.knowledge_id),
+      memoryScope: state.memoryScope,
+    },
+  }));
 }
 
 export function filteredScene(): SceneData {
@@ -78,7 +235,6 @@ export function renderRelationLegend(edges: SceneData['edges']) {
   legend.replaceChildren();
   legend.classList.remove('hidden');
   if (edges.length === 0) {
-    // Silence looks like a broken renderer; say why there is nothing to draw.
     const empty = document.createElement('div');
     empty.className = 'legend-note';
     empty.textContent = '本次结果之间没有关系记录，试试更聚焦的查询';
@@ -154,6 +310,7 @@ export function mergeScene(previous: SceneData, next: SceneData): SceneData {
 }
 
 export async function runSearch(cursor?: string) {
+  bindRetryOnce();
   const query = state.query.trim();
   if (!query) {
     toast('先输入一个概念或问题');
@@ -162,6 +319,8 @@ export async function runSearch(cursor?: string) {
   }
   const sequence = ++state.requestSequence;
   setLoading(true);
+  element('search-retry-button').classList.add('hidden');
+  element('search-error-note').classList.add('hidden');
   try {
     const outcome = await searchApi(query, cursor);
     const scene = await api<SceneData>(`/scene/${encodeURIComponent(outcome.operation_id)}`);
@@ -174,33 +333,31 @@ export async function runSearch(cursor?: string) {
       state.items = outcome.slice.items;
       state.scene = scene;
       state.operations = [];
-      state.selectedId = null;
-      state.detail = null;
-      state.evidence = [];
-      element('inspector-drawer').classList.add('hidden');
+      // 不清 selectedId/detail/evidence，也不隐藏常驻右栏。
     }
     state.outcome = outcome;
     state.operations.push(outcome);
     updateScene();
     showDrawer('results');
+    if (state.selectedId && state.items.some((item) => item.knowledge_id === state.selectedId)) {
+      hooks.selectKnowledge(state.selectedId);
+    }
     element('search-status').textContent = `${outcome.cache} · ${outcome.trace.stages.length} 个审计阶段 · ${outcome.audit_status}`;
   } catch (error) {
     if (sequence !== state.requestSequence) return;
     const message = error instanceof Error ? error.message : String(error);
-    element('search-status').textContent = '检索失败';
-    const container = element('results');
-    container.replaceChildren();
-    const node = document.createElement('p');
-    node.className = 'result-message error';
-    node.textContent = message;
-    container.append(node);
+    // 失败只提示，保留 #results 旧 DOM、state.items、query 与右侧选中详情。
+    element('search-status').textContent = `检索失败（已保留现有结果）：${message}`;
+    const note = element('search-error-note');
+    note.textContent = `检索失败：${message}。查询与现有结果已保留，可点击“重试检索”。`;
+    note.classList.remove('hidden');
+    element('search-retry-button').classList.remove('hidden');
     showDrawer('results');
     toast(message);
   } finally {
     if (sequence === state.requestSequence) setLoading(false);
   }
 }
-
 
 export function clearScene() {
   state.requestSequence += 1;
@@ -210,15 +367,17 @@ export function clearScene() {
   state.operations = [];
   state.scene = emptyScene();
   state.selectedId = null;
+  state.detail = null;
+  state.evidence = [];
   element<HTMLInputElement>('search-input').value = '';
   renderer?.loadScene(emptyScene());
   ['scene-heading', 'scene-legend', 'search-summary'].forEach((id) => element(id).classList.add('hidden'));
   element('welcome').classList.remove('hidden');
   element('suggestions').classList.remove('hidden');
-  element('results').replaceChildren();
-  showDrawer(null);
+  element('search-retry-button').classList.add('hidden');
+  element('search-error-note').classList.add('hidden');
+  renderResults();
   hooks.renderAudit();
 }
-
 
 hooks.renderResults = () => renderResults();

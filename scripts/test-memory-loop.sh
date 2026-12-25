@@ -69,16 +69,18 @@ assert r['flushed'] >= 1, r['flushed']
 print('3. 沉淀 OK: flushed =', r['flushed'])
 "
 
-# 4. 检索新沉淀：换会话查刚记的教训，必须命中且排第一
+# 4. 检索新沉淀：换会话查刚记的教训，必须精确命中刚晋升对象且排第一
+PROMOTED_ID=$(python3 -c 'import json,sys; r=json.loads(sys.argv[1])["result"]; print(r["promoted"][0])' "${SETTLE}")
 RECALL=$(msp sess-2 context.request '{"prompt":"检索 索引 预热 路由","memory_limit":3}')
-echo "${RECALL}" | python3 -c "
-import json,sys
-r = json.load(sys.stdin)['result']
+PROMOTED_ID="${PROMOTED_ID}" python3 -c "
+import json,os,sys
+r = json.loads(sys.argv[1])['result']
 hits = r['hits']
-assert hits and hits[0]['knowledge_id'].startswith('kno_capture_'), [h['knowledge_id'] for h in hits]
-assert hits[0]['kind'] == 'assertion', hits[0]['kind']
-print('4. 新沉淀可检索 OK:', hits[0]['knowledge_id'])
-"
+expected = os.environ['PROMOTED_ID']
+assert hits and hits[0]['knowledge_id'] == expected, [(h['knowledge_id'], h['kind']) for h in hits]
+assert hits[0]['kind'] in ('assertion', 'topic', 'concept'), hits[0]['kind']
+print('4. 新沉淀可检索 OK:', hits[0]['knowledge_id'], hits[0]['kind'])
+" "${RECALL}"
 
 # 5. 排重：exclude 排除首轮命中项后不得再出现
 EXCL=$(msp sess-1 context.request '{"prompt":"高斯泼溅 视觉投影 概念","memory_limit":3,"exclude":["kno_showcase_gaussian","kno_showcase_canonical"]}')

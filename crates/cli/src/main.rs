@@ -127,7 +127,7 @@ enum Command {
         #[arg(long, default_value_t = 600)]
         max_seconds: u64,
     },
-    /// Run LLM tasks and publish whatever passes the quality gate.
+    /// Run LLM tasks in dry-run mode; --publish applies accepted proposals.
     Organize {
         #[arg(long)]
         root: PathBuf,
@@ -137,9 +137,12 @@ enum Command {
         limit: u32,
         #[arg(long, default_value_t = 12)]
         max_calls: u32,
-        /// Write proposals to disk only; do not publish.
+        /// Write proposals to disk only; takes precedence over --publish.
         #[arg(long)]
         dry_run: bool,
+        /// Explicitly publish proposals that pass the quality gate.
+        #[arg(long)]
+        publish: bool,
         /// Allow merge and prune. Off by default; a wrong merge is not undoable.
         #[arg(long)]
         allow_destructive: bool,
@@ -973,6 +976,7 @@ fn main() -> Result<()> {
             limit,
             max_calls,
             dry_run,
+            publish,
             allow_destructive,
         } => {
             let mut store = Store::open(&root)?;
@@ -998,11 +1002,7 @@ fn main() -> Result<()> {
                     max_seconds: 420,
                 },
                 limit,
-                gswiki_engine::PublishPolicy {
-                    publish: !dry_run,
-                    allow_destructive,
-                    ..Default::default()
-                },
+                organize_policy(publish, dry_run, allow_destructive),
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -2141,4 +2141,120 @@ export class MemoryConnector {{
 }}
 "#
     )
+}
+
+fn organize_publish(publish: bool, dry_run: bool) -> bool {
+    // [修改内容→影响范围→验证方式] No flag is dry-run and --dry-run wins;
+    // covered by pure Clap parsing tests for all four flag combinations.
+    publish && !dry_run
+}
+
+fn organize_policy(
+    publish: bool,
+    dry_run: bool,
+    allow_destructive: bool,
+) -> gswiki_engine::PublishPolicy {
+    let policy = gswiki_engine::PublishPolicy::from_options(
+        Some(organize_publish(publish, dry_run)),
+        Some(allow_destructive),
+    );
+    if policy.publish {
+        policy.with_reviewer("cli:local")
+    } else {
+        policy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn organize_publish_from(arguments: &[&str]) -> bool {
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        match cli.command {
+            Command::Organize {
+                publish, dry_run, ..
+            } => organize_publish(publish, dry_run),
+            _ => panic!("expected organize command"),
+        }
+    }
+
+    fn organize_policy_from(arguments: &[&str]) -> gswiki_engine::PublishPolicy {
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        match cli.command {
+            Command::Organize {
+                publish,
+                dry_run,
+                allow_destructive,
+                ..
+            } => organize_policy(publish, dry_run, allow_destructive),
+            _ => panic!("expected organize command"),
+        }
+    }
+
+    #[test]
+    fn organize_without_flags_is_dry_run() {
+        assert!(!organize_publish_from(&[
+            "gswiki",
+            "organize",
+            "--root",
+            "/tmp/organize-test",
+        ]));
+    }
+
+    #[test]
+    fn organize_publish_flag_opts_in() {
+        assert!(organize_publish_from(&[
+            "gswiki",
+            "organize",
+            "--root",
+            "/tmp/organize-test",
+            "--publish",
+        ]));
+    }
+
+    #[test]
+    fn organize_dry_run_remains_supported() {
+        assert!(!organize_publish_from(&[
+            "gswiki",
+            "organize",
+            "--root",
+            "/tmp/organize-test",
+            "--dry-run",
+        ]));
+    }
+
+    #[test]
+    fn organize_dry_run_wins_over_publish() {
+        assert!(!organize_publish_from(&[
+            "gswiki",
+            "organize",
+            "--root",
+            "/tmp/organize-test",
+            "--publish",
+            "--dry-run",
+        ]));
+    }
+
+    #[test]
+    fn organize_publish_binds_the_local_cli_reviewer() {
+        let policy = organize_policy_from(&[
+            "gswiki",
+            "organize",
+            "--root",
+            "/tmp/organize-test",
+            "--publish",
+        ]);
+
+        assert!(policy.publish);
+        assert_eq!(policy.reviewer.as_deref(), Some("cli:local"));
+    }
+
+    #[test]
+    fn organize_dry_run_leaves_the_reviewer_unset() {
+        let policy = organize_policy_from(&["gswiki", "organize", "--root", "/tmp/organize-test"]);
+
+        assert!(!policy.publish);
+        assert_eq!(policy.reviewer, None);
+    }
 }

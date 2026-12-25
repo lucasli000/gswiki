@@ -78,6 +78,7 @@ define_id!(SourceId, "src");
 define_id!(SourceRevisionId, "srev");
 define_id!(EvidenceId, "evi");
 define_id!(OperationId, "op");
+define_id!(DecisionId, "dec");
 define_id!(AttemptId, "att");
 define_id!(CorrelationId, "cor");
 define_id!(TraceId, "trc");

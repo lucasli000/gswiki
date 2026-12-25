@@ -455,7 +455,15 @@ export function apply(ctx) {
       ),
     );
   };
-  ctx.on("agent/created", ({ agent }) => attach(agent));
+  // [修改内容→影响范围→验证方式] 隔离可选工具注册异常→仅当前 Agent 缺少
+  // gswiki 工具，不阻断会话创建→host-smoke 故障注入用例。
+  ctx.on("agent/created", ({ agent }) => {
+    try {
+      attach(agent);
+    } catch (error) {
+      console.warn("dsh-gswiki: agent tool registration skipped: %s", error?.message ?? String(error));
+    }
+  });
   ctx.on("agent/disposed", ({ agent }) => {
     const detach = attached.get(agent);
     if (!detach) return;

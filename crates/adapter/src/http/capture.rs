@@ -71,12 +71,23 @@ pub(super) struct ConsolidateRequest {
 
 pub(super) async fn consolidate_post(
     State(service): State<HttpService>,
+    Extension(principal): Extension<Principal>,
     Json(request): Json<ConsolidateRequest>,
 ) -> ApiResult<Json<Value>> {
+    let dry_run = request.dry_run.unwrap_or(false);
+    let write_allowed = principal.allows(crate::security::Capability::WriteProposal);
+    let publish_allowed = principal.allows(crate::security::Capability::Publish);
+    if !write_allowed || (!dry_run && !publish_allowed) {
+        let message = if !write_allowed {
+            "EPERM: consolidation requires write-proposal capability"
+        } else {
+            "EPERM: formal consolidation requires publish capability"
+        };
+        return Err((StatusCode::FORBIDDEN, Json(json!({"error": message}))));
+    }
     service
         .write(move |store| {
-            let report = gswiki_engine::consolidate(store, request.dry_run.unwrap_or(false))
-                .map_err(search_error)?;
+            let report = gswiki_engine::consolidate(store, dry_run).map_err(search_error)?;
             Ok(Json(serde_json::to_value(report).map_err(internal)?))
         })
         .await
@@ -191,4 +202,66 @@ pub(super) async fn timeline_get(
             })))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scoped_principal(scopes: &[&str]) -> Principal {
+        Principal::from_token(&gswiki_engine::access::AccessToken {
+            token_id: "tok-consolidate".into(),
+            label: "consolidate-test".into(),
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn consolidate_dry_run_allows_write_proposal_but_commit_requires_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        let writer = scoped_principal(&["search", "write-proposal"]);
+
+        let preview = consolidate_post(
+            State(service.clone()),
+            Extension(writer.clone()),
+            Json(ConsolidateRequest {
+                dry_run: Some(true),
+            }),
+        )
+        .await;
+        assert!(
+            preview.is_ok(),
+            "dry run only needs WriteProposal: {preview:?}"
+        );
+
+        let formal = consolidate_post(
+            State(service.clone()),
+            Extension(writer),
+            Json(ConsolidateRequest {
+                dry_run: Some(false),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(formal.0, StatusCode::FORBIDDEN);
+        assert!(formal.1 .0["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("EPERM"));
+
+        let committed = consolidate_post(
+            State(service),
+            Extension(Principal::local_owner()),
+            Json(ConsolidateRequest {
+                dry_run: Some(false),
+            }),
+        )
+        .await;
+        assert!(committed.is_ok(), "local owner may commit: {committed:?}");
+    }
 }

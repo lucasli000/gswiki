@@ -175,18 +175,6 @@ pub fn flush(store: &mut Store, harness_id: &str) -> Result<FlushReport> {
                 report.flushed += 1;
                 report.knowledge_ids.push(knowledge_id);
                 settled.push(entry.id.clone());
-
-                // 晋升后才有真实 knowledge_id，此时标记记忆类型才有意义：
-                // 标记的是知识对象，不是 staging 临时行。
-                let kind = crate::memory_kind::MemoryKind::from_capture_kind(&entry.kind);
-                crate::memory_kind::mark_kind(
-                    store,
-                    &report.knowledge_ids[report.knowledge_ids.len() - 1],
-                    kind,
-                    Some(&entry.kind),
-                    entry.session_id.as_deref(),
-                    0.8,
-                )?;
             }
             Err(e) => {
                 report.failed += 1;

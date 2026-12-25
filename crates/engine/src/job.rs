@@ -24,9 +24,91 @@ pub const KNOWN_KINDS: &[&str] = &[
     "eval.run",
     "agent.run",
     "organize.publish",
+    "documents.import",
+    "demo.load",
 ];
 const MAX_QUEUED: u64 = 200;
 const MAX_PER_OWNER: u64 = 5;
+const JOB_REVIEWER_KIND: &str = "job.reviewer";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JobReviewerBinding {
+    version: u8,
+    job_id: String,
+    actor: String,
+}
+
+fn reviewer_command_id(job_id: &str) -> String {
+    format!("{JOB_REVIEWER_KIND}:{job_id}")
+}
+
+/// [修改内容→影响范围→验证方式] Bind a publish job to its authenticated creator;
+/// execution reads only this receipt, covered by the HTTP job authorization tests.
+pub fn bind_reviewer(store: &Store, job_id: &str, actor: &str) -> Result<()> {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Err(EngineError::InvalidData(
+            "job reviewer binding requires a non-empty actor".into(),
+        ));
+    }
+    let detail = JobReviewerBinding {
+        version: 1,
+        job_id: job_id.to_owned(),
+        actor: actor.to_owned(),
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    store.connection().execute(
+        "INSERT INTO command_intent(command_id,kind,state,detail_json,created_at,updated_at)
+         VALUES (?1,'job.reviewer','applied',?2,?3,?3)
+         ON CONFLICT(command_id) DO NOTHING",
+        params![
+            reviewer_command_id(job_id),
+            serde_json::to_string(&detail)?,
+            now
+        ],
+    )?;
+    match reviewer_binding(store, job_id)? {
+        Some(bound) if bound == actor => Ok(()),
+        _ => Err(EngineError::InvalidState(
+            "job reviewer binding does not match its creator".into(),
+        )),
+    }
+}
+
+/// Return the validated creator binding, or `None` only when no row exists.
+/// Malformed, mismatched, pending and blank bindings all fail closed.
+pub fn reviewer_binding(store: &Store, job_id: &str) -> Result<Option<String>> {
+    let row: Option<(String, String, Option<String>)> = store
+        .connection()
+        .query_row(
+            "SELECT kind,state,detail_json FROM command_intent WHERE command_id=?1",
+            [reviewer_command_id(job_id)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((kind, state, detail)) = row else {
+        return Ok(None);
+    };
+    if kind != JOB_REVIEWER_KIND || state != "applied" {
+        return Err(EngineError::InvalidState(
+            "job reviewer binding is not an applied reviewer receipt".into(),
+        ));
+    }
+    let detail: JobReviewerBinding = serde_json::from_str(detail.as_deref().unwrap_or(""))
+        .map_err(|_| EngineError::InvalidState("job reviewer binding is malformed".into()))?;
+    if detail.version != 1 || detail.job_id != job_id {
+        return Err(EngineError::InvalidState(
+            "job reviewer binding does not match the job".into(),
+        ));
+    }
+    let actor = detail.actor.trim();
+    if actor.is_empty() {
+        return Err(EngineError::InvalidState(
+            "job reviewer binding has a blank reviewer".into(),
+        ));
+    }
+    Ok(Some(actor.to_owned()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -92,6 +174,28 @@ pub fn enqueue(store: &Store, kind: &str, params: serde_json::Value, owner: &str
         params![job_id, kind, owner, serde_json::to_string(&params)?, now],
     )?;
     get(store, &job_id)?.ok_or_else(|| EngineError::InvalidData("job vanished".into()))
+}
+
+/// [修改内容→影响范围→验证方式] Record progress on a running job only;
+/// terminal/queued rows are rejected so a late worker cannot clobber `done`.
+/// Verified by `set_progress_only_updates_running_jobs_without_touching_state_or_result`.
+pub fn set_progress(store: &Store, job_id: &str, progress: &str) -> Result<()> {
+    let changed = store.connection().execute(
+        "UPDATE canonical_job SET progress=?2 WHERE job_id=?1 AND state='running'",
+        params![job_id, progress],
+    )?;
+    if changed == 0 {
+        return Err(EngineError::InvalidState(format!(
+            "job {job_id} is not running; cannot update progress"
+        )));
+    }
+    Ok(())
+}
+
+/// Deterministic SHA-256 hex used to name controlled import files without user paths.
+pub fn import_digest(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(input.as_bytes()))
 }
 
 pub fn get(store: &Store, job_id: &str) -> Result<Option<Job>> {
@@ -214,7 +318,7 @@ pub fn complete(store: &mut Store, job_id: &str, result: serde_json::Value) -> R
 pub fn fail(store: &mut Store, job_id: &str, error: &str) -> Result<()> {
     store.connection().execute(
         "UPDATE canonical_job
-         SET state='failed', error=?2, finished_at=?3, progress='failed'
+         SET state='failed', error=?2, finished_at=?3
          WHERE job_id=?1 AND state='running'",
         params![job_id, error, chrono::Utc::now().to_rfc3339()],
     )?;
@@ -453,6 +557,67 @@ mod tests {
         assert_eq!((report.succeeded, report.failed), (1, 1));
         assert!(list(&store, 10, None).unwrap().is_empty());
         assert!(latest_failure(&store).unwrap().is_none());
+    }
+
+    #[test]
+    fn set_progress_only_updates_running_jobs_without_touching_state_or_result() {
+        let (_directory, mut store) = store();
+        assert!(KNOWN_KINDS.contains(&"documents.import"));
+        assert!(KNOWN_KINDS.contains(&"demo.load"));
+
+        let job = enqueue(&store, "documents.import", serde_json::json!({}), "local").unwrap();
+        assert!(set_progress(&store, &job.job_id, r#"{"completed":0}"#).is_err());
+        assert_eq!(
+            get(&store, &job.job_id)
+                .unwrap()
+                .unwrap()
+                .progress
+                .as_deref(),
+            None
+        );
+
+        claim_next(&mut store, "worker").unwrap();
+        let progress = r#"{"stage":"parse","completed":1,"total":4}"#;
+        set_progress(&store, &job.job_id, progress).unwrap();
+        let running = get(&store, &job.job_id).unwrap().unwrap();
+        assert_eq!(running.state, RUNNING);
+        assert_eq!(running.progress.as_deref(), Some(progress));
+        assert!(running.result.is_none());
+
+        complete(&mut store, &job.job_id, serde_json::json!({"ok": true})).unwrap();
+        assert!(set_progress(&store, &job.job_id, progress).is_err());
+        let done = get(&store, &job.job_id).unwrap().unwrap();
+        assert_eq!(done.state, SUCCEEDED);
+        assert_eq!(done.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn fail_preserves_last_stage_progress_json() {
+        let (_directory, mut store) = store();
+        let job = enqueue(&store, "documents.import", serde_json::json!({}), "local").unwrap();
+        claim_next(&mut store, "worker").unwrap();
+        set_progress(
+            &store,
+            &job.job_id,
+            r#"{"stage":"evidence","completed":2,"total":4}"#,
+        )
+        .unwrap();
+        fail(&mut store, &job.job_id, "evidence write failed").unwrap();
+        let failed = get(&store, &job.job_id).unwrap().unwrap();
+        assert_eq!(failed.state, "failed");
+        let progress: serde_json::Value =
+            serde_json::from_str(failed.progress.as_deref().unwrap()).unwrap();
+        assert_eq!(progress["stage"], "evidence");
+    }
+
+    #[test]
+    fn import_digest_is_deterministic_sha256_hex() {
+        let digest = import_digest("abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(digest.len(), 64);
     }
 
     #[test]

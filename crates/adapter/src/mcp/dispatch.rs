@@ -238,8 +238,95 @@ impl<'a> McpService<'a> {
                 if let Some(embedder) = self.embedder.as_ref() {
                     service = service.with_embedder(embedder.as_ref());
                 }
+                if let Some(raw_scope) = arguments
+                    .get("memory_scope")
+                    .filter(|value| !value.is_null())
+                {
+                    let scope: gswiki_engine::MemoryScope =
+                        serde_json::from_value(raw_scope.clone())
+                            .map_err(|error| format!("invalid memory_scope: {error}"))?;
+                    service = service
+                        .with_memory_scope(scope)
+                        .map_err(|error| error.to_string())?;
+                }
                 let outcome = service.search(spec).map_err(|error| error.to_string())?;
                 record_recall_access(self.store, &outcome, "mcp:canonical_search");
+                tool_success(&outcome)
+            }
+            "memory_access" => {
+                use gswiki_engine::render_feedback::{
+                    record_render_feedback, RenderFeedbackAction, RenderFeedbackRequest,
+                };
+                let action = match required_string(&arguments, "action")?.as_str() {
+                    "exposed" => RenderFeedbackAction::Exposed,
+                    "opened" => RenderFeedbackAction::Opened,
+                    "applied" => RenderFeedbackAction::Applied,
+                    other => {
+                        return Err(format!(
+                            "unknown memory_access action {other}; use exposed, opened or applied"
+                        ));
+                    }
+                };
+                let operation_id = required_string(&arguments, "operation_id")?;
+                let memory_scope = match arguments
+                    .get("memory_scope")
+                    .filter(|value| !value.is_null())
+                {
+                    Some(raw) => {
+                        let scope: gswiki_engine::MemoryScope = serde_json::from_value(raw.clone())
+                            .map_err(|error| format!("invalid memory_scope: {error}"))?;
+                        Some(
+                            gswiki_engine::MemoryScope::new(scope.scope_type, &scope.scope_id)
+                                .map_err(|error| error.to_string())?,
+                        )
+                    }
+                    None => None,
+                };
+                let knowledge_ids = match arguments
+                    .get("knowledge_ids")
+                    .filter(|value| !value.is_null())
+                {
+                    Some(value) => value
+                        .as_array()
+                        .ok_or_else(|| "knowledge_ids must be an array of strings".to_owned())?
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(str::to_owned)
+                                .ok_or_else(|| "knowledge_ids must contain only strings".to_owned())
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                    None => Vec::new(),
+                };
+                let request = RenderFeedbackRequest {
+                    action,
+                    operation_id,
+                    decision_id: arguments
+                        .get("decision_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    rank_state_epoch: match arguments
+                        .get("rank_state_epoch")
+                        .filter(|value| !value.is_null())
+                    {
+                        Some(value) => Some(value.as_u64().ok_or_else(|| {
+                            "rank_state_epoch must be a non-negative integer".to_owned()
+                        })?),
+                        None => None,
+                    },
+                    memory_scope,
+                    knowledge_ids,
+                    event_id: arguments
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    occurred_at: arguments
+                        .get("occurred_at")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                let outcome = record_render_feedback(self.store, &request)
+                    .map_err(|error| error.to_string())?;
                 tool_success(&outcome)
             }
             "audit_status" => {
@@ -337,9 +424,46 @@ impl<'a> McpService<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("mcp");
                 let importance = arguments.get("importance").and_then(Value::as_f64);
-                let state = gswiki_engine::review_memory(
-                    self.store, &knowledge, quality, harness, importance,
-                )
+                let event_id = arguments
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let state = if let Some(event_id) = event_id {
+                    let scope = match arguments
+                        .get("memory_scope")
+                        .filter(|value| !value.is_null())
+                    {
+                        Some(value) => {
+                            let parsed: gswiki_engine::MemoryScope =
+                                serde_json::from_value(value.clone())
+                                    .map_err(|error| error.to_string())?;
+                            gswiki_engine::MemoryScope::new(parsed.scope_type, &parsed.scope_id)
+                                .map_err(|error| error.to_string())?
+                        }
+                        None => gswiki_engine::MemoryScope::harness(harness)
+                            .map_err(|error| error.to_string())?,
+                    };
+                    let meta = gswiki_engine::ReviewMemoryMeta {
+                        event_id: Some(event_id.to_owned()),
+                        occurred_at: Some(
+                            arguments
+                                .get("occurred_at")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+                        ),
+                        scope: Some(scope),
+                        decision_id: None,
+                    };
+                    gswiki_engine::review_memory_with_meta(
+                        self.store, &knowledge, quality, harness, importance, &meta,
+                    )
+                } else {
+                    gswiki_engine::review_memory(
+                        self.store, &knowledge, quality, harness, importance,
+                    )
+                }
                 .map_err(|error| error.to_string())?;
                 tool_success(&state)
             }
@@ -361,6 +485,17 @@ impl<'a> McpService<'a> {
                 let mut service = gswiki_engine::SearchService::new(self.store);
                 if let Some(embedder) = self.embedder.as_ref() {
                     service = service.with_embedder(embedder.as_ref());
+                }
+                if let Some(raw_scope) = arguments
+                    .get("memory_scope")
+                    .filter(|value| !value.is_null())
+                {
+                    let scope: gswiki_engine::MemoryScope =
+                        serde_json::from_value(raw_scope.clone())
+                            .map_err(|error| format!("invalid memory_scope: {error}"))?;
+                    service = service
+                        .with_memory_scope(scope)
+                        .map_err(|error| error.to_string())?;
                 }
                 let outcome = service.search(spec).map_err(|error| error.to_string())?;
                 let items: Vec<Value> = outcome
@@ -384,7 +519,15 @@ impl<'a> McpService<'a> {
                         })
                     })
                     .collect();
-                tool_success(&json!({"query": query, "count": items.len(), "results": items}))
+                tool_success(&json!({
+                    "query": query,
+                    "count": items.len(),
+                    "results": items,
+                    "operation_id": outcome.operation_id,
+                    "decision_id": outcome.decision_id,
+                    "rank_state_epoch": outcome.rank_state_epoch,
+                    "memory_scope": outcome.memory_scope,
+                }))
             }
             "search_by_entity" => {
                 let entity = required_string(&arguments, "entity")?;
@@ -859,8 +1002,9 @@ impl<'a> McpService<'a> {
                 tool_success(&context)
             }
             "knowledge_propose" => {
-                let input: ProposalBatchInput = serde_json::from_value(arguments)
+                let mut input: ProposalBatchInput = serde_json::from_value(arguments)
                     .map_err(|error| format!("invalid proposal batch: {error}"))?;
+                input.actor = self.principal.actor();
                 let outcome = WorkshopService::new(self.store)
                     .propose(input)
                     .map_err(|error| error.to_string())?;
@@ -907,8 +1051,9 @@ impl<'a> McpService<'a> {
                     .get("confirmed")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let reviewer = self.principal.actor();
                 let record = WorkshopService::new(self.store)
-                    .apply(&proposal_id, confirmed)
+                    .apply_reviewed(&proposal_id, confirmed, &reviewer)
                     .map_err(|error| error.to_string())?;
                 tool_success(&record)
             }

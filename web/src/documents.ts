@@ -3,7 +3,17 @@
 import { state, element, toast, QUALITY_NAMES, KIND_NAMES, shortId, hooks, fileName } from './state';
 import { api } from './api';
 import { renderMarkdown, anchorFor } from './markdown';
+import { sourceMissingReason } from './present';
 import type { DocumentDetail, DocumentSummary, QualityReport } from './types';
+
+// [修改内容→影响范围→验证方式] 打开文档时在中央 #center-document-view/#reader-stage 内展示，
+// 不隐藏左右栏；来源定位失败显示具体原因（含 404）；阅读器小屏保留文档列表。
+// 验证：layout-search.test.mjs 与 tsc --noEmit。
+
+export function revealCenterReader(): void {
+  element('center-document-view').classList.remove('hidden');
+  element('reader-stage').classList.remove('hidden');
+}
 
 export async function loadDocuments(query = '') {
   state.documentQuery = query;
@@ -69,6 +79,7 @@ export async function openDocument(documentId: string) {
     const detail = await api<DocumentDetail>(`/documents/${encodeURIComponent(documentId)}`);
     if (sequence !== state.documentSequence) return;
     state.activeDocument = detail;
+    revealCenterReader();
     renderDocument(detail);
     renderDocumentList();
   } catch (error) {
@@ -77,6 +88,7 @@ export async function openDocument(documentId: string) {
 }
 
 export function renderDocument(detail: DocumentDetail) {
+  revealCenterReader();
   element('reader-empty').classList.add('hidden');
   element('reader-content').classList.remove('hidden');
   // The absolute path is an implementation detail; the file name is what a
@@ -153,7 +165,7 @@ export function renderDocument(detail: DocumentDetail) {
   });
 
   bindOutlineTracking(headings);
-  element('reader-sections').scrollIntoView({ block: 'start' });
+  element('reader-sections').scrollIntoView?.({ block: 'start' });
 }
 
 let outlineObserver: IntersectionObserver | null = null;
@@ -162,6 +174,7 @@ let outlineObserver: IntersectionObserver | null = null;
 export function bindOutlineTracking(headings: HTMLElement[]) {
   // Reopening a document must not leave the previous observer watching detached nodes.
   outlineObserver?.disconnect();
+  if (typeof IntersectionObserver === 'undefined') return;
   const scroller = document.querySelector('.reader-document') as HTMLElement | null;
   const items = Array.from(element('reader-toc-items').querySelectorAll('button'));
   if (headings.length === 0) return;
@@ -233,16 +246,18 @@ export async function locateInDocument(knowledgeId: string) {
   try {
     const detail = await api<{ document_id: string; section_index: number } | null>(
       `/knowledge/${encodeURIComponent(knowledgeId)}/document`,
-    ).catch(() => null);
+    );
     if (!detail) { toast('该知识对象不在任何文档章节中'); return; }
     await openDocument(detail.document_id);
-    const anchor = element(`reader-sections`);
+    const anchor = element('reader-sections');
     if (anchor) {
       const heading = anchor.querySelectorAll('h2.section-anchor')[detail.section_index];
-      heading?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      heading?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     }
   } catch (error) {
-    toast(error instanceof Error ? error.message : String(error));
+    const status = (error as { status?: number } | null)?.status;
+    if (status === 404) toast(sourceMissingReason(404));
+    else toast(error instanceof Error ? error.message : String(error));
   }
 }
 

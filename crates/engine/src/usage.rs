@@ -32,6 +32,9 @@ pub fn record_retrieval(store: &Store, knowledge_ids: &[String]) -> Result<u64> 
             written += 1;
         }
     }
+    if written > 0 {
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+    }
     transaction.commit()?;
     Ok(written)
 }

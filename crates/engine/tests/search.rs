@@ -133,6 +133,22 @@ fn query(text: &str, limit: u32) -> QuerySpec {
     }
 }
 
+fn legacy_cursor(encoded: &str) -> String {
+    let bytes = hex::decode(encoded).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let object = value.as_object().unwrap();
+    // Re-encode only the pre-decision_id cursor fields. This keeps the fixture
+    // honest if cursor metadata grows later: old cursors must still load the chain.
+    hex::encode(
+        serde_json::to_vec(&serde_json::json!({
+            "snapshot_id": object["snapshot_id"],
+            "query_hash": object["query_hash"],
+            "offset": object["offset"],
+        }))
+        .unwrap(),
+    )
+}
+
 #[test]
 fn pagination_stays_on_snapshot_across_concurrent_publish() {
     let directory = tempfile::tempdir().unwrap();
@@ -191,6 +207,197 @@ fn pagination_stays_on_snapshot_across_concurrent_publish() {
         .items
         .iter()
         .any(|item| item.knowledge_id == late_id));
+}
+
+#[test]
+fn decision_id_stays_with_chain_across_cache_pages_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let first_id = publish(&mut store, "Decision Alpha", "decision-a");
+    let second_id = publish(&mut store, "Decision Beta", "decision-b");
+    let third_id = publish(&mut store, "Decision Gamma", "decision-c");
+
+    let first = SearchService::new(&mut store)
+        .search(query("Decision", 1))
+        .unwrap();
+    assert_eq!(first.cache, "new_index");
+    let decision_id = first.decision_id.clone().unwrap();
+    assert!(!decision_id.as_str().is_empty());
+    assert!(decision_id.as_str().starts_with("dec_"));
+
+    let cached = SearchService::new(&mut store)
+        .search(query("Decision", 1))
+        .unwrap();
+    assert_eq!(cached.cache, "snapshot_chain");
+    assert_eq!(cached.decision_id.as_ref(), Some(&decision_id));
+    assert_ne!(cached.operation_id, first.operation_id);
+
+    // A different chain in the same content snapshot must not borrow the first
+    // chain's identity merely because snapshot_id is unchanged.
+    let other = SearchService::new(&mut store)
+        .search(query("Decision", 2))
+        .unwrap();
+    assert_eq!(other.snapshot_id, first.snapshot_id);
+    assert_ne!(other.decision_id, first.decision_id);
+
+    let late_id = publish(&mut store, "Decision Late", "decision-late");
+    drop(store);
+
+    // Reopen the process's store and page through the retained decision cursor.
+    // The old chain decides both the items and the decision_id; the newly
+    // published object and current operation ids must not rewrite it. A v4
+    // decision cursor cannot be downgraded to the legacy three-field form.
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut stripped_query = query("Decision", 1);
+    stripped_query.cursor = Some(legacy_cursor(first.slice.next_cursor.as_deref().unwrap()));
+    assert!(SearchService::new(&mut store)
+        .search(stripped_query)
+        .is_err());
+    let mut second_query = query("Decision", 1);
+    second_query.cursor = first.slice.next_cursor.clone();
+    let second = SearchService::new(&mut store).search(second_query).unwrap();
+    assert_eq!(second.cache, "snapshot_chain");
+    assert_eq!(second.snapshot_id, first.snapshot_id);
+    assert_eq!(second.decision_id, first.decision_id);
+    assert_ne!(second.operation_id, first.operation_id);
+
+    let mut third_query = query("Decision", 1);
+    third_query.cursor = second.slice.next_cursor.clone();
+    let third = SearchService::new(&mut store).search(third_query).unwrap();
+    assert_eq!(third.snapshot_id, first.snapshot_id);
+    assert_eq!(third.decision_id, first.decision_id);
+    assert_ne!(third.operation_id, second.operation_id);
+    assert!(third.slice.next_cursor.is_none());
+
+    let seen: Vec<_> = first
+        .slice
+        .items
+        .iter()
+        .chain(second.slice.items.iter())
+        .chain(third.slice.items.iter())
+        .map(|item| item.knowledge_id.clone())
+        .collect();
+    let unique: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!(seen.len(), 3, "pages must not repeat an item: {seen:?}");
+    assert_eq!(unique.len(), 3, "pages must not omit an item: {seen:?}");
+    assert!(unique.contains(&first_id));
+    assert!(unique.contains(&second_id));
+    assert!(unique.contains(&third_id));
+    assert!(!unique.contains(&late_id));
+
+    let operation_ids: std::collections::HashSet<_> = [
+        &first.operation_id,
+        &cached.operation_id,
+        &second.operation_id,
+        &third.operation_id,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        operation_ids.len(),
+        4,
+        "each invocation is a new audit operation"
+    );
+
+    let latest = SearchService::new(&mut store)
+        .search(query("Decision", 10))
+        .unwrap();
+    assert_ne!(latest.snapshot_id, first.snapshot_id);
+    assert_ne!(latest.decision_id, first.decision_id);
+    assert_ne!(latest.decision_id, other.decision_id);
+    assert!(latest
+        .slice
+        .items
+        .iter()
+        .any(|item| item.knowledge_id == late_id));
+}
+
+#[test]
+fn interleaved_cold_computes_share_one_deterministic_decision_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let first_id = publish(&mut store, "Interleave Alpha", "interleave-a");
+    let second_id = publish(&mut store, "Interleave Beta", "interleave-b");
+    let third_id = publish(&mut store, "Interleave Gamma", "interleave-c");
+    SearchService::new(&mut store).rebuild_index().unwrap();
+
+    // Both readers compute the same logical chain before either writer persists it.
+    let (page_a, audit_a) = SearchService::new(&mut store)
+        .search_compute(query("Interleave", 1))
+        .unwrap();
+    let (page_b, audit_b) = SearchService::new(&mut store)
+        .search_compute(query("Interleave", 1))
+        .unwrap();
+    assert_ne!(page_a.operation_id, page_b.operation_id);
+    assert_eq!(page_a.decision_id, page_b.decision_id);
+    assert!(page_a
+        .decision_id
+        .as_ref()
+        .is_some_and(|id| id.as_str().starts_with("dec_")));
+
+    // A wins the retained-chain INSERT OR IGNORE. B's cursor nevertheless loads
+    // that A chain, so B's original random operation id cannot be the decision id.
+    SearchService::persist_audit(&store, audit_a).unwrap();
+    SearchService::persist_audit(&store, audit_b).unwrap();
+    let mut second_query = query("Interleave", 1);
+    second_query.cursor = page_b.slice.next_cursor.clone();
+    let second = SearchService::new(&mut store).search(second_query).unwrap();
+    assert_eq!(second.decision_id, page_a.decision_id);
+    assert_eq!(second.decision_id, page_b.decision_id);
+    assert_ne!(second.operation_id, page_a.operation_id);
+    assert_ne!(second.operation_id, page_b.operation_id);
+
+    let mut third_query = query("Interleave", 1);
+    third_query.cursor = second.slice.next_cursor.clone();
+    let third = SearchService::new(&mut store).search(third_query).unwrap();
+    assert_eq!(third.decision_id, page_b.decision_id);
+    assert!(third.slice.next_cursor.is_none());
+
+    let seen: Vec<_> = page_b
+        .slice
+        .items
+        .iter()
+        .chain(second.slice.items.iter())
+        .chain(third.slice.items.iter())
+        .map(|item| item.knowledge_id.clone())
+        .collect();
+    let unique: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!(seen.len(), 3, "pages must not repeat an item: {seen:?}");
+    assert_eq!(unique.len(), 3, "pages must not omit an item: {seen:?}");
+    assert!(unique.contains(&first_id));
+    assert!(unique.contains(&second_id));
+    assert!(unique.contains(&third_id));
+
+    let operation_ids: std::collections::HashSet<_> = [
+        &page_a.operation_id,
+        &page_b.operation_id,
+        &second.operation_id,
+        &third.operation_id,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(operation_ids.len(), 4);
+}
+
+#[test]
+fn legacy_search_outcome_json_deserializes_without_a_fabricated_decision() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    publish(&mut store, "Legacy Decision", "legacy-decision");
+    let outcome = SearchService::new(&mut store)
+        .search(query("Legacy", 10))
+        .unwrap();
+    let mut json = serde_json::to_value(&outcome).unwrap();
+    json.as_object_mut().unwrap().remove("decision_id");
+    json.as_object_mut().unwrap().remove("rank_state_epoch");
+    json.as_object_mut().unwrap().remove("memory_scope");
+
+    let legacy: gswiki_engine::SearchOutcome = serde_json::from_value(json).unwrap();
+    assert!(legacy.decision_id.is_none());
+    assert!(legacy.rank_state_epoch.is_none());
+    assert!(legacy.memory_scope.is_none());
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("decision_id").is_none());
 }
 
 #[test]
@@ -322,7 +529,10 @@ fn historical_snapshot_requires_a_matching_retained_chain() {
 
     let mut missing_query = query("Different", 10);
     missing_query.snapshot = SnapshotSelector::At(first.snapshot_id.clone());
-    assert!(service.search(missing_query).is_err());
+    assert!(matches!(
+        service.search(missing_query),
+        Err(gswiki_engine::EngineError::NotFound(_))
+    ));
 }
 
 #[test]
@@ -410,4 +620,48 @@ fn graph_expansion_includes_related_candidates() {
         .collect();
     assert!(shallow_ids.contains(&root));
     assert!(!shallow_ids.contains(&related));
+}
+
+#[test]
+fn search_items_and_fused_candidates_expose_raw_rrf_and_routes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let id = publish(&mut store, "P4", "raw-rrf-contract");
+    let outcome = SearchService::new(&mut store)
+        .search(query("P4", 10))
+        .unwrap();
+    let item = outcome
+        .slice
+        .items
+        .iter()
+        .find(|item| item.knowledge_id == id)
+        .unwrap();
+    let item_json = serde_json::to_value(item).unwrap();
+    let relevance = item_json["relevance"].as_f64().unwrap();
+    // Independent oracle for query P4: exact rank 0 contributes 3/(60+0+1),
+    // while LIKE rank 0 contributes 0.4/(60+0+1) to total relevance only.
+    let expected_direct = 3.0 / 61.0;
+    let expected_total = expected_direct + 0.4 / 61.0;
+    assert!((relevance - expected_total).abs() < 1e-12, "{relevance}");
+    let direct_relevance = item_json["direct_relevance"].as_f64().unwrap();
+    assert!((direct_relevance - expected_direct).abs() < 1e-12);
+    assert!(item_json["match_routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|route| route == "exact"));
+
+    let artifacts = store.artifact_store().unwrap();
+    let fused: Vec<serde_json::Value> =
+        serde_json::from_slice(&artifacts.get(&outcome.fusion_root).unwrap()).unwrap();
+    let candidate = fused
+        .iter()
+        .find(|candidate| candidate["knowledge_id"] == id.as_str())
+        .unwrap();
+    assert_eq!(candidate["relevance"].as_f64(), Some(relevance));
+    assert_eq!(
+        candidate["direct_relevance"].as_f64(),
+        Some(direct_relevance)
+    );
+    assert_eq!(candidate["match_routes"], item_json["match_routes"]);
 }

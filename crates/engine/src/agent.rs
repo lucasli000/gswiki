@@ -1033,6 +1033,44 @@ pub fn recover_interrupted(store: &Store) -> Result<u64> {
 mod tests {
     use super::*;
 
+    struct NoChat;
+
+    impl Chat for NoChat {
+        fn complete(&self, _messages: &[ChatMessage], _max_tokens: u32) -> Result<String> {
+            panic!("an empty task list must not call the model")
+        }
+
+        fn model(&self) -> &str {
+            "no-chat"
+        }
+    }
+
+    struct RelationChat {
+        subject: String,
+        object: String,
+        evidence: String,
+    }
+
+    impl Chat for RelationChat {
+        fn complete(&self, _messages: &[ChatMessage], _max_tokens: u32) -> Result<String> {
+            Ok(serde_json::json!({
+                "relations": [{
+                    "subject_id": self.subject,
+                    "object_id": self.object,
+                    "predicate": "PROJECTS_TO",
+                    "rationale": "The linked evidence explicitly supports this relation",
+                    "confidence": 0.99,
+                    "evidence_ids": [self.evidence],
+                }]
+            })
+            .to_string())
+        }
+
+        fn model(&self) -> &str {
+            "agent-publish-test"
+        }
+    }
+
     #[test]
     fn task_parsing_is_case_insensitive() {
         assert_eq!(AgentTask::parse("Relations").unwrap(), AgentTask::Relations);
@@ -1054,6 +1092,184 @@ mod tests {
     fn token_estimate_scales_with_length() {
         assert!(tokens_for("short", 0) < tokens_for(&"x".repeat(1_000), 0));
     }
+
+    #[test]
+    fn publish_policy_is_dry_run_by_default() {
+        assert!(!PublishPolicy::default().publish);
+    }
+
+    #[test]
+    fn optional_publish_policy_defaults_to_dry_run() {
+        assert!(!PublishPolicy::from_options(None, None).publish);
+    }
+
+    #[test]
+    fn optional_publish_policy_accepts_explicit_opt_in() {
+        assert!(PublishPolicy::from_options(Some(true), None).publish);
+    }
+
+    #[test]
+    fn optional_publish_policy_honours_explicit_false() {
+        assert!(!PublishPolicy::from_options(Some(false), None).publish);
+    }
+
+    #[test]
+    fn explicit_publish_requires_a_reviewer_before_work_starts() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+
+        for policy in [
+            PublishPolicy::from_options(Some(true), None),
+            PublishPolicy::from_options(Some(true), None).with_reviewer("  "),
+        ] {
+            let error =
+                organize(&mut store, &NoChat, &[], TaskBudget::default(), 5, policy).unwrap_err();
+            assert!(error.to_string().contains("reviewer"), "{error}");
+        }
+    }
+
+    #[test]
+    fn dry_run_does_not_require_a_reviewer() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+
+        let summary = organize(
+            &mut store,
+            &NoChat,
+            &[],
+            TaskBudget::default(),
+            5,
+            PublishPolicy::from_options(None, None),
+        )
+        .unwrap();
+
+        assert!(!summary.publishing);
+    }
+
+    #[test]
+    fn explicit_publish_accepts_a_named_reviewer() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let policy = PublishPolicy::from_options(Some(true), None).with_reviewer("cli:local");
+
+        let summary = organize(&mut store, &NoChat, &[], TaskBudget::default(), 5, policy).unwrap();
+
+        assert!(summary.publishing);
+    }
+
+    #[test]
+    fn automatic_publish_applies_a_new_bound_agent_proposal() {
+        use gswiki_domain::{
+            CanonicalPayload, ContentHash, EvidenceId, KnowledgeId, SourceId, SourceRevisionId,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let next_visible_id = || loop {
+            let id = KnowledgeId::new();
+            let hash = ContentHash::from_bytes(id.as_str().as_bytes());
+            let hex = hash.as_str().strip_prefix("sha256:").unwrap();
+            let bucket = u8::from_str_radix(&hex[..2], 16).unwrap() % 100;
+            if bucket < 85 {
+                return id;
+            }
+        };
+        let subject = next_visible_id();
+        let object = next_visible_id();
+        let revision = crate::CanonicalEngine::new(&mut store)
+            .publish(
+                subject.clone(),
+                CanonicalPayload::Concept {
+                    name: "Agent Publish Shared Concept".into(),
+                    aliases: vec![],
+                    summary: "Shared evidence supports an automatic publish relation".into(),
+                },
+                None,
+                crate::CommandControl::new("fixture", "subject", "agent-publish-subject"),
+            )
+            .unwrap()
+            .head_revisions[0]
+            .revision_id
+            .clone();
+        crate::CanonicalEngine::new(&mut store)
+            .publish(
+                object.clone(),
+                CanonicalPayload::Concept {
+                    name: "Agent Publish Shared Concept".into(),
+                    aliases: vec![],
+                    summary: "Shared evidence supports an automatic publish relation".into(),
+                },
+                None,
+                crate::CommandControl::new("fixture", "object", "agent-publish-object"),
+            )
+            .unwrap();
+        let evidence = EvidenceId::new();
+        let source = SourceId::new();
+        let source_revision = SourceRevisionId::new();
+        let evidence_service = crate::EvidenceService::new(&store);
+        evidence_service
+            .register_source(&source, "test", "agent-publish-source")
+            .unwrap();
+        evidence_service
+            .register_source_revision(
+                &source_revision,
+                &source,
+                Some("1"),
+                "hash",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        evidence_service
+            .register_evidence(&crate::RegisterEvidenceInput {
+                evidence_id: &evidence,
+                source_revision_id: &source_revision,
+                locator: "paragraph 1",
+                excerpt: "The shared concept explicitly projects to its counterpart",
+                content_hash: "excerpt-hash",
+                subject_id: &subject,
+                subject_revision: &revision,
+                effect: "supports",
+            })
+            .unwrap();
+        crate::SearchService::new(&mut store)
+            .ensure_index()
+            .unwrap();
+        let chat = RelationChat {
+            subject: subject.as_str().to_owned(),
+            object: object.as_str().to_owned(),
+            evidence: evidence.as_str().to_owned(),
+        };
+
+        let summary = organize(
+            &mut store,
+            &chat,
+            &[AgentTask::Relations],
+            TaskBudget {
+                max_calls: 1,
+                ..TaskBudget::default()
+            },
+            1,
+            PublishPolicy::from_options(Some(true), None).with_reviewer("remote:reviewer"),
+        )
+        .unwrap();
+
+        assert_eq!(summary.runs[0].proposals_created, 1, "{summary:?}");
+        assert_eq!(summary.published, 1, "{summary:?}");
+        assert_eq!(summary.items[0].outcome, "applied");
+        let proposal = crate::WorkshopService::new(&mut store)
+            .get(&summary.items[0].proposal_id)
+            .unwrap();
+        assert_eq!(proposal.status, crate::ProposalStatus::Applied);
+        let actor: String = store
+            .connection()
+            .query_row(
+                "SELECT actor FROM cleaning_changeset WHERE idempotency_key=?1",
+                [format!("workshop:{}", proposal.proposal_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "remote:reviewer");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,28 +1278,52 @@ mod tests {
 
 /// Policy controlling what an organise run may publish without a second review.
 ///
-/// The human decision is *running the command*, not approving each item: that is
-/// what makes this usable. What the run may then do is still bounded by the
-/// quality gate — a proposal that failed validation is never published — and by
-/// this policy, which keeps destructive operations off unless explicitly allowed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// The default is dry-run. Publishing requires an explicit `publish=true`; what
+/// the run may then do is still bounded by the quality gate — a proposal that
+/// failed validation is never published — and by this policy, which keeps
+/// destructive operations off unless explicitly allowed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishPolicy {
-    /// Actually apply proposals instead of leaving them for review.
+    /// Opt in to applying proposals instead of leaving them for review.
     pub publish: bool,
     /// Allow merge and prune. Off by default: a wrong merge loses the
     /// distinction between two concepts and there is no undo beyond a changeset.
     pub allow_destructive: bool,
     /// Minimum quality-gate score required to publish.
     pub min_score: f64,
+    /// Authenticated identity recorded as the changeset actor. Publishing fails
+    /// closed when this is absent; dry-run policies do not need it.
+    #[serde(default)]
+    pub reviewer: Option<String>,
 }
 
 impl Default for PublishPolicy {
     fn default() -> Self {
         Self {
-            publish: true,
+            // [修改内容→影响范围→验证方式] Default organise runs to dry-run;
+            // explicit publishers are unchanged, covered by the policy unit test.
+            publish: false,
             allow_destructive: false,
             min_score: 0.8,
+            reviewer: None,
         }
+    }
+}
+
+impl PublishPolicy {
+    /// [修改内容→影响范围→验证方式] Build entry-point policy with dry-run as
+    /// the default; only Some(true) opts in, covered by all three option tests.
+    pub fn from_options(publish: Option<bool>, allow_destructive: Option<bool>) -> Self {
+        Self {
+            publish: publish.unwrap_or(false),
+            allow_destructive: allow_destructive.unwrap_or(false),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_reviewer(mut self, reviewer: impl Into<String>) -> Self {
+        self.reviewer = Some(reviewer.into());
+        self
     }
 }
 
@@ -1106,7 +1346,7 @@ pub struct OrganizeSummary {
     pub elapsed_ms: u64,
 }
 
-/// Run the selected tasks, then publish whatever the quality gate accepted.
+/// Run the selected tasks, then publish accepted proposals only when `publish=true`.
 ///
 /// A single call does the whole loop because the point of the feature is that a
 /// person asked for it once. Everything it publishes is recorded, and anything
@@ -1119,6 +1359,15 @@ pub fn organize(
     limit: u32,
     policy: PublishPolicy,
 ) -> Result<OrganizeSummary> {
+    let reviewer = match (policy.publish, policy.reviewer.as_deref().map(str::trim)) {
+        (true, Some(reviewer)) if !reviewer.is_empty() => Some(reviewer),
+        (true, _) => {
+            return Err(EngineError::InvalidData(
+                "explicit publish requires a non-empty reviewer".into(),
+            ))
+        }
+        _ => None,
+    };
     let started = Instant::now();
     let mut runs = Vec::new();
     for task in tasks {
@@ -1128,7 +1377,7 @@ pub fn organize(
     let mut items = Vec::new();
     let mut published = 0_u32;
     let mut skipped = 0_u32;
-    if policy.publish {
+    if let Some(reviewer) = reviewer {
         // Only proposals produced by this run are eligible: publishing older
         // pending proposals would exceed what the operator just asked for.
         let run_ids: Vec<&str> = runs.iter().map(|run| run.run_id.as_str()).collect();
@@ -1161,7 +1410,7 @@ pub fn organize(
                 continue;
             }
             let mut service = crate::workshop::WorkshopService::new(store);
-            match service.apply(&proposal_id, true) {
+            match service.apply_reviewed(&proposal_id, true, reviewer) {
                 Ok(_) => {
                     published += 1;
                     items.push(PublishedItem {

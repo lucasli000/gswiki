@@ -175,46 +175,42 @@ interface OrganizeSummary {
   items: Array<{ proposal_id: string; kind: string; outcome: string; score: number }>;
 }
 
-/** Run the LLM tasks and publish what the quality gate accepted. */
+/** Run the LLM tasks in preview mode; publication remains an explicit per-proposal action. */
 export async function organizeAndPublish() {
-  const confirmed = window.confirm(
-    '将运行：关系挖掘 + 摘要补全。\n\n' +
-      '质量门通过的提案会直接发布到知识图谱。\n' +
-      '合并与清理（不可逆）默认排除。\n\n' +
-      '可能耗时数分钟，继续？',
-  );
-  if (!confirmed) return;
   const button = element<HTMLButtonElement>('organize-button');
+  button.textContent = '生成整理预演';
   const status = element('agent-run-status');
   button.disabled = true;
   status.classList.add('active');
-  status.textContent = '正在整理并发布…';
+  status.textContent = '正在生成整理预演（publish:false，不自动发布）…';
   try {
     const summary = await runJob<OrganizeSummary>('organize.publish', {
       tasks: ['relations', 'summaries'],
       limit: 5,
       max_calls: 12,
-      publish: true,
+      publish: false,
       allow_destructive: false,
     });
     status.classList.remove('active');
-    const runText = summary.runs
+    const runText = (summary.runs ?? [])
       .map((run) => `${run.task} ${run.state}(${run.calls} 次调用)`)
       .join(' · ');
     status.textContent =
-      `发布 ${summary.published} 条，跳过 ${summary.skipped} 条 · ` +
+      `整理预演完成（未发布）：候选 ${summary.items?.length ?? 0} 条，跳过 ${summary.skipped} 条 · ` +
       `${(summary.elapsed_ms / 1000).toFixed(1)}s · ${runText}`;
-    const rejected = summary.items.filter((item) => item.outcome !== 'applied');
+    const rejected = (summary.items ?? []).filter((item) => item.outcome !== 'applied');
     if (rejected.length > 0) {
-      status.textContent += ` · 未发布示例：${rejected[0].outcome}`;
+      status.textContent += ` · 预演未通过示例：${rejected[0].outcome}`;
     }
-    await loadOps();
+    await loadOps().catch(() => undefined);
     await loadWorkshop(false).catch(() => undefined);
+    window.dispatchEvent(new CustomEvent('gswiki:workshop-changed'));
   } catch (error) {
     status.classList.remove('active');
     status.textContent = error instanceof Error ? error.message : String(error);
   } finally {
     button.disabled = false;
+    button.textContent = '生成整理预演';
   }
 }
 
@@ -239,5 +235,6 @@ export function bindOps() {
   element('agent-run-summaries').addEventListener('click', () => void runAgentTask('summaries'));
   element('agent-run-duplicates').addEventListener('click', () => void runAgentTask('duplicates'));
   element('eval-run-button').addEventListener('click', () => void runEvaluation());
+  element<HTMLButtonElement>('organize-button').textContent = '生成整理预演';
   element('organize-button').addEventListener('click', () => void organizeAndPublish());
 }

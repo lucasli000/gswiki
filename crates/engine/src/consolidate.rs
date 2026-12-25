@@ -19,7 +19,7 @@ use gswiki_domain::{
     AssertionForm, AssertionPayload, CanonicalPayload, EvidenceId, KnowledgeId, RevisionId,
     SourceId, SourceRevisionId, ValidInterval,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ConsolidationReport {
@@ -27,6 +27,8 @@ pub struct ConsolidationReport {
     pub expired: u64,
     pub skipped: u64,
     pub merged: u64,
+    #[serde(default)]
+    pub promoted_knowledge_ids: Vec<String>,
 }
 
 /// Promote corroborated captures, expire stale ones, and merge exact duplicates.
@@ -36,43 +38,44 @@ pub struct ConsolidationReport {
 pub fn consolidate(store: &mut Store, dry_run: bool) -> Result<ConsolidationReport> {
     let mut report = ConsolidationReport::default();
 
-    // 1) Expire observations that were never corroborated.
-    if !dry_run {
-        report.expired = capture::expire_stale(store, 30)?;
-    }
-
-    // 2) Merge captures that duplicate an already-promoted knowledge object.
+    // 1) Merge captures that duplicate an already-promoted knowledge object.
     //    Same subject + same kind + a promoted sibling means the observation adds
     //    corroboration, not a new object.
     let promoted: Vec<Capture> = capture::list_captures(store, None, Some("promoted"), 500)?;
     let skipped = count_promoted_duplicates(store, &promoted)?;
     report.skipped = skipped;
 
-    // 3) Promote eligible pending captures.
+    // 2) Promote eligible pending captures.
     let candidates = capture::promotable(store, 100)?;
     for candidate in candidates {
-        // A capture that already names a knowledge object was promoted before.
-        if candidate.knowledge_id.is_some() {
-            report.skipped += 1;
-            continue;
-        }
-        let Some(subject) = candidate
+        let subject = candidate
             .subject
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-        else {
-            // Without a subject there is nothing to name the object; leave staged.
+            .map(str::to_owned)
+            .unwrap_or_else(|| capture::derive_subject(&candidate.content));
+        if subject.is_empty() {
+            // An old row with no derivable name cannot be promoted. The expiry
+            // SQL removes it once stale instead of leaving it here forever.
             report.skipped += 1;
             continue;
-        };
+        }
         if dry_run {
             report.promoted += 1;
             continue;
         }
-        let knowledge_id = promote_capture(store, &candidate, subject)?;
-        capture::mark_promoted(store, &candidate.capture_id, &knowledge_id)?;
+        let knowledge_id = promote_capture(store, &candidate, &subject)?;
         report.promoted += 1;
+        report
+            .promoted_knowledge_ids
+            .push(knowledge_id.as_str().to_owned());
+    }
+
+    // 3) Expire only after promotion. Captures beyond the promotion limit still
+    // remain eligible and are protected by expire_stale's per-kind threshold.
+    if !dry_run {
+        report.expired = capture::expire_stale(store, 30)?;
     }
 
     Ok(report)
@@ -105,10 +108,30 @@ fn count_promoted_duplicates(store: &Store, promoted: &[Capture]) -> Result<u64>
     Ok(duplicates)
 }
 
-/// Stable identity for a promoted capture: the same capture always maps to the
-/// same Canonical object, so promotion is safely retryable.
-fn capture_knowledge_id(capture_id: &str) -> Result<KnowledgeId> {
-    let hash = gswiki_domain::ContentHash::from_bytes(capture_id.as_bytes());
+/// Stable identity shared by staging and normal capture promotion.
+fn capture_knowledge_id(capture: &Capture, subject: &str) -> Result<KnowledgeId> {
+    let identity = serde_json::to_vec(&(
+        "capture-knowledge",
+        2_u8,
+        capture.kind.as_str(),
+        subject,
+        capture.content.trim(),
+    ))?;
+    knowledge_id_from_hash(&identity)
+}
+
+fn legacy_content_knowledge_id(content: &str) -> Result<KnowledgeId> {
+    knowledge_id_from_hash(content.trim().as_bytes())
+}
+
+/// Identity used by the original consolidator. It remains a repair fallback so
+/// an old partially published object never forces a replacement content object.
+fn legacy_capture_knowledge_id(capture_id: &str) -> Result<KnowledgeId> {
+    knowledge_id_from_hash(capture_id.as_bytes())
+}
+
+fn knowledge_id_from_hash(bytes: &[u8]) -> Result<KnowledgeId> {
+    let hash = gswiki_domain::ContentHash::from_bytes(bytes);
     let value = hash
         .as_str()
         .strip_prefix("sha256:")
@@ -125,54 +148,202 @@ fn normalize(content: &str) -> String {
         .to_lowercase()
 }
 
-/// Create the Canonical object for one capture and attach the capture as evidence.
-fn promote_capture(store: &mut Store, capture: &Capture, subject: &str) -> Result<KnowledgeId> {
-    let knowledge_id = capture_knowledge_id(&capture.capture_id)?;
-    // If a previous attempt published the object but failed later, reuse it
-    // instead of trying to publish a second object under the same request.
-    let already_published: bool = store
-        .connection()
-        .query_row(
-            "SELECT COUNT(*) FROM knowledge_object WHERE knowledge_id=?1",
-            [knowledge_id.as_str()],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| count > 0)?;
-    if already_published {
-        // Repair path: a previous attempt may have published the object but
-        // failed before recording evidence. Re-running must complete the link.
-        let head: Option<String> = store
-            .connection()
-            .query_row(
-                "SELECT head_revision FROM knowledge_object WHERE knowledge_id=?1",
-                [knowledge_id.as_str()],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
-        if let Some(head) = head {
-            let revision = RevisionId::from_value(head).map_err(EngineError::InvalidData)?;
-            register_capture_evidence(store, capture, &knowledge_id, &revision)?;
-            link_capture_relations(store, capture, &knowledge_id)?;
-        }
-        return Ok(knowledge_id);
+/// Publish or repair one capture, then mark it promoted. Both the normal
+/// consolidator and immediate staging writes use this exact path.
+pub(crate) fn promote_capture(
+    store: &mut Store,
+    capture: &Capture,
+    subject: &str,
+) -> Result<KnowledgeId> {
+    if capture.subject.as_deref().map(str::trim) != Some(subject) {
+        store.connection().execute(
+            "UPDATE canonical_capture SET subject=?2 WHERE capture_id=?1",
+            params![capture.capture_id, subject],
+        )?;
     }
-    let payload = payload_for(capture, subject);
-    let control = CommandControl::new(
-        &format!("capture:{}", capture.harness_id),
-        &format!("consolidate capture {}", capture.capture_id),
-        &format!("capture-promote:{}", capture.capture_id),
-    );
-    let receipt =
-        CanonicalEngine::new(store).publish(knowledge_id.clone(), payload, None, control)?;
-    let revision = receipt
-        .head_revisions
-        .first()
-        .map(|envelope| envelope.revision_id.clone())
-        .ok_or_else(|| EngineError::InvalidState("publish returned no head revision".into()))?;
+    let recorded_id = capture
+        .knowledge_id
+        .as_deref()
+        .map(|value| KnowledgeId::from_value(value).map_err(EngineError::InvalidData))
+        .transpose()?;
+    let semantic_id = capture_knowledge_id(capture, subject)?;
+    let legacy_content_id = legacy_content_knowledge_id(&capture.content)?;
+    let legacy_capture_id = legacy_capture_knowledge_id(&capture.capture_id)?;
+    let desired_payload = payload_for(capture, subject);
+
+    let (knowledge_id, existing_head) = if let Some(recorded_id) = recorded_id {
+        let head = head_revision(store, &recorded_id)?;
+        (recorded_id, head)
+    } else {
+        let mut selected = None;
+        if let Some(head) = head_revision(store, &semantic_id)? {
+            if current_payload(store, &semantic_id)?.as_ref() != Some(&desired_payload) {
+                return Err(EngineError::InvalidState(format!(
+                    "semantic capture identity {} has an incompatible payload",
+                    semantic_id.as_str()
+                )));
+            }
+            selected = Some((semantic_id.clone(), Some(head)));
+        }
+        if selected.is_none() {
+            for legacy_id in [legacy_content_id, legacy_capture_id] {
+                if let Some(head) = head_revision(store, &legacy_id)? {
+                    if legacy_reuse_compatible(
+                        store,
+                        capture,
+                        subject,
+                        &legacy_id,
+                        &desired_payload,
+                    )? {
+                        selected = Some((legacy_id, Some(head)));
+                        break;
+                    }
+                }
+            }
+        }
+        selected.unwrap_or((semantic_id, None))
+    };
+
+    let revision = if let Some(revision) = existing_head {
+        revision
+    } else {
+        let control = CommandControl::new(
+            &format!("capture:{}", capture.harness_id),
+            &format!("consolidate capture {}", capture.capture_id),
+            &format!("capture-promote:{}", capture.capture_id),
+        );
+        let receipt = CanonicalEngine::new(store).publish(
+            knowledge_id.clone(),
+            desired_payload,
+            None,
+            control,
+        )?;
+        receipt
+            .head_revisions
+            .first()
+            .map(|envelope| envelope.revision_id.clone())
+            .ok_or_else(|| EngineError::InvalidState("publish returned no head revision".into()))?
+    };
+
     register_capture_evidence(store, capture, &knowledge_id, &revision)?;
     link_capture_relations(store, capture, &knowledge_id)?;
+    mark_capture_memory_kind(store, capture, &knowledge_id)?;
+    if capture.status == "pending" {
+        capture::mark_promoted(store, &capture.capture_id, &knowledge_id)?;
+    }
     Ok(knowledge_id)
+}
+
+fn head_revision(store: &Store, knowledge_id: &KnowledgeId) -> Result<Option<RevisionId>> {
+    let head = store
+        .connection()
+        .query_row(
+            "SELECT head_revision FROM knowledge_object WHERE knowledge_id=?1",
+            [knowledge_id.as_str()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    head.map(|value| RevisionId::from_value(value).map_err(EngineError::InvalidData))
+        .transpose()
+}
+
+fn current_payload(store: &Store, knowledge_id: &KnowledgeId) -> Result<Option<CanonicalPayload>> {
+    let payload: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT kr.payload_json FROM knowledge_object ko
+             JOIN knowledge_revision kr ON kr.revision_id=ko.head_revision
+             WHERE ko.knowledge_id=?1",
+            [knowledge_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    payload
+        .map(|value| serde_json::from_str(&value).map_err(EngineError::from))
+        .transpose()
+}
+
+/// Legacy ids omitted semantic fields, so both the object payload and every
+/// capture already mapped to it must agree before another observation can join.
+fn legacy_reuse_compatible(
+    store: &Store,
+    capture: &Capture,
+    subject: &str,
+    knowledge_id: &KnowledgeId,
+    desired_payload: &CanonicalPayload,
+) -> Result<bool> {
+    let actual_payload = current_payload(store, knowledge_id)?;
+    let legacy_staging_assertion = capture.source_ref.as_deref() == Some("staging")
+        && matches!(
+            actual_payload.as_ref(),
+            Some(CanonicalPayload::Assertion(payload))
+                if payload.form == AssertionForm::Claim
+                    && payload.claim_text.as_deref() == Some(capture.content.trim())
+        );
+    if actual_payload.as_ref() != Some(desired_payload) && !legacy_staging_assertion {
+        return Ok(false);
+    }
+    let mut statement = store.connection().prepare(
+        "SELECT kind,subject,content FROM canonical_capture
+         WHERE knowledge_id=?1 AND capture_id<>?2",
+    )?;
+    let rows = statement.query_map(params![knowledge_id.as_str(), capture.capture_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (other_kind, other_subject, other_content) = row?;
+        let other_subject = other_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| capture::derive_subject(&other_content));
+        if other_kind != capture.kind
+            || other_subject != subject
+            || other_content.trim() != capture.content.trim()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn mark_capture_memory_kind(
+    store: &Store,
+    capture: &Capture,
+    knowledge_id: &KnowledgeId,
+) -> Result<()> {
+    crate::memory_kind::ensure_table(store)?;
+    let expected = crate::memory_kind::MemoryKind::from_capture_kind(&capture.kind);
+    let existing: Option<(Option<String>, String)> = store
+        .connection()
+        .query_row(
+            "SELECT source_kind,memory_kind FROM canonical_memory_kind WHERE knowledge_id=?1",
+            [knowledge_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if existing.is_some_and(|(source_kind, memory_kind)| {
+        source_kind
+            .as_deref()
+            .is_some_and(|source| source != capture.kind.as_str())
+            || memory_kind != expected.as_str()
+    }) {
+        return Ok(());
+    }
+    crate::memory_kind::mark_kind(
+        store,
+        knowledge_id.as_str(),
+        expected,
+        Some(&capture.kind),
+        capture.session_id.as_deref(),
+        capture.confidence,
+    )
 }
 
 /// Record the capture as evidence for the promoted object.
@@ -460,8 +631,47 @@ pub fn merge_objects(
         "UPDATE knowledge_object SET state='merged', updated_at=?2 WHERE knowledge_id=?1",
         params![duplicate.as_str(), Utc::now().to_rfc3339()],
     )?;
+    crate::retrieval::advance_retrieval_generation(&transaction)?;
     transaction.commit()?;
     // A merge removes one object from every future lookup.
     crate::store::note_write();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{CaptureInput, CaptureKind};
+
+    #[test]
+    fn consolidate_reports_promoted_knowledge_ids_and_dry_run_reports_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let input = CaptureInput {
+            harness_id: "test-harness".into(),
+            session_id: None,
+            kind: CaptureKind::Preference,
+            content: "Promoted preference keeps exact knowledge id reporting".into(),
+            subject: Some("Promotion reporting".into()),
+            tags: vec![],
+            source_ref: None,
+            confidence: None,
+        };
+        capture::capture(&mut store, input.clone()).unwrap();
+        capture::capture(&mut store, input).unwrap();
+
+        let preview = consolidate(&mut store, true).unwrap();
+        assert!(preview.promoted_knowledge_ids.is_empty());
+        let report = consolidate(&mut store, false).unwrap();
+        assert_eq!(report.promoted, 1);
+        assert_eq!(report.promoted_knowledge_ids.len(), 1);
+        let promoted = capture::list_captures(&store, None, Some("promoted"), 10).unwrap();
+        assert_eq!(
+            report.promoted_knowledge_ids[0],
+            promoted[0].knowledge_id.clone().unwrap()
+        );
+        let legacy_json = serde_json::json!({"promoted":0,"expired":0,"skipped":0,"merged":0});
+        let decoded: ConsolidationReport = serde_json::from_value(legacy_json).unwrap();
+        assert!(decoded.promoted_knowledge_ids.is_empty());
+    }
 }

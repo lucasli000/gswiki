@@ -67,12 +67,14 @@ fn doc_for(path: &str) -> (&'static str, &'static str) {
         "/api/v1/legacy/status" => ("遗留导入状态", "system"),
         "/api/v1/session" => ("浏览器会话（登录/状态/登出）", "session"),
         "/api/v1/search" => ("混合检索（FTS+向量）", "search"),
+        "/api/v1/search/{operation_id}/exposed" => ("记录搜索切片曝光", "search"),
         "/api/v1/recall" => ("预算化召回（知识+记忆+技能）", "search"),
         "/api/v1/audit/{operation_id}" => ("检索审计清单", "search"),
         "/api/v1/scene/{operation_id}" => ("3D 场景 splat", "search"),
         "/api/v1/canonical/{knowledge_id}" => ("Canonical 对象读取", "search"),
         "/api/v1/evidence/{knowledge_id}" => ("证据原文", "search"),
         "/api/v1/documents" => ("文档列表", "documents"),
+        "/api/v1/documents/import" => ("导入文档", "documents"),
         "/api/v1/documents/search" => ("文档检索", "documents"),
         "/api/v1/documents/{document_id}" => ("文档读取", "documents"),
         "/api/v1/knowledge/{knowledge_id}/document" => ("对象的可读文档", "documents"),
@@ -87,7 +89,9 @@ fn doc_for(path: &str) -> (&'static str, &'static str) {
         "/api/v1/memory/capture" => ("捕获记忆（暂存→固化）", "memory"),
         "/api/v1/memory/captures" => ("暂存记忆列表", "memory"),
         "/api/v1/memory/consolidate" => ("固化暂存记忆", "memory"),
+        "/api/v1/memory/decay" => ("分 scope 召回衰减（默认预演）", "memory"),
         "/api/v1/memory/{knowledge_id}/review" => ("SM2 复习评分", "memory"),
+        "/api/v1/memory/{knowledge_id}/recall" => ("记忆召回退休/恢复", "memory"),
         "/api/v1/msp" => ("MSP 事件入口", "msp"),
         "/api/v1/msp/protocol" => ("MSP 协议声明", "msp"),
         "/api/v1/agent/context" => ("Agent 记忆上下文（多 Agent 协作）", "agent"),
@@ -163,7 +167,75 @@ fn request_schema(path: &str) -> Value {
     match path {
         "/api/v1/search" => serde_json::json!({
             "type": "object", "required": ["query"],
-            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 10}}
+            "properties": {
+                "query": {"type": "string"}, "limit": {"type": "integer", "default": 10},
+                "memory_scope": {
+                    "type": "object",
+                    "properties": {
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_id": {"type": "string"}
+                    },
+                    "required": ["scope_type", "scope_id"]
+                }
+            }
+        }),
+        "/api/v1/search/{operation_id}/exposed" => serde_json::json!({
+            "type": "object", "required": ["knowledge_ids"],
+            "properties": {
+                "knowledge_ids": {"type": "array", "items": {"type": "string"}},
+                "occurred_at": {"type": "string"}
+            }
+        }),
+        "/api/v1/memory/{knowledge_id}/review" => serde_json::json!({
+            "type": "object", "required": ["quality", "harness_id"],
+            "properties": {
+                "quality": {"type": "integer", "minimum": 0, "maximum": 5},
+                "harness_id": {"type": "string"},
+                "importance": {"type": "number"},
+                "event_id": {"type": "string"},
+                "occurred_at": {"type": "string"},
+                "memory_scope": {
+                    "type": "object",
+                    "properties": {
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_id": {"type": "string"}
+                    },
+                    "required": ["scope_type", "scope_id"]
+                }
+            }
+        }),
+        "/api/v1/memory/{knowledge_id}/recall" => serde_json::json!({
+            "type": "object", "required": ["action", "scope", "event_id"],
+            "properties": {
+                "action": {"type": "string", "enum": ["retire", "restore", "dormant", "resume"]},
+                "scope": {
+                    "type": "object",
+                    "properties": {
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_id": {"type": "string"}
+                    },
+                    "required": ["scope_type", "scope_id"]
+                },
+                "event_id": {"type": "string"},
+                "occurred_at": {"type": "string"}
+            }
+        }),
+        "/api/v1/memory/decay" => serde_json::json!({
+            "type": "object", "required": ["scope"],
+            "properties": {
+                "scope": {
+                    "type": "object",
+                    "properties": {
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_id": {"type": "string"}
+                    },
+                    "required": ["scope_type", "scope_id"]
+                },
+                "cooling_after_days": {"type": "integer", "minimum": 1},
+                "dormant_after_days": {"type": "integer"},
+                "max_batch": {"type": "integer", "minimum": 1, "default": 200},
+                "dry_run": {"type": "boolean", "default": true}
+            }
         }),
         "/api/v1/recall" => serde_json::json!({
             "type": "object", "required": ["query"],
@@ -181,7 +253,16 @@ fn request_schema(path: &str) -> Value {
                 "due_limit": {"type": "integer", "default": 2},
                 "allowlist": {"type": "array", "items": {"type": "string"}},
                 "exclude": {"type": "array", "items": {"type": "string"},
-                    "description": "本轮不再注入的 id（同会话最近注入项），排除后让位次优候选"}
+                    "description": "本轮不再注入的 id（同会话最近注入项），排除后让位次优候选"},
+                "memory_scope": {
+                    "type": "object",
+                    "properties": {
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_id": {"type": "string"}
+                    },
+                    "required": ["scope_type", "scope_id"]
+                },
+                "session_id": {"type": "string", "description": "session scope 必须与该 session_id 精确匹配"}
             }
         }),
         "/api/v1/agent/context" => serde_json::json!({
@@ -281,7 +362,7 @@ mod tests {
     #[test]
     fn spec_matches_router_source() {
         let routes = super::source_routes();
-        assert_eq!(routes.len(), 97, "route count drifted");
+        assert_eq!(routes.len(), 101, "route count drifted");
         let spec = super::spec();
         let paths = spec["paths"].as_object().unwrap();
         assert_eq!(paths.len(), routes.len());
@@ -317,6 +398,11 @@ mod tests {
             due_limit: Some(2),
             allowlist: Some(vec!["kno_a".into()]),
             exclude: Some(vec!["kno_b".into()]),
+            memory_scope: Some(gswiki_engine::memory_event::MemoryScope {
+                scope_type: gswiki_engine::memory_event::MemoryScopeType::Harness,
+                scope_id: "dsh".into(),
+            }),
+            session_id: Some("sess_sample".into()),
         }
     }
 

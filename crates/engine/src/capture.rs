@@ -144,52 +144,23 @@ pub fn capture(store: &mut Store, input: CaptureInput) -> Result<CaptureResult> 
     let kind = input.kind.as_str();
     let now = Utc::now().to_rfc3339();
 
-    let existing: Option<(String, i64, String)> = store
-        .connection()
-        .query_row(
-            "SELECT capture_id, corroborations, status FROM canonical_capture
-             WHERE harness_id = ?1 AND kind = ?2 AND normalized = ?3
-               AND status IN ('pending','promoted')
-             LIMIT 1",
-            params![input.harness_id, kind, normalized],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-
-    if let Some((capture_id, corroborations, status)) = existing {
-        let next = corroborations + 1;
-        store.connection().execute(
-            "UPDATE canonical_capture
-             SET corroborations = ?2, confidence = MAX(confidence, ?3), updated_at = ?4
-             WHERE capture_id = ?1",
-            params![capture_id, next, confidence, now],
-        )?;
-        return Ok(CaptureResult {
-            capture_id,
-            deduplicated: true,
-            corroborations: next,
-            status,
-        });
-    }
-
-    // subject 是晋升时对象的命名来源。留空就从内容派生——否则这条捕获会
-    // 永远停在暂存区（consolidate 对无 subject 的条目只能跳过），记忆闭环
-    // 静默断在最后一环。派生规则：首行、空白折叠、截 30 字。
-    let subject = input
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| derive_subject(content));
-
     let capture_id = format!("cap_{}", uuid::Uuid::new_v4().simple());
     let tags = input.tags.join(" ");
-    store.connection().execute(
+    let inserted_subject = resolve_subject(None, input.subject.as_deref(), content)?;
+    let transaction = store.connection_mut().transaction()?;
+    let inserted = transaction.execute(
         "INSERT INTO canonical_capture(
             capture_id,harness_id,session_id,kind,content,normalized,subject,tags,
             source_ref,confidence,status,corroborations,knowledge_id,created_at,updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',1,NULL,?11,?11)",
+         )
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',1,NULL,?11,?11
+         WHERE NOT EXISTS (
+             SELECT 1 FROM canonical_capture
+             WHERE harness_id=?2 AND kind=?4 AND (normalized=?6 OR normalized=?5)
+               AND status IN ('pending','promoted')
+         )
+         ON CONFLICT(harness_id,kind,normalized) WHERE status IN ('pending','promoted')
+         DO NOTHING",
         params![
             capture_id,
             input.harness_id,
@@ -197,19 +168,44 @@ pub fn capture(store: &mut Store, input: CaptureInput) -> Result<CaptureResult> 
             kind,
             content,
             normalized,
-            subject,
+            inserted_subject,
             tags,
             input.source_ref,
             confidence,
             now
         ],
     )?;
-    Ok(CaptureResult {
-        capture_id,
-        deduplicated: false,
-        corroborations: 1,
-        status: "pending".into(),
-    })
+    let existing = find_active_capture_on_connection(
+        &transaction,
+        &input.harness_id,
+        kind,
+        &normalized,
+        content,
+    )?
+    .ok_or_else(|| EngineError::InvalidState("capture upsert returned no row".into()))?;
+    let subject = resolve_subject(Some(&existing), input.subject.as_deref(), content)?;
+    let (corroborations, deduplicated) = if inserted == 0 {
+        let corroborations = transaction.query_row(
+            "UPDATE canonical_capture
+             SET corroborations=corroborations+1,confidence=MAX(confidence,?2),
+                 updated_at=?3,subject=?4
+             WHERE capture_id=?1
+             RETURNING corroborations",
+            params![existing.capture_id, confidence, now, subject],
+            |row| row.get(0),
+        )?;
+        (corroborations, true)
+    } else {
+        (existing.corroborations, false)
+    };
+    let result = CaptureResult {
+        capture_id: existing.capture_id,
+        deduplicated,
+        corroborations,
+        status: existing.status,
+    };
+    transaction.commit()?;
+    Ok(result)
 }
 
 /// List captures, newest first. Harnesses use this to review what they recorded.
@@ -229,32 +225,60 @@ pub fn list_captures(
          WHERE (?1 = '' OR harness_id = ?1) AND (?2 = '' OR status = ?2)
          ORDER BY created_at DESC LIMIT ?3",
     )?;
-    let rows = statement.query_map(params![harness, status, limit], |row| {
-        Ok(Capture {
-            capture_id: row.get(0)?,
-            harness_id: row.get(1)?,
-            session_id: row.get(2)?,
-            kind: row.get(3)?,
-            content: row.get(4)?,
-            subject: row.get(5)?,
-            tags: row
-                .get::<_, String>(6)?
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
-            source_ref: row.get(7)?,
-            confidence: row.get(8)?,
-            status: row.get(9)?,
-            corroborations: row.get(10)?,
-            knowledge_id: row.get(11)?,
-            created_at: row.get(12)?,
-            updated_at: row.get(13)?,
-        })
-    })?;
+    let rows = statement.query_map(params![harness, status, limit], capture_from_row)?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-fn normalize(content: &str) -> String {
+/// Find either the current normalized identity or the legacy staging identity.
+/// Legacy staging rows used trimmed content directly instead of normalized text.
+pub(crate) fn find_active_capture_on_connection(
+    connection: &rusqlite::Connection,
+    harness_id: &str,
+    kind: &str,
+    normalized: &str,
+    legacy_normalized: &str,
+) -> Result<Option<Capture>> {
+    connection
+        .query_row(
+            "SELECT capture_id,harness_id,session_id,kind,content,subject,tags,source_ref,
+                    confidence,status,corroborations,knowledge_id,created_at,updated_at
+             FROM canonical_capture
+             WHERE harness_id=?1 AND kind=?2
+               AND (normalized=?3 OR normalized=?4)
+               AND status IN ('pending','promoted')
+             ORDER BY CASE status WHEN 'promoted' THEN 0 ELSE 1 END,updated_at DESC
+             LIMIT 1",
+            params![harness_id, kind, normalized, legacy_normalized],
+            capture_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn capture_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Capture> {
+    Ok(Capture {
+        capture_id: row.get(0)?,
+        harness_id: row.get(1)?,
+        session_id: row.get(2)?,
+        kind: row.get(3)?,
+        content: row.get(4)?,
+        subject: row.get(5)?,
+        tags: row
+            .get::<_, String>(6)?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        source_ref: row.get(7)?,
+        confidence: row.get(8)?,
+        status: row.get(9)?,
+        corroborations: row.get(10)?,
+        knowledge_id: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+pub(crate) fn normalize(content: &str) -> String {
     content
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -263,10 +287,45 @@ fn normalize(content: &str) -> String {
 }
 
 /// 从内容派生对象名：取首行、折叠空白、按字符安全地截到 30 字。
-fn derive_subject(content: &str) -> String {
+pub(crate) fn derive_subject(content: &str) -> String {
     let first_line = content.lines().next().unwrap_or_default();
     let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(30).collect()
+}
+
+/// Resolve an explicit or derived subject without silently changing an existing
+/// observation's semantic identity.
+pub(crate) fn resolve_subject(
+    existing: Option<&Capture>,
+    requested_subject: Option<&str>,
+    content: &str,
+) -> Result<String> {
+    let requested = requested_subject
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let existing_subject = existing.and_then(|capture| {
+        capture
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let derived = derive_subject(&capture.content);
+                (!derived.is_empty()).then_some(derived)
+            })
+    });
+    if let Some(existing_subject) = existing_subject {
+        if requested.is_some_and(|requested| requested != existing_subject.as_str()) {
+            return Err(EngineError::InvalidData(
+                "capture subject conflicts with the existing observation".into(),
+            ));
+        }
+        return Ok(existing_subject);
+    }
+    Ok(requested
+        .map(str::to_owned)
+        .unwrap_or_else(|| derive_subject(content)))
 }
 
 /// Captures eligible for promotion: pending, corroborated enough, and recent
@@ -294,6 +353,19 @@ pub fn mark_promoted(store: &Store, capture_id: &str, knowledge_id: &KnowledgeId
         params![capture_id, knowledge_id.as_str(), now],
     )?;
     if changed == 0 {
+        let existing: Option<(String, Option<String>)> = store
+            .connection()
+            .query_row(
+                "SELECT status,knowledge_id FROM canonical_capture WHERE capture_id=?1",
+                [capture_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if existing.is_some_and(|(status, id)| {
+            status == "promoted" && id.as_deref() == Some(knowledge_id.as_str())
+        }) {
+            return Ok(());
+        }
         return Err(EngineError::NotFound(format!(
             "pending capture {capture_id}"
         )));
@@ -306,11 +378,37 @@ pub fn mark_promoted(store: &Store, capture_id: &str, knowledge_id: &KnowledgeId
 /// A single unrepeated observation is the weakest memory signal; keeping it
 /// forever inflates the queue and dilutes recall. Expired rows stay for audit.
 pub fn expire_stale(store: &Store, older_than_days: i64) -> Result<u64> {
-    let cutoff = (Utc::now() - chrono::Duration::days(older_than_days.max(1))).to_rfc3339();
+    let now = Utc::now();
+    let cutoff = (now - chrono::Duration::days(older_than_days.max(1))).to_rfc3339();
     let changed = store.connection().execute(
-        "UPDATE canonical_capture SET status='expired', updated_at=?2
-         WHERE status='pending' AND created_at < ?1",
-        params![cutoff, Utc::now().to_rfc3339()],
+        "UPDATE canonical_capture SET status='expired',updated_at=?2
+         WHERE status='pending' AND updated_at<?1
+           AND (
+             (
+               (subject IS NULL OR trim(subject,' '||char(9)||char(10)||char(13))='')
+               AND trim(
+                 CASE WHEN instr(content,char(10))>0
+                   THEN substr(content,1,instr(content,char(10))-1)
+                   ELSE content
+                 END,
+                 ' '||char(9)||char(10)||char(13)
+               )=''
+             )
+             OR (kind='preference' AND corroborations<?3)
+             OR (kind='decision' AND corroborations<?4)
+             OR (kind='gotcha' AND corroborations<?5)
+             OR (kind='fact' AND corroborations<?6)
+             OR (kind='reference' AND corroborations<?7)
+           )",
+        params![
+            cutoff,
+            now.to_rfc3339(),
+            i64::from(CaptureKind::Preference.promotion_threshold()),
+            i64::from(CaptureKind::Decision.promotion_threshold()),
+            i64::from(CaptureKind::Gotcha.promotion_threshold()),
+            i64::from(CaptureKind::Fact.promotion_threshold()),
+            i64::from(CaptureKind::Reference.promotion_threshold()),
+        ],
     )?;
     Ok(changed as u64)
 }

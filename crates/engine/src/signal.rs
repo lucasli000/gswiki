@@ -123,9 +123,15 @@ pub struct SignalReport {
 /// time and never depends on prior signal state.
 pub fn rebuild_signals(store: &mut Store) -> Result<SignalReport> {
     let transaction = store.connection_mut().transaction()?;
+    const EFFECTIVE_PROJECTION: &str = "SELECT json_array(
+            knowledge_id,revision_id,authority,confidence,relation_class,recorded_from,recorded_to
+         ) FROM canonical_signal ORDER BY knowledge_id";
+    let before = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
     transaction.execute("DELETE FROM canonical_signal", [])?;
 
-    // Authority and confidence come from the raw entity records when present.
+    // [修改内容→影响范围→验证方式] Legacy verification words are claims, not
+    // verification: assertion_assessment has no verdict and cannot promote them.
+    // The signal regression test fixes this conservative mapping.
     transaction.execute(
         "INSERT INTO canonical_signal(
             knowledge_id, revision_id, authority, confidence, relation_class,
@@ -134,11 +140,15 @@ pub fn rebuild_signals(store: &mut Store) -> Result<SignalReport> {
          SELECT
             l.knowledge_id,
             l.revision_id,
-            COALESCE(
-                json_extract(r.raw_json, '$.authority'),
-                CASE WHEN json_extract(r.raw_json, '$.confidence') IS NOT NULL
-                     THEN 'stated' ELSE 'unknown' END
-            ),
+            CASE
+                WHEN LOWER(TRIM(COALESCE(json_extract(r.raw_json, '$.authority'), '')))
+                     IN ('verified','confirmed') THEN 'stated'
+                ELSE COALESCE(
+                    json_extract(r.raw_json, '$.authority'),
+                    CASE WHEN json_extract(r.raw_json, '$.confidence') IS NOT NULL
+                         THEN 'stated' ELSE 'unknown' END
+                )
+            END,
             COALESCE(json_extract(r.raw_json, '$.confidence'), 0.5),
             'none',
             COALESCE(
@@ -273,7 +283,13 @@ pub fn rebuild_signals(store: &mut Store) -> Result<SignalReport> {
             structural_relations: structural as u64,
         }
     };
-    transaction.commit()?;
+    let after = crate::retrieval::projection_fingerprint(&transaction, EFFECTIVE_PROJECTION)?;
+    if before == after {
+        transaction.rollback()?;
+    } else {
+        crate::retrieval::advance_retrieval_generation(&transaction)?;
+        transaction.commit()?;
+    }
     Ok(report)
 }
 
@@ -486,5 +502,92 @@ mod tests {
             validity_at(&store, "kno_absent", now).unwrap(),
             Validity::Unknown
         );
+    }
+
+    #[test]
+    fn legacy_verification_words_are_stated_even_with_an_assessment_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let mut knowledge_ids = Vec::new();
+        for (index, legacy_authority) in ["verified", "confirmed"].into_iter().enumerate() {
+            let knowledge_id = gswiki_domain::KnowledgeId::new();
+            let revision = CanonicalEngine::new(&mut store)
+                .publish(
+                    knowledge_id.clone(),
+                    gswiki_domain::CanonicalPayload::Assertion(gswiki_domain::AssertionPayload {
+                        form: gswiki_domain::AssertionForm::Claim,
+                        claim_text: Some(format!("Synthetic legacy claim {index}")),
+                        relation: None,
+                        valid: gswiki_domain::ValidInterval::unknown(),
+                    }),
+                    None,
+                    CommandControl::new(
+                        "signal-test",
+                        "publish legacy-backed claim",
+                        &format!("legacy-authority-{index}"),
+                    ),
+                )
+                .unwrap()
+                .head_revisions[0]
+                .revision_id
+                .clone();
+            let external_id = format!("legacy-{index}");
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO legacy_records(
+                    importer,external_id,legacy_kind,raw_json,content_hash,
+                    normalization_status,updated_at
+                 ) VALUES ('signal-test',?1,'claim',?2,?3,'promoted',?4)",
+                    params![
+                        external_id,
+                        serde_json::json!({"authority": legacy_authority, "confidence": 0.95})
+                            .to_string(),
+                        format!("hash-{index}"),
+                        Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO canonical_legacy_link(
+                    importer,external_id,link_kind,knowledge_id,revision_id,
+                    source_content_hash,evidence_id,promoted_at
+                 ) VALUES ('signal-test',?1,'node',?2,?3,?4,?5,?6)",
+                    params![
+                        external_id,
+                        knowledge_id.as_str(),
+                        revision.as_str(),
+                        format!("hash-{index}"),
+                        format!("evi_legacy_{index}"),
+                        Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO assertion_assessment(
+                    assessment_id,assertion_revision,assessor,method,method_version,
+                    confidence,created_at
+                 ) VALUES (?1,?2,'human-reviewer','manual_review','v1',0.99,?3)",
+                    params![
+                        format!("assessment-{index}"),
+                        revision.as_str(),
+                        Utc::now().to_rfc3339()
+                    ],
+                )
+                .unwrap();
+            knowledge_ids.push(knowledge_id);
+        }
+
+        rebuild_signals(&mut store).unwrap();
+
+        for knowledge_id in knowledge_ids {
+            let signal = load_signal(&store, knowledge_id.as_str()).unwrap().unwrap();
+            assert_eq!(signal.authority, Authority::Stated.as_str());
+            assert_eq!(signal.confidence, 0.95);
+        }
     }
 }

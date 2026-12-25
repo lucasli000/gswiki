@@ -185,6 +185,9 @@ pub fn rebuild_document_projection(store: &mut Store) -> Result<ProjectionSummar
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [],
     )?;
+    // Reprojection can change retrieval excerpts even when canonical_commit is unchanged.
+    // Publish the new projection and its generation in the same commit.
+    crate::retrieval::advance_retrieval_generation(&transaction)?;
     transaction.commit()?;
     Ok(ProjectionSummary {
         documents: document_total,

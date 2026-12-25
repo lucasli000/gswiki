@@ -2,10 +2,23 @@
 
 import { state, element, previewText, toast, setLoading, shortId, download } from './state';
 import { api } from './api';
+import { governanceGate, fetchCurrentActor, renderChangesetPanel } from './governance-panel';
 import type { MiningContext, WorkshopProposal, WorkshopReview, OrganizationDiagnostics } from './types';
-import { runSearch } from './search';
+
+let workshopActor: string | null = null;
+let workshopActorRequested = false;
+
+function ensureWorkshopActor(): void {
+  if (workshopActorRequested) return;
+  workshopActorRequested = true;
+  void fetchCurrentActor(api).then((actor) => {
+    workshopActor = actor;
+    if (state.proposals.length > 0) renderProposals();
+  });
+}
 
 export async function loadWorkshop(generateContext = false) {
+  ensureWorkshopActor();
   const sequence = ++state.workshopSequence;
   const mineButton = element<HTMLButtonElement>('mine-button');
   const refreshButton = element<HTMLButtonElement>('refresh-workshop');
@@ -113,6 +126,7 @@ export function renderProposals() {
   state.proposals.forEach((proposal) => {
     const card = document.createElement('article');
     card.className = 'proposal-card';
+    card.dataset.proposalId = proposal.proposal_id;
     const top = document.createElement('div');
     top.className = 'proposal-top';
     const title = document.createElement('strong');
@@ -144,26 +158,29 @@ export function renderProposals() {
       errors.textContent = proposal.validation_errors.join('；');
       card.append(errors);
     }
-    if (proposal.status === 'proposed' || proposal.status === 'needs_evidence' || proposal.status === 'rejected') {
-      const actions = document.createElement('div');
-      actions.className = 'proposal-actions';
-      if (proposal.status === 'proposed') {
-        const apply = document.createElement('button');
-        apply.className = 'apply-proposal';
-        apply.textContent = proposal.kind === 'relation'
-          ? '确认发布关系'
-          : proposal.kind === 'summary' ? '确认发布摘要修订' : '确认执行清洗';
-        apply.addEventListener('click', () => void applyProposal(proposal.proposal_id));
-        actions.append(apply);
-      }
-      if (proposal.status !== 'rejected') {
-        const reject = document.createElement('button');
-        reject.textContent = '驳回';
-        reject.addEventListener('click', () => void rejectProposal(proposal.proposal_id));
-        actions.append(reject);
-      }
-      card.append(actions);
+    const actions = document.createElement('div');
+    actions.className = 'proposal-actions';
+    const applyGate = governanceGate(proposal, workshopActor);
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'apply-proposal';
+    apply.disabled = !applyGate.canPublish;
+    apply.textContent = proposal.kind === 'relation'
+      ? '确认发布关系'
+      : proposal.kind === 'summary' ? '确认发布摘要修订' : '确认执行清洗';
+    apply.addEventListener('click', () => void applyProposal(proposal.proposal_id));
+    const gateReason = document.createElement('p');
+    gateReason.className = 'gate-reason apply-gate-reason';
+    gateReason.textContent = applyGate.reason;
+    actions.append(apply, gateReason);
+    if (proposal.status === 'proposed' || proposal.status === 'needs_evidence') {
+      const reject = document.createElement('button');
+      reject.type = 'button';
+      reject.textContent = '驳回';
+      reject.addEventListener('click', () => void rejectProposal(proposal.proposal_id));
+      actions.append(reject);
     }
+    card.append(actions);
     container.append(card);
   });
 }
@@ -193,15 +210,33 @@ export function renderEvaluations() {
 }
 
 export async function applyProposal(proposalId: string) {
+  const proposal = state.proposals.find((item) => item.proposal_id === proposalId);
+  if (proposal && !governanceGate(proposal, workshopActor).canPublish) return;
   try {
-    await api(`/workshop/proposals/${encodeURIComponent(proposalId)}/apply`, {
+    const result = await api(`/workshop/proposals/${encodeURIComponent(proposalId)}/apply`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmed: true }),
     });
     toast('提案已应用并写入 Canonical 审计');
     await loadWorkshop(false);
-    if (state.query.trim()) await runSearch();
+    const selectedId = state.selectedId;
+    if (selectedId) {
+      window.dispatchEvent(new CustomEvent('gswiki:select-knowledge', { detail: { id: selectedId } }));
+    }
+    renderChangesetPanel(document, result, `提案 ${proposalId} 已应用（changeset）`);
   } catch (error) {
-    toast(error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    for (const card of Array.from(document.querySelectorAll<HTMLElement>('.proposal-card'))) {
+      if (card.dataset.proposalId !== proposalId) continue;
+      let alertBox = card.querySelector('.apply-error') as HTMLElement | null;
+      if (!alertBox) {
+        alertBox = document.createElement('p');
+        alertBox.className = 'apply-error proposal-errors';
+        alertBox.setAttribute('role', 'alert');
+        card.append(alertBox);
+      }
+      alertBox.textContent = `发布被服务端拒绝：${message}`;
+    }
+    toast(message);
   }
 }
 
@@ -237,4 +272,3 @@ export function exportSnapshot() {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   toast('检索、场景与证据快照已导出');
 }
-

@@ -18,7 +18,7 @@
  */
 
 import { appendFileSync, chmodSync, mkdirSync, readFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 
 const name = "dsh-gswiki-memory";
@@ -35,8 +35,10 @@ const DEFAULTS = {
     enabled: true,
     memoryLimit: 3,
     maxChars: 1200,
+    sessionMaxChars: 3600,
+    cooldownTurns: 1,
     maxQueryChars: 400,
-    minPromptChars: 2,
+    minPromptChars: 8,
     // 注入范围：
     //   "allowlist"（默认）— 只注入白名单里的记忆，避免把全图文档片段灌进 prompt；
     //   "corpus"           — 放开限制，注入整个语料的检索结果。
@@ -44,6 +46,7 @@ const DEFAULTS = {
     scope: "allowlist",
     allowlistFile: null,
     allowlist: null,
+    memoryScope: null,
   },
   review: {
     enabled: true,
@@ -69,6 +72,25 @@ function mergeConfig(raw = {}) {
   for (const section of ["inject", "review", "deposit", "signal"]) {
     config[section] = { ...DEFAULTS[section], ...(raw[section] ?? {}) };
   }
+  for (const key of ["sessionMaxChars", "cooldownTurns"]) {
+    const value = config.inject[key];
+    if (!Number.isInteger(value) || value < 0) config.inject[key] = DEFAULTS.inject[key];
+  }
+  config.inject.invalidMemoryScope = false;
+  const memoryScope = config.inject.memoryScope;
+  if (memoryScope != null) {
+    const valid =
+      typeof memoryScope === "object" &&
+      !Array.isArray(memoryScope) &&
+      typeof memoryScope.scope_type === "string" &&
+      memoryScope.scope_type.trim().length > 0 &&
+      typeof memoryScope.scope_id === "string";
+    // 只接受显式 { scope_type, scope_id }，绝不从 harness/agent/session 推导。
+    config.inject.memoryScope = valid
+      ? { scope_type: memoryScope.scope_type, scope_id: memoryScope.scope_id }
+      : null;
+    config.inject.invalidMemoryScope = !valid;
+  }
   if (!["shadow", "active", "off"].includes(config.mode)) config.mode = "shadow";
   return config;
 }
@@ -91,27 +113,37 @@ function log(config, record) {
   }
 }
 
-/** Collect the text of the latest user messages (the injection trigger). */
+/** Collect only the latest user message so an older topic cannot pollute this recall. */
 function textOf(messages) {
   if (!Array.isArray(messages)) return "";
-  const parts = [];
-  for (let index = messages.length - 1; index >= 0 && parts.length < 2; index -= 1) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (!message || typeof message !== "object") continue;
     const role = message.role ?? message.author;
     if (role !== "user") continue;
     const content = message.content;
     if (typeof content === "string") {
-      parts.unshift(content);
+      return content.trim().slice(0, 4000);
     } else if (Array.isArray(content)) {
       const text = content
         .filter((block) => block && block.type === "text" && typeof block.text === "string")
         .map((block) => block.text)
         .join("\n");
-      if (text) parts.unshift(text);
+      return text.trim().slice(0, 4000);
     }
+    return "";
   }
-  return parts.join("\n\n").trim().slice(0, 4000);
+  return "";
+}
+
+/** A standalone ASCII letter+digit identifier is explicit enough to retrieve directly. */
+function hasStandaloneIdentifier(prompt) {
+  const value = prompt.trim();
+  return (
+    /^[A-Za-z0-9]+$/.test(value) &&
+    /[A-Za-z]/.test(value) &&
+    /[0-9]/.test(value)
+  );
 }
 
 /** Subagent sessions should not receive deposit steering or their own signals.
@@ -222,13 +254,25 @@ function apply(ctx, rawConfig = {}) {
 
   const currentTurn = new Map();
   const lastPrompt = new Map();
-  // 会话级注入历史（FIFO，上限 = memoryLimit*3）：检索对重复 query 是无状态的，
-  // 不排重时同一批记忆会每轮重复注入。把最近注入的 id 作为 exclude 传回服务端，
-  // 让位给次优候选；窗口刻意小，避免长期排除把相关记忆饿死。
-  const recentInjected = new Map();
+  // [修改内容→影响范围→验证方式] 会话内按 active/shadow 分离 recent IDs、字符预算和冷却；
+  // 只影响 pre-step，session/disposed 与 agent/disposed 对称清理；由 bridge.test.mjs 验证。
+  // recent IDs 仍是 FIFO（上限 memoryLimit*3），避免长期排除把相关记忆饿死。
+  const injectionSessions = new Map();
   const recentKey = (agent) =>
     agent?.session?.header?.id ?? agent?.id ?? "global";
   const recentCap = Math.max(config.inject.memoryLimit * 3, 3);
+  const injectionStateOf = (agent) => {
+    const key = recentKey(agent);
+    let modes = injectionSessions.get(key);
+    if (!modes) {
+      modes = {
+        active: { recent: [], sessionChars: 0, lastInjectTurn: null },
+        shadow: { recent: [], sessionChars: 0, lastInjectTurn: null },
+      };
+      injectionSessions.set(key, modes);
+    }
+    return config.mode === "active" ? modes.active : modes.shadow;
+  };
   const stats = new Map();
   const statOf = (agent, turn) => {
     const key = `${agent?.id ?? "global"}:${turn}`;
@@ -251,8 +295,54 @@ function apply(ctx, rawConfig = {}) {
       const prompt = textOf(messages);
       if (prompt.length > 0) lastPrompt.set(agentId, prompt.slice(0, 400));
       if (!config.inject.enabled) return downstream;
-      if (prompt.length < config.inject.minPromptChars) return downstream;
+      if (config.inject.invalidMemoryScope) {
+        log(config, {
+          ev: "inject-blocked",
+          key: agentId,
+          turn,
+          mode: config.mode,
+          reason: "invalid_memory_scope",
+        });
+        return downstream;
+      }
+      if (prompt.length < config.inject.minPromptChars && !hasStandaloneIdentifier(prompt)) {
+        return downstream;
+      }
       const query = prompt.slice(0, config.inject.maxQueryChars);
+
+      const injectionState = injectionStateOf(agent);
+      const recent = injectionState.recent;
+      const excludeCount = recent.length;
+      const remaining = Math.max(config.inject.sessionMaxChars - injectionState.sessionChars, 0);
+      if (remaining === 0) {
+        log(config, {
+          ev: "inject-skip",
+          key: agentId,
+          turn,
+          reason: "budget_exhausted",
+          mode: config.mode,
+          excludeCount,
+          sessionChars: injectionState.sessionChars,
+          remaining,
+        });
+        return downstream;
+      }
+      if (
+        injectionState.lastInjectTurn !== null &&
+        turn - injectionState.lastInjectTurn <= config.inject.cooldownTurns
+      ) {
+        log(config, {
+          ev: "inject-skip",
+          key: agentId,
+          turn,
+          reason: "cooldown",
+          mode: config.mode,
+          excludeCount,
+          sessionChars: injectionState.sessionChars,
+          remaining,
+        });
+        return downstream;
+      }
 
       // Fail closed: an allowlist that could not be resolved must not silently widen
       // into a whole-corpus injection. Corpus scope is the explicit opt-out: it
@@ -269,18 +359,18 @@ function apply(ctx, rawConfig = {}) {
         return downstream;
       }
 
-      const recent = recentInjected.get(recentKey(agent)) ?? [];
       const result = await sendEvent(
         config,
         "context.request",
         {
           prompt: query,
-          max_chars: config.inject.maxChars,
+          max_chars: Math.min(config.inject.maxChars, remaining),
           memory_limit: config.inject.memoryLimit,
           due_limit: config.review.enabled ? config.review.maxDue : 0,
           // undefined 字段被 JSON.stringify 丢弃，服务端按 None 处理即全语料。
           allowlist: corpus ? undefined : [...allowlist.ids],
-          exclude: recent.length > 0 ? [...recent] : undefined,
+          exclude: excludeCount > 0 ? [...recent] : undefined,
+          memory_scope: config.inject.memoryScope ?? undefined,
         },
         { sessionId: agent?.session?.header?.id, agentId },
       ).catch(() => null);
@@ -290,24 +380,68 @@ function apply(ctx, rawConfig = {}) {
           ev: "inject-miss",
           key: agentId,
           turn,
+          mode: config.mode,
           queryChars: query.length,
           candidates: result?.hits?.length ?? 0,
+          excludeCount,
+          sessionChars: injectionState.sessionChars,
+          remaining,
         });
         return downstream;
       }
 
       const text = result.injection;
-      // 登记本轮注入的 id：shadow 模式也登记，切流后排重立即生效。
-      const hitIds = Array.isArray(result.hits)
-        ? result.hits
-            .map((hit) => hit?.knowledge_id)
-            .filter((id) => typeof id === "string" && id.length > 0)
-        : [];
-      if (hitIds.length > 0) {
-        const key = recentKey(agent);
-        const merged = [...recent, ...hitIds.filter((id) => !recent.includes(id))];
-        recentInjected.set(key, merged.slice(-recentCap));
+      const codePoints = [...text].length;
+      // 服务端可能违约超发：完整拒绝，绝不截断，也不消费任何注入状态。
+      if (codePoints > remaining) {
+        log(config, {
+          ev: "inject-skip",
+          key: agentId,
+          turn,
+          reason: "response_over_budget",
+          mode: config.mode,
+          excludeCount,
+          sessionChars: injectionState.sessionChars,
+          remaining,
+        });
+        return downstream;
       }
+      // 新服务只登记实际完整渲染的 ID；旧服务无该字段时才回退到 hits。
+      const hasRenderedIds = result.rendered_ids !== undefined;
+      const renderedIdsSource = hasRenderedIds ? "rendered_ids" : "legacy_hits";
+      const injectedIds = hasRenderedIds
+        ? Array.isArray(result.rendered_ids)
+          ? result.rendered_ids.filter((id) => typeof id === "string" && id.length > 0)
+          : []
+        : Array.isArray(result.hits)
+          ? result.hits
+              .map((hit) => hit?.knowledge_id)
+              .filter((id) => typeof id === "string" && id.length > 0)
+          : [];
+      const contentHash = createHash("sha256").update(text, "utf8").digest("hex");
+      const utf8Bytes = Buffer.byteLength(text, "utf8");
+      // active 先构造原有尾部追加，再登记真实消费；shadow 只推进独立模拟状态。
+      const activeDownstream =
+        config.mode === "active"
+          ? {
+              ...downstream,
+              messages: [
+                ...downstream.messages,
+                {
+                  id: randomUUID(),
+                  role: "user",
+                  content: [{ type: "text", text }],
+                  source: { kind: "gswiki-memory" },
+                },
+              ],
+            }
+          : downstream;
+      if (injectedIds.length > 0) {
+        const merged = [...recent, ...injectedIds.filter((id) => !recent.includes(id))];
+        injectionState.recent = merged.slice(-recentCap);
+      }
+      injectionState.sessionChars += codePoints;
+      injectionState.lastInjectTurn = turn;
       log(config, {
         ev: config.mode === "active" ? "inject" : "shadow",
         key: agentId,
@@ -316,20 +450,69 @@ function apply(ctx, rawConfig = {}) {
         hits: Array.isArray(result.hits) ? result.hits.length : 0,
         due: Array.isArray(result.due) ? result.due.length : 0,
         chars: text.length,
+        contentHash,
+        utf8Bytes,
+        codePoints,
+        excludeCount,
+        sessionChars: injectionState.sessionChars,
+        remaining: Math.max(config.inject.sessionMaxChars - injectionState.sessionChars, 0),
+        renderedIdsSource,
       });
       if (config.mode !== "active") return downstream;
-      return {
-        ...downstream,
-        messages: [
-          ...downstream.messages,
-          {
-            id: randomUUID(),
-            role: "user",
-            content: [{ type: "text", text }],
-            source: { kind: "gswiki-memory" },
-          },
-        ],
-      };
+      // 只在 active 文本真实追加进返回 messages 后登记曝光；legacy fallback 与空渲染不登记。
+      const authoritativeRenderedIds = hasRenderedIds ? injectedIds : [];
+      if (
+        authoritativeRenderedIds.length > 0 &&
+        typeof result.operation_id === "string" &&
+        result.operation_id.trim().length > 0 &&
+        typeof result.decision_id === "string" &&
+        result.decision_id.trim().length > 0
+      ) {
+        try {
+          const recorded = await sendEvent(
+            config,
+            "memory.access",
+            {
+              action: "exposed",
+              operation_id: result.operation_id,
+              decision_id: result.decision_id,
+              rank_state_epoch: result.rank_state_epoch,
+              memory_scope: config.inject.memoryScope ?? undefined,
+              knowledge_ids: authoritativeRenderedIds,
+              occurred_at: undefined,
+            },
+            { sessionId: agent?.session?.header?.id, agentId },
+          );
+          const inserted = recorded?.inserted;
+          const duplicate = recorded?.duplicate;
+          if (
+            !recorded ||
+            typeof recorded !== "object" ||
+            !Number.isInteger(inserted) ||
+            inserted < 0 ||
+            !Number.isInteger(duplicate) ||
+            duplicate < 0 ||
+            inserted + duplicate === 0
+          ) {
+            throw new Error("unexpected exposure response");
+          }
+          log(config, {
+            ev: "exposure-recorded",
+            mode: "active",
+            operationId: result.operation_id,
+            count: inserted + duplicate,
+          });
+        } catch (error) {
+          log(config, {
+            ev: "exposure-error",
+            mode: config.mode,
+            operationId: result.operation_id,
+            count: authoritativeRenderedIds.length,
+            errorName: typeof error?.name === "string" ? error.name : "Error",
+          });
+        }
+      }
+      return activeDownstream;
     } catch (error) {
       log(config, { ev: "pre-step-error", error: String(error).slice(0, 300) });
       return downstream;
@@ -448,7 +631,7 @@ function apply(ctx, rawConfig = {}) {
 
   ctx.on("session/disposed", (session) => {
     const sessionId = session?.agent?.session?.header?.id ?? session?.header?.id;
-    if (typeof sessionId === "string") recentInjected.delete(sessionId);
+    if (typeof sessionId === "string") injectionSessions.delete(sessionId);
     void settle(session?.agent ?? null, "session-disposed");
   });
 
@@ -458,7 +641,7 @@ function apply(ctx, rawConfig = {}) {
     currentTurn.delete(agentId);
     lastPrompt.delete(agentId);
     sessionSteers.delete(agentId);
-    recentInjected.delete(agentId);
+    injectionSessions.delete(agentId);
     for (const key of [...stats.keys()]) {
       if (key.startsWith(`${agentId}:`)) stats.delete(key);
     }
@@ -466,4 +649,4 @@ function apply(ctx, rawConfig = {}) {
 }
 
 export { apply, inject, name };
-export const __testing = { textOf, mergeConfig, isSubagent, describeError, loadAllowlist };
+export const __testing = { textOf, mergeConfig, isSubagent, describeError, loadAllowlist, hasStandaloneIdentifier };

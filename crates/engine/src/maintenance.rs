@@ -24,10 +24,10 @@ pub struct GcReport {
 
 /// Delete history older than `keep_days`, then remove artifact files nothing references.
 ///
-/// The database does the only authoritative reference recording (`audit_artifacts`), so
-/// the artifact sweep is: scan the sharded directory, delete a file whose id is not in
-/// that table. Files are content addressed, so concurrent readers that still hold a
-/// reference either finish before deletion or see a clear NotFound, never a torn file.
+/// Authoritative references are the surviving audit attachments plus every durable
+/// recall decision's fusion root. The same union drives dry-run and real sweeps.
+/// Files are content addressed, so readers either finish before deletion or see a
+/// clear NotFound, never a torn file.
 pub fn gc(store: &mut Store, keep_days: i64, dry_run: bool) -> Result<GcReport> {
     let keep_days = keep_days.clamp(1, 3650);
     let cutoff = (Utc::now() - Duration::days(keep_days)).to_rfc3339();
@@ -62,14 +62,14 @@ pub fn gc(store: &mut Store, keep_days: i64, dry_run: bool) -> Result<GcReport> 
     report.outbox_events_deleted = outbox_candidates;
 
     let referenced: HashSet<String> = if dry_run {
-        let mut statement = store
-            .connection()
-            .prepare("SELECT DISTINCT artifact_id FROM audit_artifacts")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<HashSet<_>, _>>()?
+        referenced_artifact_ids(store.connection())?
     } else {
         let transaction = store.connection_mut().transaction()?;
         for operation_id in &old_operations {
+            transaction.execute(
+                "DELETE FROM canonical_search_run WHERE operation_id = ?1",
+                [operation_id],
+            )?;
             transaction.execute(
                 "DELETE FROM audit_artifacts WHERE operation_id = ?1",
                 [operation_id],
@@ -86,11 +86,7 @@ pub fn gc(store: &mut Store, keep_days: i64, dry_run: bool) -> Result<GcReport> 
             [&cutoff],
         )?;
         transaction.commit()?;
-        let mut statement = store
-            .connection()
-            .prepare("SELECT DISTINCT artifact_id FROM audit_artifacts")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<HashSet<_>, _>>()?
+        referenced_artifact_ids(store.connection())?
     };
 
     let root = store.root().join("artifacts");
@@ -121,6 +117,17 @@ pub fn gc(store: &mut Store, keep_days: i64, dry_run: bool) -> Result<GcReport> 
         }
     }
     Ok(report)
+}
+
+fn referenced_artifact_ids(connection: &rusqlite::Connection) -> Result<HashSet<String>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT artifact_id FROM audit_artifacts
+         UNION
+         SELECT DISTINCT json_extract(fusion_root_json,'$.artifact_id')
+         FROM canonical_recall_decision",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
 }
 
 #[derive(Debug, Clone, Serialize)]

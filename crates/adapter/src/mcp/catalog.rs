@@ -117,6 +117,7 @@ pub(crate) fn successor(name: &str) -> Option<&'static str> {
         "fs_write"
         | "memory_review"
         | "memory_capture"
+        | "memory_access"
         | "memory_consolidate"
         | "memory_write"
         | "memory_batch_import"
@@ -216,9 +217,41 @@ pub(crate) fn legacy_tools() -> Value {
                     "query": {"type": "string", "minLength": 1},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
                     "snapshot": {"type": "string"},
-                    "cursor": {"type": "string"}
+                    "cursor": {"type": "string"},
+                    "memory_scope": {
+                        "type": "object",
+                        "properties": {
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_id": {"type": "string"}
+                        }
+                    }
                 },
                 "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_access",
+            "description": "Record render feedback (`exposed`, `opened` or `applied`) for a prior render operation. `opened` and `applied` also require non-empty `event_id` and `occurred_at` (enforced by the engine). `rank_state_epoch`, when provided, must be a non-negative integer. Requires write-proposal permission; returns inserted/duplicate/ignored_unrendered counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["exposed", "opened", "applied"]},
+                    "operation_id": {"type": "string", "minLength": 1},
+                    "decision_id": {"type": "string"},
+                    "rank_state_epoch": {"type": "integer", "minimum": 0},
+                    "memory_scope": {
+                        "type": "object",
+                        "properties": {
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_id": {"type": "string"}
+                        }
+                    },
+                    "knowledge_ids": {"type": "array", "items": {"type": "string"}},
+                    "event_id": {"type": "string"},
+                    "occurred_at": {"type": "string"}
+                },
+                "required": ["action", "operation_id"],
                 "additionalProperties": false
             }
         },
@@ -279,7 +312,10 @@ pub(crate) fn legacy_tools() -> Value {
                     "id": {"type": "string", "description": "palace-compatible alias for knowledge_id"},
                     "quality": {"type": "integer", "minimum": 0, "maximum": 5},
                     "harness_id": {"type": "string"},
-                    "importance": {"type": "number", "minimum": 0, "maximum": 1}
+                    "importance": {"type": "number", "minimum": 0, "maximum": 1},
+                    "event_id": {"type": "string"},
+                    "occurred_at": {"type": "string"},
+                    "memory_scope": {"type": "object"}
                 },
                 "required": ["knowledge_id", "quality"],
                 "additionalProperties": false
@@ -368,7 +404,14 @@ pub(crate) fn legacy_tools() -> Value {
                 "properties": {
                     "query": {"type": "string", "minLength": 1},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
-                    "type": {"type": "string", "enum": ["concept", "topic", "assertion"]}
+                    "type": {"type": "string", "enum": ["concept", "topic", "assertion"]},
+                    "memory_scope": {
+                        "type": "object",
+                        "properties": {
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_id": {"type": "string"}
+                        }
+                    }
                 },
                 "required": ["query"],
                 "additionalProperties": false

@@ -47,13 +47,19 @@ if [[ ! -d web/node_modules ]]; then
   ( cd web && npm ci --no-audit --no-fund )
 fi
 run "web build" bash -c 'cd web && npm run build'
+run "web unit + DOM tests" bash -c 'cd web && npm test'
 
 step "mcp adapter tests"
 run "adapter tests" bash -c 'cd plugin/gswiki-mcp-adapter && npm test'
 
-step "dsh plugin host smoke"
+step "dsh plugin host + client smoke"
 cargo build -q -p gswiki
+# plugin/dsh-gswiki/web is a gitignored release bundle; keep smoke tests on the
+# web/dist just built above so a clean checkout exercises the current assets.
+mkdir -p plugin/dsh-gswiki/web
+cp -R web/dist/. plugin/dsh-gswiki/web/
 run "host smoke" node plugin/dsh-gswiki/test/host-smoke.mjs >/dev/null
+run "client smoke" node plugin/dsh-gswiki/test/client-smoke.mjs >/dev/null
 
 step "dsh memory bridge tests"
 # The bridge is the memory injection path: a regression here silently stops every

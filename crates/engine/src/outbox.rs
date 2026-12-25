@@ -3,12 +3,24 @@
 
 use crate::{EngineError, Result, Store};
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 
 #[derive(Debug)]
 pub struct OutboxWorker<'a> {
     store: &'a Store,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventApplication {
+    Applied,
+    Skipped,
+}
+
+#[derive(Debug)]
+struct EventFailure {
+    error: EngineError,
+    index_applied: bool,
 }
 
 /// Maximum delivery attempts before an event is parked as dead instead of retried
@@ -65,18 +77,19 @@ impl<'a> OutboxWorker<'a> {
         };
         let now = Utc::now();
         for (event_id, event_kind, payload_json) in self.pending_events(limit)? {
-            match self.process_event(&event_kind, &payload_json) {
-                Ok(()) => {
-                    self.mark_processed(&event_id)?;
-                    stats.processed += 1;
-                }
-                Err(error) => {
+            // [修改内容→影响范围→验证方式]
+            // 每个事件把索引、processed、watermark 与必要的 G 放在同一事务；
+            // 故障仅独立记录 retry/dead 与必要的阻塞 watermark；trigger 验收索引回滚。
+            match self.apply_pending_event(&event_id, &event_kind, &payload_json) {
+                Ok(EventApplication::Applied) => stats.processed += 1,
+                Ok(EventApplication::Skipped) => {}
+                Err(failure) => {
                     stats.failed += 1;
-                    self.record_failure(&event_id, &error, now)?;
+                    self.record_failure(&event_id, &failure.error, now, !failure.index_applied)?;
                 }
             }
         }
-        stats.watermark = self.advance_watermark()?;
+        stats.watermark = self.watermark()?;
         stats.pending = self.count("processed_at IS NULL AND dead_at IS NULL")?;
         stats.dead = self.count("dead_at IS NOT NULL")?;
         Ok(stats)
@@ -112,14 +125,22 @@ impl<'a> OutboxWorker<'a> {
     /// already incorporated. Draining a six-figure import backlog event by event is pure
     /// waste (and previously made the first search after seeding take minutes).
     pub fn mark_all_applied(&self) -> Result<()> {
+        let transaction = self.store.connection().unchecked_transaction()?;
+        Self::mark_all_applied_on_connection(&transaction)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Join the caller's full-rebuild transaction. There must be no committed index
+    /// window in which these events are still pending or G still names the old index.
+    pub(crate) fn mark_all_applied_on_connection(connection: &Connection) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
-        self.store.connection().execute(
+        connection.execute(
             "UPDATE outbox SET processed_at=?1
              WHERE processed_at IS NULL AND dead_at IS NULL",
             [now],
         )?;
-        self.advance_watermark()?;
-        Ok(())
+        Self::advance_watermark_on_connection(connection)
     }
 
     /// The canonical commit the derived state reflects.
@@ -163,14 +184,62 @@ impl<'a> OutboxWorker<'a> {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    fn process_event(&self, event_kind: &str, payload_json: &str) -> Result<()> {
+    /// Claim and apply one event under the write lock. Pending reads race with other
+    /// workers, so the lock is taken before rechecking delivery state and doing any index work.
+    fn apply_pending_event(
+        &self,
+        event_id: &str,
+        event_kind: &str,
+        payload_json: &str,
+    ) -> std::result::Result<EventApplication, EventFailure> {
+        let mut index_applied = false;
+        let outcome: Result<EventApplication> = (|| {
+            let transaction = Transaction::new_unchecked(
+                self.store.connection(),
+                TransactionBehavior::Immediate,
+            )?;
+            let claimable: bool = transaction.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM outbox
+                     WHERE event_id=?1 AND processed_at IS NULL AND dead_at IS NULL
+                       AND (next_retry_at IS NULL OR next_retry_at <= ?2)
+                 )",
+                params![event_id, Utc::now().to_rfc3339()],
+                |row| row.get(0),
+            )?;
+            if !claimable {
+                transaction.commit()?;
+                return Ok(EventApplication::Skipped);
+            }
+            index_applied = Self::process_event(&transaction, event_kind, payload_json)?;
+            Self::mark_processed(&transaction, event_id)?;
+            Self::advance_watermark_on_connection(&transaction)?;
+            if index_applied {
+                crate::retrieval::advance_retrieval_generation(&transaction)?;
+            }
+            transaction.commit()?;
+            Ok(EventApplication::Applied)
+        })();
+        outcome.map_err(|error| EventFailure {
+            error,
+            index_applied,
+        })
+    }
+
+    fn process_event(
+        connection: &Connection,
+        event_kind: &str,
+        payload_json: &str,
+    ) -> Result<bool> {
         let payload: Value = serde_json::from_str(payload_json)?;
         match event_kind {
-            "canonical.publish" => self.index_publish(&payload),
-            "canonical.merge" => self.index_merge(&payload),
-            "canonical.split_prepare" | "canonical.split_finalize" => self.index_split(&payload),
-            "canonical.prune" => self.index_prune(&payload),
-            "canonical.topic_parent" | "canonical.topic_member" => Ok(()), // search unaffected
+            "canonical.publish" => Self::index_publish(connection, &payload),
+            "canonical.merge" => Self::index_merge(connection, &payload),
+            "canonical.split_prepare" | "canonical.split_finalize" => {
+                Self::index_split(connection, &payload)
+            }
+            "canonical.prune" => Self::index_prune(connection, &payload),
+            "canonical.topic_parent" | "canonical.topic_member" => Ok(false), // search unaffected
             // Unknown kinds are an error, not a silent success: a new event type that the
             // worker cannot apply must surface as a retry/dead letter, not as a lost update.
             other => Err(EngineError::InvalidData(format!(
@@ -185,6 +254,7 @@ impl<'a> OutboxWorker<'a> {
         event_id: &str,
         error: &EngineError,
         now: chrono::DateTime<Utc>,
+        advance_watermark: bool,
     ) -> Result<()> {
         let message = error.to_string();
         let message = if message.chars().count() > 500 {
@@ -192,13 +262,33 @@ impl<'a> OutboxWorker<'a> {
         } else {
             message
         };
-        self.store.connection().execute(
+        let transaction =
+            Transaction::new_unchecked(self.store.connection(), TransactionBehavior::Immediate)?;
+        let recorded = Self::record_failure_on_connection(&transaction, event_id, &message, now)?;
+        if recorded && advance_watermark {
+            // Failure bookkeeping and both metadata writes share one short transaction.
+            Self::advance_watermark_on_connection(&transaction)?;
+        }
+        transaction.commit()?;
+        if recorded {
+            eprintln!("outbox event {event_id} failed (attempt recorded): {error}");
+        }
+        Ok(())
+    }
+
+    fn record_failure_on_connection(
+        connection: &Connection,
+        event_id: &str,
+        message: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<bool> {
+        let changed = connection.execute(
             "UPDATE outbox
              SET attempts = attempts + 1,
                  last_error = ?2,
                  next_retry_at = ?3,
                  dead_at = CASE WHEN attempts + 1 >= ?4 THEN ?3 ELSE dead_at END
-             WHERE event_id = ?1",
+             WHERE event_id = ?1 AND processed_at IS NULL",
             params![
                 event_id,
                 message,
@@ -206,8 +296,7 @@ impl<'a> OutboxWorker<'a> {
                 MAX_ATTEMPTS
             ],
         )?;
-        eprintln!("outbox event {event_id} failed (attempt recorded): {error}");
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Advance the projection watermark to the highest commit that is fully applied.
@@ -215,12 +304,10 @@ impl<'a> OutboxWorker<'a> {
     /// If any event for a commit is still pending or dead, the watermark stays just below
     /// it: readers can then say "stale by N commits" instead of serving unknown-age data
     /// as if it were current.
-    fn advance_watermark(&self) -> Result<u64> {
+    pub(crate) fn advance_watermark_on_connection(connection: &Connection) -> Result<u64> {
         // Two partial-index scans beat one full table scan with json_extract; the
         // unapplied backlog can be six figures on an imported database.
-        let pending_min: Option<i64> = self
-            .store
-            .connection()
+        let pending_min: Option<i64> = connection
             .query_row(
                 "SELECT MIN(commit_seq) FROM outbox
                  WHERE processed_at IS NULL AND dead_at IS NULL AND commit_seq IS NOT NULL",
@@ -229,9 +316,7 @@ impl<'a> OutboxWorker<'a> {
             )
             .optional()?
             .flatten();
-        let dead_min: Option<i64> = self
-            .store
-            .connection()
+        let dead_min: Option<i64> = connection
             .query_row(
                 "SELECT MIN(commit_seq) FROM outbox
                  WHERE dead_at IS NOT NULL AND commit_seq IS NOT NULL",
@@ -244,7 +329,7 @@ impl<'a> OutboxWorker<'a> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (value, None) | (None, value) => value,
         };
-        let canonical: i64 = self.store.connection().query_row(
+        let canonical: i64 = connection.query_row(
             "SELECT COALESCE(MAX(commit_seq),0) FROM canonical_commit",
             [],
             |row| row.get(0),
@@ -254,7 +339,7 @@ impl<'a> OutboxWorker<'a> {
             None => canonical.max(0),
         };
         let now = Utc::now().to_rfc3339();
-        self.store.connection().execute(
+        connection.execute(
             "INSERT INTO projection_state(projection,derived_from_commit,computed_at)
              VALUES ('search_index',?1,?2)
              ON CONFLICT(projection) DO UPDATE SET
@@ -262,7 +347,7 @@ impl<'a> OutboxWorker<'a> {
                 computed_at=excluded.computed_at",
             params![watermark, now],
         )?;
-        self.store.connection().execute(
+        connection.execute(
             "INSERT INTO canonical_search_meta(key,value) VALUES ('index_commit',?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [watermark.to_string()],
@@ -270,84 +355,92 @@ impl<'a> OutboxWorker<'a> {
         Ok(watermark.max(0) as u64)
     }
 
-    fn index_publish(&self, payload: &Value) -> Result<()> {
+    fn index_publish(connection: &Connection, payload: &Value) -> Result<bool> {
         let affected = payload["affected_objects"]
             .as_array()
             .ok_or_else(|| EngineError::InvalidData("missing affected_objects".into()))?;
         let commit_seq = payload["commit_seq"].as_i64().unwrap_or(0);
+        let mut changed = false;
         for id_value in affected {
             let knowledge_id = id_value
                 .as_str()
                 .ok_or_else(|| EngineError::InvalidData("invalid affected id".into()))?;
             // Derivation lives in the search module so the incremental path and the full
             // rebuild cannot disagree about title or summary.
-            crate::search::index_object(self.store, knowledge_id, commit_seq)?;
+            crate::search::index_object(connection, knowledge_id, commit_seq)?;
+            changed = true;
         }
-        Ok(())
+        Ok(changed)
     }
 
-    fn index_merge(&self, payload: &Value) -> Result<()> {
+    fn index_merge(connection: &Connection, payload: &Value) -> Result<bool> {
         let merged_id = payload["affected_objects"]
             .as_array()
             .and_then(|a| a.get(1))
             .and_then(|v| v.as_str())
             .ok_or_else(|| EngineError::InvalidData("missing merged id".into()))?;
         // Remove merged object from search index
-        self.store.connection().execute(
+        let mut changed = connection.execute(
             "DELETE FROM canonical_search_document WHERE knowledge_id = ?1",
             [merged_id],
         )?;
-        self.store.connection().execute(
+        changed += connection.execute(
             "DELETE FROM canonical_search_fts WHERE knowledge_id = ?1",
             [merged_id],
         )?;
-        self.store.connection().execute(
+        changed += connection.execute(
             "DELETE FROM canonical_search_vector WHERE knowledge_id = ?1",
             [merged_id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    fn index_split(&self, payload: &Value) -> Result<()> {
+    fn index_split(connection: &Connection, payload: &Value) -> Result<bool> {
         let original_id = payload["affected_objects"]
             .as_array()
             .and_then(|a| a.first())
             .and_then(|v| v.as_str())
             .ok_or_else(|| EngineError::InvalidData("missing original id".into()))?;
         // On split, the original is no longer active; children are indexed via their own publish events
-        self.store.connection().execute(
+        let mut changed = connection.execute(
             "DELETE FROM canonical_search_document WHERE knowledge_id = ?1",
             [original_id],
         )?;
-        self.store.connection().execute(
+        changed += connection.execute(
             "DELETE FROM canonical_search_fts WHERE knowledge_id = ?1",
             [original_id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    fn index_prune(&self, payload: &Value) -> Result<()> {
+    fn index_prune(connection: &Connection, payload: &Value) -> Result<bool> {
         let knowledge_id = payload["affected_objects"]
             .as_array()
             .and_then(|a| a.first())
             .and_then(|v| v.as_str())
             .ok_or_else(|| EngineError::InvalidData("missing knowledge_id".into()))?;
-        self.store.connection().execute(
+        let mut changed = connection.execute(
             "DELETE FROM canonical_search_document WHERE knowledge_id = ?1",
             [knowledge_id],
         )?;
-        self.store.connection().execute(
+        changed += connection.execute(
             "DELETE FROM canonical_search_fts WHERE knowledge_id = ?1",
             [knowledge_id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    fn mark_processed(&self, event_id: &str) -> Result<()> {
-        self.store.connection().execute(
-            "UPDATE outbox SET processed_at = ?2 WHERE event_id = ?1",
+    fn mark_processed(connection: &Connection, event_id: &str) -> Result<()> {
+        let changed = connection.execute(
+            "UPDATE outbox SET processed_at = ?2
+             WHERE event_id = ?1 AND processed_at IS NULL AND dead_at IS NULL",
             params![event_id, Utc::now().to_rfc3339()],
         )?;
+        if changed != 1 {
+            return Err(EngineError::InvalidState(format!(
+                "outbox event {event_id} was claimed by another worker"
+            )));
+        }
         Ok(())
     }
 }
@@ -443,6 +536,57 @@ mod tests {
     }
 
     #[test]
+    fn second_worker_skips_event_claimed_between_pending_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut first_store = Store::open(directory.path()).unwrap();
+        let second_store = Store::open(directory.path()).unwrap();
+        let knowledge_id = publish_fixture(&mut first_store, "Claim Once", "claim-once");
+        let before = crate::retrieval::retrieval_generation(first_store.connection()).unwrap();
+        let first_worker = OutboxWorker::new(&first_store);
+        let second_worker = OutboxWorker::new(&second_store);
+        let first_pending = first_worker.pending_events(1).unwrap()[0].clone();
+        let second_pending = second_worker.pending_events(1).unwrap()[0].clone();
+        assert_eq!(first_pending, second_pending);
+        first_store
+            .connection()
+            .execute_batch(
+                "CREATE TABLE outbox_test_index_writes(count INTEGER NOT NULL);
+                 INSERT INTO outbox_test_index_writes VALUES(0);
+                 CREATE TRIGGER outbox_test_index_write
+                 AFTER INSERT ON canonical_search_document
+                 BEGIN UPDATE outbox_test_index_writes SET count=count+1; END;",
+            )
+            .unwrap();
+
+        for (worker, expected) in [
+            (&first_worker, EventApplication::Applied),
+            (&second_worker, EventApplication::Skipped),
+        ] {
+            let event = first_pending.clone();
+            assert_eq!(
+                worker
+                    .apply_pending_event(&event.0, &event.1, &event.2)
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let after = crate::retrieval::retrieval_generation(second_store.connection()).unwrap();
+        assert_eq!(after, before + 1);
+        let (documents, processed, index_writes): (i64, i64, i64) = second_store
+            .connection()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM canonical_search_document WHERE knowledge_id=?1),
+                        (SELECT COUNT(*) FROM outbox WHERE processed_at IS NOT NULL),
+                        (SELECT count FROM outbox_test_index_writes)",
+                [knowledge_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((documents, processed, index_writes), (1, 1, 1));
+    }
+
+    #[test]
     fn merge_removes_document_fts_and_vector_projections() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(directory.path()).unwrap();
@@ -468,11 +612,13 @@ mod tests {
             )
             .unwrap();
 
-        worker
-            .index_merge(&serde_json::json!({
+        OutboxWorker::index_merge(
+            store.connection(),
+            &serde_json::json!({
                 "affected_objects": [survivor.as_str(), merged.as_str()]
-            }))
-            .unwrap();
+            }),
+        )
+        .unwrap();
 
         for table in [
             "canonical_search_document",

@@ -3,6 +3,7 @@
 
 import { api } from './api';
 import { loadRenderer, type RendererHandle } from './lazy-renderer';
+import { switchLeftTab, type WorkbenchTab } from './workbench-layout';
 import type { SceneData } from './splat-renderer';
 import type { DocumentDetail, KnowledgeItem, SearchOutcome, CanonicalDetail, EvidenceChain, WorkshopProposal, OrganizationDiagnostics, PairHint, ModelEvaluation, DocumentSummary } from './types';
 
@@ -57,6 +58,10 @@ export const state = {
   documentQuery: '',
   activeDocument: null as DocumentDetail | null,
   documentSequence: 0,
+  memoryScope: null as { scope_type: string; scope_id: string } | null,
+  leftTab: 'search' as 'search' | 'review' | 'governance' | 'jobs' | 'harness',
+  reviewDrafts: {} as Record<string, string>,
+  listView: false,
 };
 
 let toastTimer = 0;
@@ -76,12 +81,12 @@ export const rendererRef = { get current() { return renderer; } };
 export function setLoading(loading: boolean) {
   element('loading').classList.toggle('hidden', !loading);
   element<HTMLButtonElement>('search-submit').disabled = loading;
-  element('search-status').textContent = loading ? '正在生成全候选与固定快照…' : '本地 Canonical Graph · 只读检索';
+  if (loading) element('search-status').textContent = '正在检索当前范围…';
 }
 
+// 浮窗工作台：阅读只覆盖中央区域，浮窗抽屉只开关自身，互不清空选中状态。
 export function showReader() {
-  ['results', 'inspector', 'audit', 'help', 'workshop'].forEach((drawer) =>
-    element(`${drawer}-drawer`).classList.add('hidden'));
+  element('center-document-view').classList.remove('hidden');
   element('reader-stage').classList.remove('hidden');
   document.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((button) => {
     button.classList.toggle('active', button.dataset.nav === 'reader');
@@ -91,30 +96,82 @@ export function showReader() {
 
 export function hideReader() {
   element('reader-stage').classList.add('hidden');
+  element('center-document-view').classList.add('hidden');
   document.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((button) => {
     button.classList.toggle('active', button.dataset.nav === 'universe');
   });
 }
 
-export function showDrawer(name: 'results' | 'inspector' | 'audit' | 'help' | 'workshop' | 'settings' | null) {
-  if (!element('reader-stage').classList.contains('hidden')) hideReader();
-  const rightDrawer = name === 'inspector' || name === 'audit' || name === 'help' || name === 'workshop' || name === 'settings' ? name : null;
-  ['inspector', 'audit', 'help', 'workshop', 'settings'].forEach((drawer) => {
-    element(`${drawer}-drawer`).classList.toggle('hidden', drawer !== rightDrawer);
-  });
-  if (name === 'results') element('results-drawer').classList.remove('hidden');
-  if (name === null) {
-    ['results', 'inspector', 'audit', 'help', 'workshop', 'settings'].forEach((drawer) => element(`${drawer}-drawer`).classList.add('hidden'));
+// 浮窗布局：知识宇宙铺满中央，工作台与详情是可独立开关的浮窗；关闭只隐藏窗口，不清状态。
+const OVERLAY_DRAWERS = ['audit', 'help', 'workshop', 'settings'] as const;
+
+function compactScreen(doc: Document): boolean {
+  try {
+    const view = doc.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    return Boolean(view?.matchMedia?.('(max-width: 900px)').matches);
+  } catch {
+    return false;
   }
-  document.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((button) => {
-    button.classList.toggle('active', button.dataset.nav === (name ?? 'universe') || (name === 'inspector' && button.dataset.nav === 'results'));
+}
+
+function markActiveNav(doc: Document, active: string): void {
+  doc.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.nav === active);
   });
 }
 
-export function closeDrawer(name: string) {
-  element(`${name}-drawer`).classList.add('hidden');
-  const anyVisible = ['results', 'inspector', 'audit', 'help', 'workshop', 'settings'].some((drawer) => !element(`${drawer}-drawer`).classList.contains('hidden'));
-  if (!anyVisible) showDrawer(null);
+export function showLeftPanel(tab: WorkbenchTab, doc: Document = document): void {
+  doc.getElementById('workbench-left')?.classList.remove('hidden');
+  doc.body.classList.add('left-drawer-open');
+  switchLeftTab(state, tab, doc);
+  OVERLAY_DRAWERS.forEach((drawer) => doc.getElementById(`${drawer}-drawer`)?.classList.add('hidden'));
+  markActiveNav(doc, tab === 'search' ? 'results' : tab === 'governance' ? 'workshop' : tab);
+}
+
+export function showDrawer(
+  name: 'results' | 'inspector' | 'audit' | 'help' | 'workshop' | 'settings' | null,
+  doc: Document = document,
+): void {
+  if (name === null) {
+    doc.getElementById('workbench-left')?.classList.add('hidden');
+    doc.getElementById('inspector-drawer')?.classList.add('hidden');
+    doc.body.classList.remove('left-drawer-open', 'right-drawer-open');
+    OVERLAY_DRAWERS.forEach((drawer) => doc.getElementById(`${drawer}-drawer`)?.classList.add('hidden'));
+    markActiveNav(doc, 'universe');
+    return;
+  }
+  if (name === 'results') {
+    showLeftPanel('search', doc);
+    return;
+  }
+  if (name === 'inspector') {
+    doc.getElementById('inspector-drawer')?.classList.remove('hidden');
+    doc.body.classList.add('right-drawer-open');
+    if (compactScreen(doc)) {
+      // 小屏同时只展示一个浮窗，避免左右互相覆盖。
+      doc.getElementById('workbench-left')?.classList.add('hidden');
+      doc.body.classList.remove('left-drawer-open');
+    }
+    OVERLAY_DRAWERS.forEach((drawer) => doc.getElementById(`${drawer}-drawer`)?.classList.add('hidden'));
+    markActiveNav(doc, 'results');
+    return;
+  }
+  OVERLAY_DRAWERS.forEach((drawer) => {
+    doc.getElementById(`${drawer}-drawer`)?.classList.toggle('hidden', name !== drawer);
+  });
+  markActiveNav(doc, name);
+}
+
+export function closeDrawer(name: string, doc: Document = document): void {
+  const targetId =
+    name === 'workbench-left' || name === 'results'
+      ? 'workbench-left'
+      : name === 'inspector'
+        ? 'inspector-drawer'
+        : `${name}-drawer`;
+  doc.getElementById(targetId)?.classList.add('hidden');
+  if (targetId === 'workbench-left') doc.body.classList.remove('left-drawer-open');
+  if (targetId === 'inspector-drawer') doc.body.classList.remove('right-drawer-open');
 }
 
 /// Strip markdown syntax down to readable text for compact surfaces.

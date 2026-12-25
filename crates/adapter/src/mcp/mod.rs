@@ -29,7 +29,7 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// Which tool surface a connection advertises.
 ///
 /// `Core` is the six-verb surface — read, list, write, search, exec, state — that a
-/// harness can learn once. `Full` adds the 42 specialised tools with a deprecation
+/// harness can learn once. `Full` adds the 43 specialised tools with a deprecation
 /// prefix so existing callers keep working for one release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpSurface {

@@ -5,6 +5,9 @@ window.__ModuleLoader__.load({
     var exports = module.exports;
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
+    const name = "dsh-gswiki";
+    const inject = [];
+
     const SVG_ICON = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/><path d="M2 12h20"/></svg>`;
 
     function mountRailButton() {
@@ -36,20 +39,40 @@ window.__ModuleLoader__.load({
       nav.appendChild(link);
     }
 
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", mountRailButton);
-    } else {
-      mountRailButton();
-    }
-    const observer = new MutationObserver(mountRailButton);
-    if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true });
-    } else {
-      document.addEventListener("DOMContentLoaded", () => {
-        observer.observe(document.body, { childList: true, subtree: true });
-      });
+    // [修改内容→影响范围→验证方式] 按当前 Client 契约导出 apply，并由 ctx.effect
+    // 对称管理 DOM 订阅与导航元素→仅影响知识宇宙入口→test/client-smoke.mjs。
+    function apply(ctx) {
+      ctx.effect(() => {
+        const observer = new MutationObserver(mountRailButton);
+        const observeBody = () => {
+          if (document.body) {
+            observer.observe(document.body, { childList: true, subtree: true });
+          }
+        };
+
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", mountRailButton);
+        } else {
+          mountRailButton();
+        }
+        if (document.body) {
+          observeBody();
+        } else {
+          document.addEventListener("DOMContentLoaded", observeBody);
+        }
+
+        return () => {
+          document.removeEventListener("DOMContentLoaded", mountRailButton);
+          document.removeEventListener("DOMContentLoaded", observeBody);
+          observer.disconnect();
+          document.getElementById("dsh-gswiki-rail")?.remove();
+        };
+      }, "dsh-gswiki.navigation");
     }
 
-    exports.inject = [];
+    exports.name = name;
+    exports.inject = inject;
+    exports.apply = apply;
+    return module.exports;
   },
 });
