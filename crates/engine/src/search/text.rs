@@ -420,6 +420,24 @@ pub(super) fn is_cjk(c: char) -> bool {
     ('\u{3400}'..='\u{4dbf}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
+/// [修改内容→影响范围→验证方式]
+/// 双引号包裹并转义内部双引号 → 生成纯字面量 FTS5 短语，用户输入里的 AND/OR/NEAR/*/-/( ) 不再当语法解析
+/// → 由特殊字符查询单测与 reference SQL 对比测试验证。
+pub(super) fn fts_phrase_literal(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+/// [修改内容→影响范围→验证方式]
+/// 为 name/alias 精确匹配构造 trigram 可见的 FTS 预筛短语；trim 后 <3 码点返回 None 走原全扫回退
+/// → 仅用于 exact_name_alias_candidates 候选预筛 → 由 alias-only、短别名、特殊字符一致性单测验证。
+pub(super) fn exact_match_prefilter(query_text: &str) -> Option<String> {
+    let query = query_text.trim();
+    if query.chars().count() < 3 {
+        return None;
+    }
+    Some(fts_phrase_literal(query))
+}
+
 pub(super) fn normalize_bm25(value: f64) -> f64 {
     let raw = -value;
     if raw <= 0.0 {

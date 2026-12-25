@@ -159,7 +159,10 @@ impl<'a> CanonicalEngine<'a> {
             "control": control,
         });
         let request_hash = request_hash(&request)?;
-        let transaction = self.store.connection_mut().transaction()?;
+        let transaction = self
+            .store
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(receipt) = existing_receipt(&transaction, &control, &request_hash)? {
             return Ok(receipt);
         }
@@ -307,7 +310,10 @@ impl<'a> CanonicalEngine<'a> {
         let request =
             json!({"operation":"topic_parent", "parent":parent, "child":child, "control":control});
         let request_hash = request_hash(&request)?;
-        let transaction = self.store.connection_mut().transaction()?;
+        let transaction = self
+            .store
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(receipt) = existing_receipt(&transaction, &control, &request_hash)? {
             return Ok(receipt);
         }
@@ -366,7 +372,10 @@ impl<'a> CanonicalEngine<'a> {
         let request =
             json!({"operation":"topic_member", "topic":topic, "target":target, "control":control});
         let request_hash = request_hash(&request)?;
-        let transaction = self.store.connection_mut().transaction()?;
+        let transaction = self
+            .store
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(receipt) = existing_receipt(&transaction, &control, &request_hash)? {
             return Ok(receipt);
         }

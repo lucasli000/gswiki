@@ -272,7 +272,9 @@ pub(super) fn finish_apply(
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     let encoded = serde_json::to_string(result)?;
-    let transaction = store.connection_mut().transaction()?;
+    let transaction = store
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
         "UPDATE canonical_workshop_proposal SET status='applied',result_json=?2,updated_at=?3
          WHERE proposal_id=?1",
@@ -315,7 +317,9 @@ pub fn reconcile_commands(store: &mut Store) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
         match receipt {
             Some(result) => {
-                let transaction = store.connection_mut().transaction()?;
+                let transaction = store
+                    .connection_mut()
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 transaction.execute(
                     "UPDATE canonical_workshop_proposal
                      SET status='applied',result_json=?2,updated_at=?3

@@ -251,7 +251,7 @@ pub(crate) fn agent_native_tools() -> Value {
         },
         {
             "name": "propose",
-            "description": "When to call: To submit a new observation, relation, or summary improvement into staged review without publishing it. When NOT to call: Do not use propose to publish directly or bypass human review.",
+            "description": "When to call: To submit a new observation, relation, or summary improvement into staged review without publishing it. For external web pages or unverified scraped content set untrusted:true and source_ref; they enter staging only and never become Canonical rules directly. When NOT to call: Do not use propose to publish directly or bypass human review.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -260,6 +260,8 @@ pub(crate) fn agent_native_tools() -> Value {
                     "subject": {"type": "string"},
                     "kind": {"type": "string", "enum": ["preference", "decision", "gotcha", "fact", "reference"]},
                     "tags": {"type": "array", "items": {"type": "string"}},
+                    "source_ref": {"type": "string"},
+                    "untrusted": {"type": "boolean", "default": false},
                     "subject_id": {"type": "string"},
                     "object_id": {"type": "string"},
                     "predicate_id": {"type": "string"},
@@ -276,12 +278,13 @@ pub(crate) fn agent_native_tools() -> Value {
         },
         {
             "name": "feedback",
-            "description": "When to call: After recall/render to report item access outcomes (mode=access with operation_id/decision_id returned by recall; event_id auto-derived idempotently if omitted) or a spaced-repetition quality score (mode=review). When NOT to call: Do not use feedback to edit Canonical content or post free-form opinions.",
+            "description": "When to call: After recall/render to report item access outcomes (mode=access with operation_id/decision_id returned by recall; event_id auto-derived idempotently if omitted), a spaced-repetition quality score (mode=review), or scoped recall suppression/recovery (mode=signal with knowledge_id, required memory_scope and verdict: use verdict=unhelpful or wrong when a recalled rule is verified wrong or unhelpful to suppress it in this memory_scope, and verdict=restore to reverse suppression; also use propose to submit a corrected candidate rule). When NOT to call: Do not use feedback to edit Canonical content, post free-form opinions, or ban a rule globally; signal only affects the given memory_scope and is reversible.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["access", "review"], "default": "access"},
+                    "mode": {"type": "string", "enum": ["access", "review", "signal"], "default": "access"},
                     "action": {"type": "string", "enum": ["exposed", "opened", "applied"]},
+                    "verdict": {"type": "string", "enum": ["unhelpful", "wrong", "restore"]},
                     "operation_id": {"type": "string"},
                     "decision_id": {"type": "string"},
                     "knowledge_ids": {"type": "array", "items": {"type": "string"}},

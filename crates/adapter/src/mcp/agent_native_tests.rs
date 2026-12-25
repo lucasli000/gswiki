@@ -906,3 +906,352 @@ fn recall_then_feedback_closed_loop_records_only_returned_cards() {
         "repeat must be duplicate: {dup_val}"
     );
 }
+
+fn recall_contains(
+    service: &mut McpService<'_>,
+    query: &str,
+    scope: &Value,
+    knowledge_id: &str,
+) -> bool {
+    let response = call_raw(
+        service,
+        "recall",
+        json!({"query": query, "limit": 8, "memory_scope": scope}),
+    );
+    let body = ok_body(&response, 1800);
+    body["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|card| card["id"].as_str() == Some(knowledge_id))
+}
+
+fn recall_event_count(
+    service: &McpService<'_>,
+    knowledge_id: &str,
+    scope_id: &str,
+    event_kind: &str,
+) -> i64 {
+    service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log
+             WHERE knowledge_id=?1 AND scope_type='session' AND scope_id=?2 AND event_kind=?3",
+            rusqlite::params![knowledge_id, scope_id, event_kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn feedback_signal_schema_in_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+    let list = service.handle(request(1, "tools/list", json!({}))).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let feedback = tools.iter().find(|t| t["name"] == "feedback").unwrap();
+    let mode_enum = feedback["inputSchema"]["properties"]["mode"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(mode_enum.iter().any(|m| m == "signal"), "{mode_enum:?}");
+    assert_eq!(
+        feedback["inputSchema"]["properties"]["verdict"]["enum"],
+        json!(["unhelpful", "wrong", "restore"])
+    );
+    assert_eq!(
+        feedback["inputSchema"]["properties"]["verdict"]["type"],
+        "string"
+    );
+    let feedback_desc = feedback["description"].as_str().unwrap();
+    assert!(feedback_desc.contains("signal"), "{feedback_desc}");
+    assert!(
+        feedback_desc.contains("When NOT to call"),
+        "{feedback_desc}"
+    );
+
+    let propose = tools.iter().find(|t| t["name"] == "propose").unwrap();
+    let props = propose["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(props["source_ref"]["type"], "string");
+    assert_eq!(props["untrusted"]["type"], "boolean");
+    assert!(propose["description"]
+        .as_str()
+        .unwrap()
+        .contains("untrusted:true"));
+}
+
+#[test]
+fn feedback_signal_wrong_suppresses_only_target_scope_and_restores() {
+    let (_dir, mut store, _fx) = fixture();
+    let (marker, _) = publish_concept(
+        &mut store,
+        "Zephyr Quarantine Signal Marker",
+        "Zephyr quarantine marker rule suppresses only within one session scope.",
+        "an-signal-marker",
+    );
+    let kid = marker.as_str().to_owned();
+    let query = "Zephyr Quarantine Signal Marker";
+    let scope_a = json!({"scope_type": "session", "scope_id": "sess_sig_a"});
+    let scope_b = json!({"scope_type": "session", "scope_id": "sess_sig_b"});
+    let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+
+    assert!(recall_contains(&mut service, query, &scope_a, &kid));
+    assert!(recall_contains(&mut service, query, &scope_b, &kid));
+
+    let suppress = json!({
+        "mode": "signal", "verdict": "unhelpful", "knowledge_id": kid,
+        "memory_scope": scope_a
+    });
+    let first = ok_body(&call_raw(&mut service, "feedback", suppress.clone()), 1200);
+    assert_eq!(first["mode"], "signal");
+    assert_eq!(first["verdict"], "unhelpful");
+    assert_eq!(first["knowledge_id"], kid);
+    assert_eq!(first["applied"], true);
+    assert_eq!(first["note"], "reversible_scoped_recall_change");
+    assert_eq!(first["scope"], scope_a);
+    assert!(!recall_contains(&mut service, query, &scope_a, &kid));
+    assert!(recall_contains(&mut service, query, &scope_b, &kid));
+
+    // Retrying the same derived-event operation must not append another event.
+    let _ = ok_body(&call_raw(&mut service, "feedback", suppress), 1200);
+    assert!(!recall_contains(&mut service, query, &scope_a, &kid));
+    assert_eq!(
+        recall_event_count(&service, &kid, "sess_sig_a", "retired"),
+        1
+    );
+
+    // Restore brings it back only in scope A, and repeated restore is idempotent.
+    let restore = json!({
+        "mode": "signal", "verdict": "restore", "knowledge_id": kid,
+        "memory_scope": scope_a
+    });
+    let restored = ok_body(&call_raw(&mut service, "feedback", restore.clone()), 1200);
+    assert_eq!(restored["verdict"], "restore");
+    assert!(recall_contains(&mut service, query, &scope_a, &kid));
+    assert!(recall_contains(&mut service, query, &scope_b, &kid));
+    let _ = ok_body(&call_raw(&mut service, "feedback", restore), 1200);
+    assert_eq!(
+        recall_event_count(&service, &kid, "sess_sig_a", "restored"),
+        1
+    );
+
+    // A new unhelpful cycle must not be swallowed by the first cycle's event_id.
+    let suppress_again = json!({
+        "mode": "signal", "verdict": "unhelpful", "knowledge_id": kid,
+        "memory_scope": scope_a
+    });
+    let _ = ok_body(
+        &call_raw(&mut service, "feedback", suppress_again.clone()),
+        1200,
+    );
+    assert!(!recall_contains(&mut service, query, &scope_a, &kid));
+    assert_eq!(
+        recall_event_count(&service, &kid, "sess_sig_a", "retired"),
+        2
+    );
+    let _ = ok_body(&call_raw(&mut service, "feedback", suppress_again), 1200);
+    assert_eq!(
+        recall_event_count(&service, &kid, "sess_sig_a", "retired"),
+        2
+    );
+    assert!(recall_contains(&mut service, query, &scope_b, &kid));
+
+    // Caller-supplied event_id also deduplicates explicit retries.
+    let explicit_restore = json!({
+        "mode": "signal", "verdict": "restore", "knowledge_id": kid,
+        "memory_scope": scope_a, "event_id": "ev_sig_explicit_restore_1"
+    });
+    let _ = ok_body(
+        &call_raw(&mut service, "feedback", explicit_restore.clone()),
+        1200,
+    );
+    assert!(recall_contains(&mut service, query, &scope_a, &kid));
+    let replay = ok_body(&call_raw(&mut service, "feedback", explicit_restore), 1200);
+    assert_eq!(replay["applied"], true);
+    assert!(recall_contains(&mut service, query, &scope_a, &kid));
+
+    // verdict="wrong" also retires only in the given scope.
+    let wrong = ok_body(
+        &call_raw(
+            &mut service,
+            "feedback",
+            json!({
+                "mode": "signal", "verdict": "wrong", "knowledge_id": kid,
+                "memory_scope": scope_a
+            }),
+        ),
+        1200,
+    );
+    assert_eq!(wrong["verdict"], "wrong");
+    assert!(!recall_contains(&mut service, query, &scope_a, &kid));
+    assert!(recall_contains(&mut service, query, &scope_b, &kid));
+}
+
+#[test]
+fn feedback_signal_requires_memory_scope_and_valid_verdict() {
+    let (_dir, mut store, fx) = fixture();
+    let kid = fx.alpha.as_str().to_owned();
+    let scope = json!({"scope_type": "session", "scope_id": "sess_sig_err"});
+    let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+
+    let missing_scope = call_raw(
+        &mut service,
+        "feedback",
+        json!({"mode": "signal", "verdict": "wrong", "knowledge_id": kid}),
+    );
+    assert_eq!(missing_scope["isError"], true);
+    let err_body = json_body(&missing_scope);
+    let message = err_body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains(
+            "memory_scope is required for signal feedback so suppression never leaks across agents/sessions"
+        ),
+        "{err_body}"
+    );
+
+    for bad in [
+        json!({"mode": "signal", "verdict": "unhelpful", "knowledge_id": kid, "memory_scope": {"scope_type": "session", "scope_id": ""}}),
+        json!({"mode": "signal", "verdict": "unhelpful", "knowledge_id": kid, "memory_scope": "global"}),
+        json!({"mode": "signal", "knowledge_id": kid, "memory_scope": scope}),
+        json!({"mode": "signal", "verdict": "bogus", "knowledge_id": kid, "memory_scope": scope}),
+        json!({"mode": "signal", "verdict": "unhelpful", "knowledge_id": KnowledgeId::new().as_str(), "memory_scope": scope}),
+    ] {
+        let err = call_raw(&mut service, "feedback", bad.clone());
+        assert_eq!(err["isError"], true, "expected error for {bad}: {err}");
+        assert!(json_body(&err).get("error").is_some(), "{err}");
+    }
+}
+
+#[test]
+fn feedback_signal_readonly_principal_denied_eperm() {
+    let (_dir, mut store, fx) = fixture();
+    let token = gswiki_engine::access::AccessToken {
+        token_id: "tok_sig_readonly".into(),
+        label: "read-only-signal".into(),
+        scopes: vec!["read".into(), "search".into()],
+        created_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: None,
+        last_used_at: None,
+        revoked_at: None,
+    };
+    let mut service = McpService::new(&mut store)
+        .with_surface(McpSurface::AgentNative)
+        .with_principal(Principal::from_token(&token));
+    let denied = call_raw(
+        &mut service,
+        "feedback",
+        json!({
+            "mode": "signal", "verdict": "unhelpful", "knowledge_id": fx.alpha.as_str(),
+            "memory_scope": {"scope_type": "session", "scope_id": "sess_sig_ro"}
+        }),
+    );
+    assert_eq!(denied["isError"], true);
+    assert!(body_text(&denied).contains("EPERM"), "{denied}");
+    assert_eq!(
+        recall_event_count(&service, fx.alpha.as_str(), "sess_sig_ro", "retired"),
+        0
+    );
+}
+
+#[test]
+fn propose_capture_untrusted_source_stays_pending_with_tags() {
+    let (_dir, mut store, _fx) = fixture();
+    let count_objects = |store: &Store| -> i64 {
+        store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM knowledge_object", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let before = count_objects(&store);
+    let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+
+    let untrusted = ok_body(
+        &call_raw(
+            &mut service,
+            "propose",
+            json!({
+                "mode": "capture",
+                "content": "External scraped claim about Zephyr quarantine protocol",
+                "source_ref": "https://example.test/page",
+                "untrusted": true,
+                "tags": ["external", "untrusted-source"]
+            }),
+        ),
+        1200,
+    );
+    assert_eq!(untrusted["status"], "pending");
+    assert_eq!(untrusted["trust"], "untrusted_staging_only");
+    let capture_id = untrusted["id"].as_str().unwrap().to_owned();
+    let (status, tags, source_ref, canonical_id): (String, String, Option<String>, Option<String>) =
+        service
+            .store
+            .connection()
+            .query_row(
+                "SELECT status, tags, source_ref, knowledge_id FROM canonical_capture WHERE capture_id=?1",
+                [&capture_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(source_ref.as_deref(), Some("https://example.test/page"));
+    assert!(
+        canonical_id.is_none(),
+        "untrusted capture must not link Canonical"
+    );
+    let tag_items: Vec<&str> = tags.split_whitespace().collect();
+    assert!(tag_items.contains(&"external"), "{tags}");
+    assert_eq!(
+        tag_items
+            .iter()
+            .filter(|t| **t == "untrusted-source")
+            .count(),
+        1,
+        "tag must be deduplicated: {tags}"
+    );
+
+    // untrusted=true without caller tags still attaches the trust marker.
+    let bare_untrusted = ok_body(
+        &call_raw(
+            &mut service,
+            "propose",
+            json!({
+                "mode": "capture",
+                "content": "Another unverified scrape from an external page",
+                "source_ref": "https://example.test/other",
+                "untrusted": true
+            }),
+        ),
+        1200,
+    );
+    let bare_tags: String = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT tags FROM canonical_capture WHERE capture_id=?1",
+            [bare_untrusted["id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(bare_tags
+        .split_whitespace()
+        .any(|t| t == "untrusted-source"));
+
+    // Ordinary capture does not gain the untrusted marker or trust field.
+    let normal = ok_body(
+        &call_raw(
+            &mut service,
+            "propose",
+            json!({"mode": "capture", "content": "Ordinary local observation without external origin", "tags": ["local"]}),
+        ),
+        1200,
+    );
+    assert!(normal.get("trust").is_none(), "{normal}");
+    assert_eq!(
+        count_objects(&store),
+        before,
+        "propose must never publish Canonical"
+    );
+}

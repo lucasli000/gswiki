@@ -200,12 +200,24 @@ pub(super) async fn search(
     let embedder = registry.embedder.clone();
     // Prelude: keep the freshness contract (incremental outbox replay) under a
     // short writer lock, never for the whole query.
-    service
-        .write(|store| {
-            let _ = gswiki_engine::outbox::OutboxWorker::new(store).process_pending();
-            Ok(())
+    // [修改内容→影响范围→验证方式] 先在 WAL 只读连接上查 outbox 积压，仅在确有未处理事件时
+    // 才拿 writer 锁重放追平；空积压跳过 writer 前奏。新鲜度契约不变，由并发搜索测试覆盖。
+    let has_pending_outbox = service
+        .read(|store| {
+            gswiki_engine::outbox::OutboxWorker::new(store)
+                .health()
+                .map(|health| health.pending > 0)
+                .map_err(search_error)
         })
         .await?;
+    if has_pending_outbox {
+        service
+            .write(|store| {
+                let _ = gswiki_engine::outbox::OutboxWorker::new(store).process_pending();
+                Ok(())
+            })
+            .await?;
+    }
     // Compute on a WAL reader: cold queries (embedding, vector scan, fusion)
     // run concurrently instead of blocking every other request behind the writer.
     let spec_for_read = spec.clone();

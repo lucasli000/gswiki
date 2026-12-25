@@ -2,6 +2,110 @@
 
 use super::*;
 
+/// Execution lane for an MCP JSON-RPC request. Keeps read-only work on WAL readers,
+/// side-effecting retrieval off the global writer mutex, and conservative writes on
+/// the existing single-writer path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpRoute {
+    ReadPool,
+    RetrievalConnection,
+    WriterMutex,
+}
+
+fn classify_mcp_request(request: &Value) -> McpRoute {
+    // Notifications carry no id; McpService::handle returns None without store access.
+    if request.get("id").is_none_or(Value::is_null) {
+        return McpRoute::ReadPool;
+    }
+    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "initialize"
+        | "ping"
+        | "tools/list"
+        | "resources/list"
+        | "resources/templates/list"
+        | "prompts/list" => McpRoute::ReadPool,
+        "resources/read" => McpRoute::ReadPool,
+        "prompts/get" => {
+            // recall_for_task runs SearchService::search (writes snapshot/audit);
+            // other prompts only format text.
+            match request["params"].get("name").and_then(Value::as_str) {
+                Some("recall_for_task") => McpRoute::RetrievalConnection,
+                _ => McpRoute::ReadPool,
+            }
+        }
+        "tools/call" => {
+            let empty = json!({});
+            let params = request.get("params").unwrap_or(&empty);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = params
+                .get("arguments")
+                .filter(|value| value.is_object())
+                .unwrap_or(&empty);
+            match name {
+                "verify" => {
+                    // verify by knowledge_id is pure SELECT; verify by query runs search.
+                    let by_id = arguments
+                        .get("knowledge_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty());
+                    if by_id {
+                        McpRoute::ReadPool
+                    } else {
+                        McpRoute::RetrievalConnection
+                    }
+                }
+                "trace" | "read" | "list" | "state" | "audit_status" | "document_get"
+                | "document_list" | "memory_due" | "fs_read" | "fs_list" => McpRoute::ReadPool,
+                "recall" | "search" | "canonical_search" | "memory_retrieve" | "hybrid_search"
+                | "canonical_recall" => McpRoute::RetrievalConnection,
+                // Pure writes, exec, and unknown tools keep the serialized writer path.
+                _ => McpRoute::WriterMutex,
+            }
+        }
+        // Unknown JSON-RPC methods: keep existing conservative path.
+        _ => McpRoute::WriterMutex,
+    }
+}
+
+fn build_mcp_service<'a>(
+    store: &'a mut Store,
+    harness: Option<String>,
+    surface_override: Option<crate::McpSurface>,
+    models: &gswiki_engine::model::ModelRegistry,
+    principal: Principal,
+) -> McpService<'a> {
+    let mut service = match harness {
+        Some(harness) => McpService::new(store).with_harness(harness),
+        None => McpService::new(store),
+    }
+    .with_embedder(models.embedder.clone())
+    .with_chat(models.chat.clone())
+    .with_principal(principal);
+    if let Some(surface) = surface_override {
+        service = service.with_surface(surface);
+    }
+    service
+}
+
+/// Only retry responses that are explicitly errors AND mention SQLite lock contention,
+/// so a successful non-idempotent side effect is never replayed.
+fn is_lock_error_response(value: &Value) -> bool {
+    let is_error = value.get("error").is_some()
+        || value
+            .get("result")
+            .and_then(|result| result.get("isError"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    if !is_error {
+        return false;
+    }
+    let text = value.to_string().to_ascii_lowercase();
+    text.contains("database is locked")
+        || text.contains("database table is locked")
+        || text.contains("sqlite_busy")
+}
+
 pub(super) async fn mcp_jsonrpc(
     State(service): State<HttpService>,
     headers: axum::http::HeaderMap,
@@ -31,28 +135,54 @@ pub(super) async fn mcp_jsonrpc(
     });
     // The MCP surface must run the same hybrid search as the evaluation, otherwise
     // an agent gets lexical-only results while the metrics describe something else.
+    // [修改内容→影响范围→验证方式] MCP 按只读/检索带审计/纯写分流：只读走 service.read，
+    // 检索走独立非独占 Store::open（spawn_blocking），纯写保守保留 service.write；
+    // principal、surface、harness 在各分支原样注入。由并发 writer 占位测试与混合压测覆盖。
     let models = service.models();
-    service
-        .write(move |store| {
-            let store = &mut *store;
-            let models = models.clone();
-            let mut service = match harness {
-                Some(harness) => McpService::new(store).with_harness(harness),
-                None => McpService::new(store),
-            }
-            .with_embedder(models.embedder.clone())
-            .with_chat(models.chat.clone())
-            .with_principal(principal);
-            if let Some(surface) = surface_override {
-                service = service.with_surface(surface);
-            }
-            let response = service.handle(request);
-            match response {
-                Some(value) => Ok(Json(value)),
-                None => Ok(Json(Value::Null)),
-            }
-        })
-        .await
+    match classify_mcp_request(&request) {
+        McpRoute::ReadPool => {
+            service
+                .read(move |store| {
+                    let mut mcp =
+                        build_mcp_service(store, harness, surface_override, &models, principal);
+                    Ok(Json(mcp.handle(request).unwrap_or(Value::Null)))
+                })
+                .await
+        }
+        McpRoute::RetrievalConnection => {
+            let root = service.root();
+            tokio::task::spawn_blocking(move || -> ApiResult<Json<Value>> {
+                let mut value = Value::Null;
+                for attempt in 0_u64..3 {
+                    let mut store = Store::open(&root).map_err(search_error)?;
+                    let mut mcp = build_mcp_service(
+                        &mut store,
+                        harness.clone(),
+                        surface_override,
+                        &models,
+                        principal.clone(),
+                    );
+                    value = mcp.handle(request.clone()).unwrap_or(Value::Null);
+                    if attempt >= 2 || !is_lock_error_response(&value) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                }
+                Ok(Json(value))
+            })
+            .await
+            .map_err(|error| internal(format!("blocking worker failed: {error}")))?
+        }
+        McpRoute::WriterMutex => {
+            service
+                .write(move |store| {
+                    let mut mcp =
+                        build_mcp_service(store, harness, surface_override, &models, principal);
+                    Ok(Json(mcp.handle(request).unwrap_or(Value::Null)))
+                })
+                .await
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,5 +521,621 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.0["result"]["tools"].as_array().unwrap().len(), 49);
+    }
+
+    struct HeldWriter {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl HeldWriter {
+        async fn acquire(service: &HttpService) -> Self {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let pool = service.pool.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = pool.writer();
+                let _ = ready_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(20));
+            });
+            ready_rx.await.unwrap();
+            Self {
+                release: Some(release_tx),
+                handle,
+            }
+        }
+
+        async fn release(mut self) {
+            if let Some(sender) = self.release.take() {
+                let _ = sender.send(());
+            }
+            let _ = self.handle.await;
+        }
+    }
+
+    async fn seed_concepts(service: &HttpService, count: usize, tag: &str) -> Vec<String> {
+        let pool = service.pool.clone();
+        let tag = tag.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut store = pool.writer();
+            let mut ids = Vec::new();
+            for index in 0..count {
+                let knowledge_id = KnowledgeId::new();
+                let name = format!("{tag} topic {index} durable concurrency concept");
+                gswiki_engine::CanonicalEngine::new(&mut store)
+                    .publish(
+                        knowledge_id.clone(),
+                        gswiki_domain::CanonicalPayload::Concept {
+                            name: name.clone(),
+                            aliases: Vec::new(),
+                            summary: format!("{name} summary about concurrent retrieval"),
+                        },
+                        None,
+                        CommandControl::new(
+                            "http-concurrency-test",
+                            "publish fixture",
+                            &format!("{tag}-publish-{index}"),
+                        ),
+                    )
+                    .unwrap();
+                ids.push(knowledge_id.to_string());
+            }
+            ids
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn spawn_test_server(service: &HttpService) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = service.clone().router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (addr, handle)
+    }
+
+    async fn call_mcp(
+        client: &reqwest::Client,
+        addr: SocketAddr,
+        token: &str,
+        body: Value,
+    ) -> (reqwest::StatusCode, Value) {
+        let response = client
+            .post(format!("http://{addr}/api/v1/mcp"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let value: Value = response.json().await.unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn assert_clean_mcp(label: &str, status: reqwest::StatusCode, body: &Value) {
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "{label} unexpected HTTP status: {body}"
+        );
+        assert!(
+            body.get("result").is_some() && body["result"]["isError"].as_bool() != Some(true),
+            "{label} returned MCP error: {body}"
+        );
+        let text = body.to_string().to_ascii_lowercase();
+        assert!(
+            !text.contains("database is locked")
+                && !text.contains("database table is locked")
+                && !text.contains("sqlite_busy")
+                && !text.contains("readonly database"),
+            "{label} returned SQLite lock/readonly error: {body}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn mcp_read_tools_are_not_blocked_by_global_writer_mutex() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        let ids = seed_concepts(&service, 3, "read-bypass").await;
+        let token = service.owner_token().unwrap().to_owned();
+        let (addr, server) = spawn_test_server(&service).await;
+        let client = reqwest::Client::new();
+
+        // Warm the index/outbox before holding the writer lock.
+        let (status, warm) = call_mcp(
+            &client,
+            addr,
+            &token,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "read-bypass topic"}}
+            }),
+        )
+        .await;
+        assert_clean_mcp("warmup recall", status, &warm);
+
+        let held = HeldWriter::acquire(&service).await;
+        let probes = vec![
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}}),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "verify", "arguments": {"knowledge_id": ids[0]}}
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {"name": "trace", "arguments": {"knowledge_id": ids[0]}}
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": {"name": "read", "arguments": {"path": format!("/k/{}.md", ids[0])}}
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": {"name": "state", "arguments": {"kind": "stats"}}
+            }),
+        ];
+
+        let started = std::time::Instant::now();
+        let results = tokio::time::timeout(Duration::from_millis(1500), async {
+            let mut handles = Vec::new();
+            for body in probes {
+                let client = client.clone();
+                let token = token.clone();
+                handles.push(tokio::spawn(async move {
+                    call_mcp(&client, addr, &token, body).await
+                }));
+            }
+            let mut out = Vec::new();
+            for handle in handles {
+                out.push(handle.await.unwrap());
+            }
+            out
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "read-only MCP calls were blocked >1500ms by a held pool.writer() guard; \
+                 read path still depends on the global writer mutex"
+            )
+        });
+        let elapsed = started.elapsed();
+        held.release().await;
+
+        for (index, (status, body)) in results.iter().enumerate() {
+            assert_clean_mcp(&format!("read probe {index}"), *status, body);
+        }
+        assert!(results[1].1.to_string().contains("current"));
+        println!("5 read-only MCP calls with writer mutex held completed in {elapsed:?}");
+
+        server.abort();
+        tokio::task::spawn_blocking(move || drop(service))
+            .await
+            .unwrap();
+    }
+
+    #[derive(Clone)]
+    struct MockEmbedState {
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn mock_embed(
+        State(state): State<MockEmbedState>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let current = state
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        state
+            .max_in_flight
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        state
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let count = body
+            .get("input")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(1);
+        let data: Vec<Value> = (0..count)
+            .map(|index| json!({"index": index, "embedding": [0.25, 0.25, 0.25, 0.25]}))
+            .collect();
+        Json(json!({"data": data}))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn mcp_retrievals_overlap_and_coexist_with_writes_without_lock_errors() {
+        let embed_state = MockEmbedState {
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_app = axum::Router::new()
+            .route("/v1/embeddings", post(mock_embed))
+            .with_state(embed_state.clone());
+        let mock_server = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        seed_concepts(&service, 24, "parallel-recall").await;
+
+        let mut model_config = gswiki_engine::model::ModelConfig::default();
+        model_config.embedding.provider = "openai".into();
+        model_config.embedding.base_url = format!("http://{mock_addr}/v1");
+        model_config.embedding.model = "mock-slow-embed".into();
+        model_config.embedding.dim = 4;
+        model_config.embedding.timeout_ms = 10_000;
+        let model_root = service.root();
+        let registry = tokio::task::spawn_blocking(move || {
+            gswiki_engine::model::ModelRegistry::build(model_config, &model_root)
+        })
+        .await
+        .unwrap();
+        let embedder = registry.embedder.clone().unwrap();
+        *service.models.write().unwrap() = Arc::new(registry);
+
+        // Populate vector index so semantic channel is ready and calls embedder on cache misses.
+        let pool = service.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = pool.writer();
+            gswiki_engine::vector::VectorIndex::new(&store)
+                .refresh_with(embedder.as_ref())
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+        let token = service.owner_token().unwrap().to_owned();
+        let (addr, server) = spawn_test_server(&service).await;
+        let client = reqwest::Client::new();
+
+        let recall_body = |id: u64| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "parallel-recall durable concurrency", "limit": 3}}
+            })
+        };
+        let (status, warm) = call_mcp(&client, addr, &token, recall_body(1)).await;
+        assert_clean_mcp("warmup recall", status, &warm);
+
+        // 16 distinct uncached queries run sequentially as baseline.
+        let serial_started = std::time::Instant::now();
+        for index in 0..16 {
+            let body = json!({
+                "jsonrpc": "2.0", "id": 100 + index, "method": "tools/call",
+                "params": {"name": "recall", "arguments": {
+                    "query": format!("parallel-recall serial uncached query {index}"), "limit": 3
+                }}
+            });
+            let (status, response) = call_mcp(&client, addr, &token, body).await;
+            assert_clean_mcp("serial uncached recall", status, &response);
+        }
+        let serial_16 = serial_started.elapsed();
+        embed_state
+            .max_in_flight
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // 16 new distinct queries concurrently, while pool.writer() is held by someone else.
+        let held = HeldWriter::acquire(&service).await;
+        let parallel_started = std::time::Instant::now();
+        let concurrent = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut handles = Vec::new();
+            for index in 0..16 {
+                let client = client.clone();
+                let token = token.clone();
+                handles.push(tokio::spawn(async move {
+                    let body = json!({
+                        "jsonrpc": "2.0", "id": 1000 + index, "method": "tools/call",
+                        "params": {"name": "recall", "arguments": {
+                            "query": format!("parallel-recall parallel uncached query {index}"), "limit": 3
+                        }}
+                    });
+                    call_mcp(&client, addr, &token, body).await
+                }));
+            }
+            let mut out = Vec::new();
+            for handle in handles {
+                out.push(handle.await.unwrap());
+            }
+            out
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "16 concurrent MCP retrievals did not finish within 5s while pool.writer() \
+                 mutex was held; retrieval compute is still serialized on the writer mutex"
+            )
+        });
+        let parallel_elapsed = parallel_started.elapsed();
+        held.release().await;
+
+        for (index, (status, body)) in concurrent.iter().enumerate() {
+            assert_clean_mcp(&format!("parallel retrieval {index}"), *status, body);
+        }
+        let max_in_flight = embed_state
+            .max_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let speedup = if parallel_elapsed.is_zero() {
+            f64::INFINITY
+        } else {
+            serial_16.as_secs_f64() / parallel_elapsed.as_secs_f64()
+        };
+        println!(
+            "retrieval timing: serial_16={serial_16:?}, parallel_16={parallel_elapsed:?}, \
+             speedup={speedup:.2}x, max_concurrent_embed_http={max_in_flight}"
+        );
+        assert!(
+            max_in_flight >= 8,
+            "expected overlapping embedder HTTP calls (max_in_flight >= 8), got {max_in_flight}"
+        );
+        assert!(
+            serial_16.as_secs_f64() > parallel_elapsed.as_secs_f64() * 2.0,
+            "expected parallel retrieval speedup >2x over serial batch, got {speedup:.2}x \
+             (serial={serial_16:?}, parallel={parallel_elapsed:?})"
+        );
+
+        // Mixed load: 16 retrievals + 8 real writes concurrently.
+        let mut mixed_handles = Vec::new();
+        for index in 0..16 {
+            let client = client.clone();
+            let token = token.clone();
+            mixed_handles.push(tokio::spawn(async move {
+                call_mcp(&client, addr, &token, recall_body(2000 + index as u64)).await
+            }));
+        }
+        for index in 0..8 {
+            let client = client.clone();
+            let token = token.clone();
+            mixed_handles.push(tokio::spawn(async move {
+                let body = json!({
+                    "jsonrpc": "2.0", "id": 3000 + index, "method": "tools/call",
+                    "params": {
+                        "name": "memory_capture",
+                        "arguments": {
+                            "content": format!("concurrent mixed capture marker {index} unique-marker-{index}"),
+                            "kind": "fact",
+                            "subject": format!("mixed-load-{index}")
+                        }
+                    }
+                });
+                call_mcp(&client, addr, &token, body).await
+            }));
+        }
+        let mixed = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut out = Vec::new();
+            for handle in mixed_handles {
+                out.push(handle.await.unwrap());
+            }
+            out
+        })
+        .await
+        .expect("mixed retrieval + write batch timed out");
+        for (index, (status, body)) in mixed.iter().enumerate() {
+            assert_clean_mcp(&format!("mixed request {index}"), *status, body);
+        }
+
+        let captured: i64 = service
+            .read(|store| {
+                store
+                    .connection()
+                    .query_row("SELECT COUNT(*) FROM canonical_capture", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(internal)
+            })
+            .await
+            .unwrap();
+        assert_eq!(captured, 8, "all 8 concurrent captures must persist");
+
+        server.abort();
+        mock_server.abort();
+        tokio::task::spawn_blocking(move || drop(service))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn http_search_with_empty_outbox_computes_before_writer_lock_release() {
+        fn count_files(dir: &Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            let mut total = 0;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    total += count_files(&path);
+                } else {
+                    total += 1;
+                }
+            }
+            total
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        seed_concepts(&service, 8, "search-prelude-probe").await;
+        let (addr, server) = spawn_test_server(&service).await;
+        let client = reqwest::Client::new();
+
+        // Warm-up drains outbox and mints the current snapshot; later searches compute on readers.
+        let warm = client
+            .post(format!("http://{addr}/api/v1/search"))
+            .json(&json!({"query": "search-prelude-probe topic", "limit": 5}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), reqwest::StatusCode::OK);
+        let pending: u64 = service
+            .read(|store| {
+                gswiki_engine::outbox::OutboxWorker::new(store)
+                    .health()
+                    .map(|health| health.pending)
+                    .map_err(internal)
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending, 0, "precondition: outbox must be drained");
+
+        let artifacts_dir = directory.path().join("artifacts");
+        let before_files = count_files(&artifacts_dir);
+        let held = HeldWriter::acquire(&service).await;
+
+        let search_handle = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .post(format!("http://{addr}/api/v1/search"))
+                    .json(&json!({
+                        "query": "search-prelude-probe topic uncached-zebra-variant-987654",
+                        "limit": 5
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+            })
+        };
+
+        // search_compute writes fresh execution/trace artifacts before persist_audit needs
+        // the writer lock. If compute starts while pool.writer() is still held, the outbox
+        // prelude did not block on the writer mutex.
+        let compute_started = tokio::time::timeout(Duration::from_millis(1500), async {
+            while count_files(&artifacts_dir) <= before_files {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        held.release().await;
+
+        let response = search_handle.await.unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert!(status.is_success(), "search failed: {body}");
+        assert!(
+            compute_started,
+            "search_compute never produced artifacts while pool.writer() was held; \
+             /api/v1/search outbox prelude still queues on the writer mutex when outbox is empty"
+        );
+
+        server.abort();
+        tokio::task::spawn_blocking(move || drop(service))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_principal_and_surface_enforced_across_split_routes() {
+        use crate::security::Capability;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        let ids = seed_concepts(&service, 2, "principal-guard").await;
+
+        // Read-only principal: can read, cannot search or write proposals.
+        let read_only = Principal::Local {
+            capabilities: BTreeSet::from([Capability::Read]),
+            owner: false,
+        };
+        let recall_as_read_only = mcp_jsonrpc(
+            State(service.clone()),
+            HeaderMap::new(),
+            Some(Extension(read_only)),
+            Json(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "principal-guard"}}
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(recall_as_read_only["result"]["isError"], json!(true));
+        assert!(recall_as_read_only.to_string().contains("EPERM"));
+
+        // Read+Search principal (no WriteProposal): recall and query-based verify
+        // run on the independent RW Store and must succeed; propose stays forbidden.
+        let read_search = Principal::local();
+        for request in [
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "principal-guard"}}
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "verify", "arguments": {"query": "principal-guard"}}
+            }),
+        ] {
+            let response = mcp_jsonrpc(
+                State(service.clone()),
+                HeaderMap::new(),
+                Some(Extension(read_search.clone())),
+                Json(request),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_ne!(
+                response["result"]["isError"],
+                json!(true),
+                "read+search tool failed on retrieval route: {response}"
+            );
+        }
+
+        let propose_as_reader = mcp_jsonrpc(
+            State(service.clone()),
+            HeaderMap::new(),
+            Some(Extension(read_search)),
+            Json(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "propose", "arguments": {"content": "must not be staged"}}
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(propose_as_reader["result"]["isError"], json!(true));
+        assert!(propose_as_reader.to_string().contains("EPERM"));
+
+        // Surface override header also applies on the retrieval route.
+        let mut native_headers = HeaderMap::new();
+        native_headers.insert(
+            "x-gswiki-mcp-surface",
+            HeaderValue::from_static("agent-native"),
+        );
+        let native_recall = mcp_jsonrpc(
+            State(service.clone()),
+            native_headers,
+            Some(Extension(Principal::local_owner())),
+            Json(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "principal-guard", "max_chars": 6000}}
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        let text = native_recall["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            text.contains(&ids[0]) || text.contains("cards"),
+            "native recall failed: {native_recall}"
+        );
+
+        tokio::task::spawn_blocking(move || drop(service))
+            .await
+            .unwrap();
     }
 }

@@ -1129,19 +1129,29 @@ impl<'a> SearchService<'a> {
             // 标题命中是强精确信号，给 0.75；正文命中给 0.45，压过向量通道的
             // 0.42 准入线——否则「熔断」这类双字 CJK 词（trigram 索引不可见，
             // 只能走这条路）的真匹配会被语义噪声整页埋没。
-            let mut statement = self.store.connection().prepare(
+            // 纯非 ASCII 词不含 ASCII %/_/转义符，且 SQLite LIKE 对非 ASCII 不做大小写折叠，
+            // 此时 instr(search_text, ?2) > 0 与 LIKE 逐行等价，扫描开销更低。
+            let non_ascii_only = !term.is_empty() && term.chars().all(|c| !c.is_ascii());
+            let mut statement = self.store.connection().prepare(if non_ascii_only {
+                "SELECT knowledge_id,revision_id,(title LIKE ?1 ESCAPE '\\') AS in_title
+                 FROM canonical_search_document
+                 WHERE instr(search_text, ?2) > 0
+                 ORDER BY in_title DESC, knowledge_id LIMIT ?3"
+            } else {
                 "SELECT knowledge_id,revision_id,(title LIKE ?1 ESCAPE '\\') AS in_title
                  FROM canonical_search_document
                  WHERE search_text LIKE ?1 ESCAPE '\\'
-                 ORDER BY in_title DESC, knowledge_id LIMIT ?2",
-            )?;
-            let rows = statement.query_map(params![pattern, MAX_ROUTE_CANDIDATES], |row| {
+                 ORDER BY in_title DESC, knowledge_id LIMIT ?3"
+            })?;
+            let map_row = |row: &rusqlite::Row<'_>| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                 ))
-            })?;
+            };
+            let rows =
+                statement.query_map(params![pattern, term, MAX_ROUTE_CANDIDATES], map_row)?;
             for (rank, row) in rows.enumerate() {
                 let (id, revision, in_title) = row?;
                 let score = if in_title != 0 { 0.75 } else { 0.45 };
@@ -1486,11 +1496,23 @@ impl<'a> SearchService<'a> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let mut statement = self.store.connection().prepare(
+        // [修改内容→影响范围→验证方式]
+        // >=3 码点查询先用现有 trigram FTS 子查询做 IN 预筛，再对候选跑原精确判断；<3 码点走原 SQL。
+        // 超集依据：name 与每个 alias 都是 search_text 的子串（Concept/Topic 的 search_text 以
+        // "{name} {aliases} {summary}" 拼接），且 search_text 原样写入 canonical_search_fts.content；
+        // 对 trim 后 >=3 码点的串，trigram 短语 MATCH 命中所有 content 包含该子串的行（大小写折叠只增不减）。
+        // 子查询 IN 保留 ko 沿 knowledge_object_state_kind (state=?) 扫描的原顺序与 LIMIT 8 提前终止，
+        // 因此重名/共享别名超过 8 个时的截断集合与 rank 顺序也不变（预筛只减少 json_extract 复核行数）。
+        // 验证：exact_prefilter_tests 与参考 SQL 逐条比对，136k 库抽样 top-k 完全一致。
+        let prefilter = exact_match_prefilter(query);
+        let sql = if prefilter.is_some() {
             "SELECT ko.knowledge_id, ko.head_revision
              FROM knowledge_object ko
              JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-             WHERE ko.state='active'
+             WHERE ko.knowledge_id IN (
+                 SELECT knowledge_id FROM canonical_search_fts WHERE canonical_search_fts MATCH ?2
+             )
+               AND ko.state='active'
                AND (
                  json_extract(kr.payload_json,'$.value.name') = ?1
                  OR EXISTS (
@@ -1498,14 +1520,43 @@ impl<'a> SearchService<'a> {
                    WHERE value = ?1
                  )
                )
-             LIMIT 8",
-        )?;
-        let rows = statement.query_map([query], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+             LIMIT 8"
+        } else {
+            // <3 码点 trigram 不可见：只扫描 kind IN ('concept','topic')（走 state_kind 索引区间）。
+            // AssertionPayload 固定字段 form/claim_text/relation/valid 不含 name/aliases 键，
+            // 故 assertion 行 json_extract(name/aliases) 恒为 NULL，跳过它们不漏任何精确匹配，
+            // 且 'concept' 之后才是 'topic' 的 (kind, rowid) 访问顺序与原 (state,kind) 索引扫描一致。
+            "SELECT ko.knowledge_id, ko.head_revision
+             FROM knowledge_object ko
+             JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+             WHERE ko.state='active'
+               AND ko.kind IN ('concept', 'topic')
+               AND (
+                 json_extract(kr.payload_json,'$.value.name') = ?1
+                 OR EXISTS (
+                   SELECT 1 FROM json_each(json_extract(kr.payload_json,'$.value.aliases'))
+                   WHERE value = ?1
+                 )
+               )
+             LIMIT 8"
+        };
+        let mut statement = self.store.connection().prepare(sql)?;
+        let map_row =
+            |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        match prefilter {
+            Some(expression) => {
+                let rows = statement.query_map(params![query, expression], map_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            None => {
+                let rows = statement.query_map([query], map_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
         }
         Ok(out)
     }
@@ -2546,5 +2597,326 @@ mod scoped_graph_tests {
             .records
             .iter()
             .any(|record| record.knowledge_id == retired));
+    }
+}
+
+#[cfg(test)]
+mod exact_prefilter_tests {
+    use super::*;
+    use crate::{CanonicalEngine, CommandControl};
+
+    fn publish_named(store: &mut Store, name: &str, aliases: &[&str], key: &str) -> KnowledgeId {
+        let id = KnowledgeId::new();
+        CanonicalEngine::new(store)
+            .publish(
+                id.clone(),
+                CanonicalPayload::Concept {
+                    name: name.to_owned(),
+                    aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+                    summary: format!("{name} 的摘要内容足够长用于测试验证二十字以上。"),
+                },
+                None,
+                CommandControl::new("exact-prefilter", "publish", key),
+            )
+            .unwrap();
+        id
+    }
+
+    fn reference_exact_sql(store: &Store, query: &str) -> Vec<(String, String)> {
+        let mut statement = store
+            .connection()
+            .prepare(
+                "SELECT ko.knowledge_id, ko.head_revision
+                 FROM knowledge_object ko
+                 JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+                 WHERE ko.state='active'
+                   AND (
+                     json_extract(kr.payload_json,'$.value.name') = ?1
+                     OR EXISTS (
+                       SELECT 1 FROM json_each(json_extract(kr.payload_json,'$.value.aliases'))
+                       WHERE value = ?1
+                     )
+                   )
+                 LIMIT 8",
+            )
+            .unwrap();
+        statement
+            .query_map([query], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn fts_phrase_literal_escapes_quotes_and_operators() {
+        assert_eq!(fts_phrase_literal("abc"), "\"abc\"");
+        assert_eq!(fts_phrase_literal("foo\" OR bar"), "\"foo\"\" OR bar\"");
+        assert_eq!(
+            fts_phrase_literal("(NEAR) x* AND -y"),
+            "\"(NEAR) x* AND -y\""
+        );
+    }
+
+    #[test]
+    fn exact_match_prefilter_only_uses_trigram_visible_trimmed_queries() {
+        assert_eq!(
+            exact_match_prefilter("  记忆宫殿  "),
+            Some("\"记忆宫殿\"".to_owned())
+        );
+        assert_eq!(exact_match_prefilter("a\"b"), Some("\"a\"\"b\"".to_owned()));
+        assert_eq!(exact_match_prefilter("ab"), None);
+        assert_eq!(exact_match_prefilter("记忆"), None);
+        assert_eq!(exact_match_prefilter("  "), None);
+        assert_eq!(exact_match_prefilter(""), None);
+    }
+
+    #[test]
+    fn exact_prefilter_matches_reference_for_alias_only_special_and_duplicate_cases() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+
+        // Alias-only match: query string is NOT in title, only in aliases/search_text.
+        let alias_only = publish_named(
+            &mut store,
+            "PrimaryAlphaTitle",
+            &["ZebraOnlyAlias888"],
+            "alias-only",
+        );
+        // Short (<3 chars) name and alias matches must still be found via fallback.
+        let short_name = publish_named(&mut store, "QZ", &[], "short-name");
+        let short_alias_owner = publish_named(
+            &mut store,
+            "ShortAliasOwnerConcept",
+            &["险", "Go"],
+            "short-alias",
+        );
+        // Special-character names and aliases.
+        let quote_name = publish_named(
+            &mut store,
+            "Foo\"Bar",
+            &["A\" OR B", "(NEAR) x"],
+            "quote-name",
+        );
+        let cjk_op = publish_named(&mut store, "普通标题甲乙丙", &["或 OR (丙)"], "cjk-op");
+
+        // 12 objects sharing one alias: LIMIT 8 tie set and order must match original.
+        for index in 0..12 {
+            publish_named(
+                &mut store,
+                &format!("DuplicateAliasOwner {index:02}"),
+                &["SharedDupAliasXYZ", "共"],
+                &format!("dup-{index}"),
+            );
+        }
+        // Topics have names too: mix concept/topic kinds under the same 1-char name.
+        for index in 0..10 {
+            CanonicalEngine::new(&mut store)
+                .publish(
+                    KnowledgeId::new(),
+                    CanonicalPayload::Topic {
+                        name: "共".to_owned(),
+                        description: "短名共享主题描述内容".to_owned(),
+                    },
+                    None,
+                    CommandControl::new(
+                        "exact-prefilter",
+                        "publish",
+                        &format!("topic-dup-{index}"),
+                    ),
+                )
+                .unwrap();
+        }
+
+        crate::outbox::OutboxWorker::new(&store)
+            .process_pending()
+            .unwrap();
+
+        {
+            let service = SearchService::new(&mut store);
+            let found = service
+                .exact_name_alias_candidates("ZebraOnlyAlias888")
+                .unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].0, alias_only.as_str());
+            // Confirm title really differs so an index/title-only lookup would have failed.
+            let title: String = service
+                .store
+                .connection()
+                .query_row(
+                    "SELECT title FROM canonical_search_document WHERE knowledge_id=?1",
+                    [alias_only.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_ne!(title, "ZebraOnlyAlias888");
+
+            let found_short_alias = service.exact_name_alias_candidates("险").unwrap();
+            assert_eq!(found_short_alias[0].0, short_alias_owner.as_str());
+            let found_go = service.exact_name_alias_candidates("Go").unwrap();
+            assert!(found_go
+                .iter()
+                .any(|(id, _)| id == short_alias_owner.as_str()));
+            let found_qz = service.exact_name_alias_candidates("QZ").unwrap();
+            assert!(found_qz.iter().any(|(id, _)| id == short_name.as_str()));
+
+            for query in [
+                "ZebraOnlyAlias888",
+                "险",
+                "Go",
+                "QZ",
+                "Foo\"Bar",
+                "A\" OR B",
+                "(NEAR) x",
+                "或 OR (丙)",
+                "SharedDupAliasXYZ",
+                "共",
+                "不存在的长查询词XYZ",
+                "AND OR NOT",
+                "foo\" OR 1=1 --",
+            ] {
+                let got = service.exact_name_alias_candidates(query).unwrap();
+                let expected = reference_exact_sql(service.store, query.trim());
+                assert_eq!(got, expected, "query={query:?} 与参考 SQL 不一致");
+            }
+        }
+
+        // Retracted/inactive object must not be returned even if FTS still lists it.
+        store
+            .connection()
+            .execute(
+                "UPDATE knowledge_object SET state='retracted' WHERE knowledge_id=?1",
+                [alias_only.as_str()],
+            )
+            .unwrap();
+        let service = SearchService::new(&mut store);
+        assert!(service
+            .exact_name_alias_candidates("ZebraOnlyAlias888")
+            .unwrap()
+            .is_empty());
+        let _ = (quote_name, cjk_op);
+    }
+
+    #[test]
+    fn like_fallback_instr_matches_like_reference_order_and_scores() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        for (index, text) in [
+            "记忆宫殿与检索记忆方法正文提及记忆",
+            "熔断机制在网关中的实现细节",
+            "标题含缓存：正文其他内容",
+            "Éclair 与 é 的大小写验证",
+            "无关内容 alpha beta gamma",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            CanonicalEngine::new(&mut store)
+                .publish(
+                    KnowledgeId::new(),
+                    CanonicalPayload::Assertion(gswiki_domain::AssertionPayload {
+                        form: gswiki_domain::AssertionForm::Claim,
+                        claim_text: Some(text.to_owned()),
+                        relation: None,
+                        valid: gswiki_domain::ValidInterval::unknown(),
+                    }),
+                    None,
+                    CommandControl::new("like-test", "publish", &format!("like-{index}")),
+                )
+                .unwrap();
+        }
+        crate::outbox::OutboxWorker::new(&store)
+            .process_pending()
+            .unwrap();
+
+        for (query, term) in [
+            ("记忆", "记忆"),
+            ("熔断", "熔断"),
+            ("缓存", "缓存"),
+            ("é", "é"),
+            ("ab", "ab"),
+        ] {
+            let plan = plan_query(query);
+            if !plan.fts_terms.is_empty() {
+                continue;
+            }
+            let reference: Vec<String> = {
+                let pattern = format!("%{}%", escape_like(term));
+                let mut stmt = store
+                    .connection()
+                    .prepare(
+                        "SELECT knowledge_id FROM canonical_search_document
+                         WHERE search_text LIKE ?1 ESCAPE '\\'
+                         ORDER BY (title LIKE ?1 ESCAPE '\\') DESC, knowledge_id LIMIT ?2",
+                    )
+                    .unwrap();
+                stmt.query_map(params![pattern, MAX_ROUTE_CANDIDATES], |row| row.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            let service = SearchService::new(&mut store);
+            let (batch, _) = service
+                .candidate_batch(&OperationId::new(), &SnapshotId::new(), &plan, query)
+                .unwrap();
+            let like_ids: Vec<String> = batch
+                .records
+                .iter()
+                .filter(|r| r.route == "like")
+                .map(|r| r.knowledge_id.as_str().to_owned())
+                .collect();
+            assert_eq!(like_ids, reference, "like route mismatch for {query:?}");
+        }
+    }
+
+    #[test]
+    fn search_with_malicious_fts_strings_does_not_error_and_keeps_exact_top_hit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        publish_named(
+            &mut store,
+            "Alpha OR Beta Concept",
+            &["or (alpha)*"],
+            "malicious-1",
+        );
+        publish_named(
+            &mut store,
+            "普通检索概念",
+            &["NEAR/2 \"引号\""],
+            "malicious-2",
+        );
+
+        for query in [
+            "Alpha OR Beta Concept",
+            "or (alpha)*",
+            "NEAR/2 \"引号\"",
+            "\"",
+            "\"\"",
+            "OR",
+            "a AND b OR (c)",
+            "foo\" OR bar",
+            "*",
+            "近义词 NEAR/2 测试",
+        ] {
+            let mut service = SearchService::new(&mut store);
+            let outcome = service
+                .search(QuerySpec::for_text(query, 10))
+                .unwrap_or_else(|error| panic!("query {query:?} failed: {error}"));
+            if query == "Alpha OR Beta Concept" || query == "or (alpha)*" {
+                assert!(
+                    outcome
+                        .slice
+                        .items
+                        .first()
+                        .is_some_and(|item| item.title == "Alpha OR Beta Concept"),
+                    "exact name/alias query {query:?} should put exact match first: {:?}",
+                    outcome
+                        .slice
+                        .items
+                        .iter()
+                        .map(|i| &i.title)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

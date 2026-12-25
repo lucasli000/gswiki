@@ -572,7 +572,10 @@ impl<'a> WorkshopService<'a> {
         let validation_json = serde_json::to_string(&validation)?;
         // A proposal without its authenticated author binding can never be applied.
         // Commit both rows together so a failure cannot leave an unretryable duplicate.
-        let transaction = self.store.connection_mut().transaction()?;
+        let transaction = self
+            .store
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
             "INSERT INTO canonical_workshop_proposal(
                 proposal_id,kind,dataset_split,fingerprint,model,actor,payload_json,evidence_json,

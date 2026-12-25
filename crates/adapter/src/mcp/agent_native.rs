@@ -381,11 +381,18 @@ impl<'a> McpService<'a> {
         if let Some(subject) = opt_string(args, "subject")? {
             mapped.insert("subject".into(), json!(subject));
         }
+        if let Some(source_ref) = opt_string(args, "source_ref")? {
+            mapped.insert("source_ref".into(), json!(source_ref));
+        }
+        let untrusted = opt_bool(args, "untrusted", false)?;
         if let Some(tags) = args.get("tags").filter(|v| !v.is_null()) {
-            mapped.insert(
-                "tags".into(),
-                Value::Array(parse_string_items(tags, "tags")?),
-            );
+            let mut tags = parse_string_items(tags, "tags")?;
+            if untrusted && !tags.iter().any(|t| t.as_str() == Some("untrusted-source")) {
+                tags.push(json!("untrusted-source"));
+            }
+            mapped.insert("tags".into(), Value::Array(tags));
+        } else if untrusted {
+            mapped.insert("tags".into(), json!(["untrusted-source"]));
         }
         let result = self
             .call_tool("memory_capture", Value::Object(mapped))
@@ -394,12 +401,16 @@ impl<'a> McpService<'a> {
             return Err(inner_text(&result));
         }
         let inner = inner_json(&result)?;
-        Ok(json!({
+        let mut out = json!({
             "mode": "capture",
             "captured": true,
             "id": inner.get("capture_id").cloned().unwrap_or(Value::Null),
             "status": inner.get("status").cloned().unwrap_or(Value::Null),
-        }))
+        });
+        if untrusted {
+            out["trust"] = json!("untrusted_staging_only");
+        }
+        Ok(out)
     }
 
     fn propose_relation(&mut self, args: &Value) -> SResult<Value> {
@@ -525,8 +536,9 @@ impl<'a> McpService<'a> {
         }))
     }
 
-    /// Record real render-access outcomes (`memory_access`) or SM-2 review scheduling
-    /// (`memory_review`). We deliberately do not call MSP `signal.feedback`:
+    /// Record real render-access outcomes (`memory_access`), SM-2 review scheduling
+    /// (`memory_review`), or reversible scoped recall suppression (`retire_recall` /
+    /// `restore_recall`). We deliberately do not call MSP `signal.feedback`:
     /// `docs/MSP.md` specifies that `signal.feedback` only lands in the opinion mailbox
     /// and never changes ranking, whereas render access and review update the real
     /// feedback/scheduler state with server-side idempotency and exposure gates.
@@ -535,10 +547,99 @@ impl<'a> McpService<'a> {
         match mode.as_str() {
             "access" => self.feedback_access(args),
             "review" => self.feedback_review(args),
+            "signal" => self.feedback_signal(args),
             other => Err(format!(
-                "unknown feedback mode {other}; use access or review"
+                "unknown feedback mode {other}; use access, review or signal"
             )),
         }
+    }
+
+    fn feedback_signal(&mut self, args: &Value) -> SResult<Value> {
+        let verdict = req_string(args, "verdict")?;
+        let (target_kind, is_retire) = match verdict.as_str() {
+            "unhelpful" | "wrong" => ("retired", true),
+            "restore" => ("restored", false),
+            other => {
+                return Err(format!(
+                    "verdict must be unhelpful, wrong or restore; got {other}"
+                ))
+            }
+        };
+        const MISSING_SCOPE_MSG: &str = "memory_scope is required for signal feedback so suppression never leaks across agents/sessions";
+        let scope = parse_scope(args)?.ok_or_else(|| MISSING_SCOPE_MSG.to_owned())?;
+        let knowledge_id = KnowledgeId::from_value(&req_string(args, "knowledge_id")?)?;
+        let mut effective_occurred_at = opt_string(args, "occurred_at")?;
+        let scope_type = scope.scope_type.as_str().to_owned();
+
+        // retire_recall deduplicates on event_id + request hash (which includes
+        // occurred_at and event_kind, not revision). A static (verdict, knowledge_id,
+        // scope) key would swallow a second post-restore retire as a replay, so
+        // derive new transition keys from the previous recall-axis event_id, and
+        // reuse that last recall-axis event when already in the target kind. Query
+        // the event log rather than access_state.last_event_id, because intervening
+        // recall exposure events overwrite last_event_id.
+        let last_recall_event: Option<(String, String, Option<String>)> = self
+            .store
+            .connection()
+            .query_row(
+                "SELECT event_id, event_kind, occurred_at FROM canonical_memory_event_log
+                 WHERE knowledge_id=?1 AND scope_type=?2 AND scope_id=?3
+                   AND event_kind IN ('retired','restored')
+                 ORDER BY event_seq DESC LIMIT 1",
+                params![
+                    knowledge_id.as_str(),
+                    scope_type.as_str(),
+                    scope.scope_id.as_str()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+
+        let event_id = match opt_string(args, "event_id")? {
+            Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+            Some(_) => return Err("event_id must be a non-empty string".into()),
+            None => match &last_recall_event {
+                Some((prev_id, prev_kind, prev_time)) if prev_kind == target_kind => {
+                    effective_occurred_at = prev_time.clone();
+                    prev_id.clone()
+                }
+                _ => derive_signal_event_id(
+                    &verdict,
+                    knowledge_id.as_str(),
+                    &scope,
+                    last_recall_event.as_ref().map(|(id, _, _)| id.as_str()),
+                ),
+            },
+        };
+
+        let result = if is_retire {
+            gswiki_engine::retire_recall(
+                &*self.store,
+                &knowledge_id,
+                &scope,
+                &event_id,
+                effective_occurred_at.as_deref(),
+            )
+        } else {
+            gswiki_engine::restore_recall(
+                &*self.store,
+                &knowledge_id,
+                &scope,
+                &event_id,
+                effective_occurred_at.as_deref(),
+            )
+        };
+        result.map_err(|error| error.to_string())?;
+
+        Ok(json!({
+            "mode": "signal",
+            "verdict": verdict,
+            "knowledge_id": knowledge_id.as_str(),
+            "scope": scope,
+            "applied": true,
+            "note": "reversible_scoped_recall_change"
+        }))
     }
 
     fn feedback_access(&mut self, args: &Value) -> SResult<Value> {
@@ -827,6 +928,25 @@ fn opt_bool(args: &Value, key: &str, default: bool) -> std::result::Result<bool,
             .ok_or_else(|| format!("{key} must be a boolean")),
         None => Ok(default),
     }
+}
+
+fn derive_signal_event_id(
+    verdict: &str,
+    knowledge_id: &str,
+    scope: &MemoryScope,
+    last_event_id: Option<&str>,
+) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (
+        verdict,
+        knowledge_id,
+        scope.scope_type.as_str(),
+        scope.scope_id.as_str(),
+        last_event_id,
+    )
+        .hash(&mut hasher);
+    format!("fb_sig_{verdict}_{:016x}", hasher.finish())
 }
 
 fn budget_arg(
