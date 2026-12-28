@@ -661,12 +661,18 @@ impl<'a> VectorIndex<'a> {
 
     /// Coverage by object kind.
     pub fn coverage(&self) -> Result<serde_json::Value> {
+        // Count only current active head target units (same TARGET_UNITS_JOIN admission as
+        // backfill/search), so outdated unit rows left behind after revision changes do not
+        // masquerade as an eternal vector backlog.
         let mut statement = self.store.connection().prepare(
             "SELECT u.unit_kind,
                     COUNT(*) AS total,
                     SUM(CASE WHEN v.knowledge_id IS NOT NULL
-                              AND v.content_hash = u.content_hash THEN 1 ELSE 0 END) AS embedded
+                              AND v.content_hash = u.content_hash
+                              AND v.revision_id = u.revision_id THEN 1 ELSE 0 END) AS embedded
              FROM canonical_vector_unit u
+             JOIN knowledge_object ko ON ko.knowledge_id=u.knowledge_id
+               AND ko.head_revision=u.revision_id AND ko.state='active'
              LEFT JOIN canonical_search_vector v ON v.knowledge_id = u.knowledge_id
              GROUP BY u.unit_kind ORDER BY 2 DESC",
         )?;
@@ -2464,6 +2470,69 @@ mod tests {
         assert_eq!(
             is_usable(&store, provider.clone()).unwrap(),
             state(&store, provider.clone()).unwrap().usable
+        );
+    }
+
+    #[test]
+    fn coverage_ignores_non_head_outdated_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(dir.path()).unwrap();
+        let model = "cov-target-model";
+        let dim = 4_usize;
+        seed_active_vectors(
+            &mut store,
+            model,
+            dim,
+            &[vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+            "covt",
+        );
+        let idx = VectorIndex::new(&store);
+        let c1 = idx.coverage().unwrap();
+        assert_eq!(c1["total"], 2);
+        assert_eq!(c1["embedded"], 2);
+        assert_eq!(c1["pending"], 0);
+
+        // Unit row with outdated revision_id != head_revision: excluded from target units,
+        // must NOT inflate total or pending (matches backfill TARGET_UNITS_JOIN semantics).
+        let (kid1, head_rev1): (String, String) = store.connection().query_row(
+            "SELECT knowledge_id, head_revision FROM knowledge_object WHERE state='active' ORDER BY knowledge_id LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE canonical_vector_unit SET revision_id=?2 WHERE knowledge_id=?1",
+                rusqlite::params![kid1, format!("rev_stale_{head_rev1}")],
+            )
+            .unwrap();
+        let c2 = idx.coverage().unwrap();
+        assert_eq!(
+            c2["total"], 1,
+            "stale non-head unit row must not count in target total: {c2}"
+        );
+        assert_eq!(c2["embedded"], 1);
+        assert_eq!(c2["pending"], 0);
+
+        // Genuine missing vector on an active head unit row must still be reported as pending=1.
+        store
+            .connection()
+            .execute(
+                "DELETE FROM canonical_search_vector WHERE knowledge_id<>?1",
+                rusqlite::params![kid1],
+            )
+            .unwrap();
+        // Re-align kid1 unit row back to its head so its missing vector counts as real backlog.
+        store
+            .connection()
+            .execute(
+                "UPDATE canonical_vector_unit SET revision_id=?2 WHERE knowledge_id=?1",
+                rusqlite::params![kid1, head_rev1],
+            )
+            .unwrap();
+        let c3 = idx.coverage().unwrap();
+        assert_eq!(c3["total"], 2);
+        assert_eq!(
+            c3["pending"], 1,
+            "genuine missing vector on active head must count as pending: {c3}"
         );
     }
 }

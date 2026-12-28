@@ -1255,3 +1255,93 @@ fn propose_capture_untrusted_source_stays_pending_with_tags() {
         "propose must never publish Canonical"
     );
 }
+
+#[test]
+fn verify_on_exposed_card_records_grounded_opened_once_and_global_scope_alias_works() {
+    let (_dir, mut store, _fx) = fixture();
+    let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+
+    let recall_res = call_raw(
+        &mut service,
+        "recall",
+        json!({
+            "query": "Distributed Budget Protocol",
+            "limit": 1,
+            "max_chars": 1800,
+            "memory_scope": {"scope_type": "global", "scope_id": "global"}
+        }),
+    );
+    let rec = ok_body(&recall_res, 1800);
+    let cards = rec["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1, "global alias scope recall must work: {rec}");
+    let kid = cards[0]["id"].as_str().unwrap().to_owned();
+
+    let before: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE knowledge_id=?1 AND event_kind='opened'",
+            [&kid],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let v1 = call_raw(
+        &mut service,
+        "verify",
+        json!({"knowledge_id": kid, "memory_scope": {"scope_type": "global"}}),
+    );
+    let v1v = ok_body(&v1, 1800);
+    assert_eq!(v1v["status"], "current");
+    assert_eq!(
+        v1v["feedback_opened"], "recorded",
+        "verify should record factual opened on exposed item: {v1v}"
+    );
+
+    let after_first: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE knowledge_id=?1 AND event_kind='opened'",
+            [&kid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after_first, before + 1);
+
+    let v2 = call_raw(&mut service, "verify", json!({"knowledge_id": kid}));
+    let v2v = ok_body(&v2, 1800);
+    assert_eq!(
+        v2v["feedback_opened"], "duplicate",
+        "re-verify must be idempotent via deterministic event_id: {v2v}"
+    );
+    let after_second: i64 = service
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE knowledge_id=?1 AND event_kind='opened'",
+            [&kid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_second, after_first,
+        "idempotent retry must not add duplicate opened events"
+    );
+}
+
+#[test]
+fn global_scope_normalization_does_not_relax_non_global_validation() {
+    let (_dir, mut store, _fx) = fixture();
+    let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+    let bad = call_raw(
+        &mut service,
+        "recall",
+        json!({"query": "Distributed", "memory_scope": {"scope_type": "session"}}),
+    );
+    assert_eq!(
+        bad.get("isError").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "session scope without scope_id must fail: {bad}"
+    );
+}

@@ -238,7 +238,9 @@ impl<'a> McpService<'a> {
         let query = opt_string(args, "query")?;
         let expected = opt_string(args, "expected_revision")?;
         if let Some(id) = knowledge_id.filter(|v| !v.trim().is_empty()) {
-            return self.verify_by_id(id.trim(), expected.as_deref());
+            let mut value = self.verify_by_id(id.trim(), expected.as_deref())?;
+            self.record_verify_open(&mut value);
+            return Ok(value);
         }
         if let Some(text) = query.filter(|v| !v.trim().is_empty()) {
             let mut spec = QuerySpec::for_text(text.trim(), 1);
@@ -252,6 +254,7 @@ impl<'a> McpService<'a> {
                 let mut value =
                     self.verify_by_id(first.knowledge_id.as_str(), expected.as_deref())?;
                 value["matched_by"] = json!("query");
+                self.record_verify_open(&mut value);
                 return Ok(value);
             }
             return Ok(json!({
@@ -261,6 +264,65 @@ impl<'a> McpService<'a> {
             }));
         }
         Err("provide knowledge_id or query".into())
+    }
+
+    /// Close the feedback loop honestly: when an agent calls `verify` on a knowledge item
+    /// that was previously delivered in a recall render, that is a factual `opened` action.
+    /// Reuse `feedback_access` (which routes through `call_tool("memory_access", ...)` so all
+    /// capability/read-only and exposure gates are enforced). Best-effort: never fails verify.
+    fn record_verify_open(&mut self, value: &mut Value) {
+        if value.get("status").and_then(Value::as_str) != Some("current") {
+            return;
+        }
+        let Some(kid) = value.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let render: Option<(String, String, Option<String>, Option<String>)> = self
+            .store
+            .connection()
+            .query_row(
+                "SELECT o.operation_id, o.decision_id, o.scope_type, o.scope_id
+                 FROM canonical_memory_render_item i
+                 JOIN canonical_memory_render_operation o ON o.operation_id=i.operation_id
+                 WHERE i.knowledge_id=?1
+                 ORDER BY o.rowid DESC LIMIT 1",
+                [&kid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((operation_id, decision_id, scope_type, scope_id)) = render else {
+            return;
+        };
+        let mut fb_args = json!({
+            "mode": "access",
+            "action": "opened",
+            "operation_id": operation_id,
+            "decision_id": decision_id,
+            "knowledge_ids": [kid],
+        });
+        if let Some(st) = scope_type {
+            fb_args["memory_scope"] = json!({
+                "scope_type": st,
+                "scope_id": scope_id.unwrap_or_default(),
+            });
+        }
+        let status = match self.feedback_access(&fb_args) {
+            Ok(res) => {
+                let inserted = res.get("inserted").and_then(Value::as_u64).unwrap_or(0);
+                let duplicate = res.get("duplicate").and_then(Value::as_u64).unwrap_or(0);
+                if inserted > 0 {
+                    "recorded"
+                } else if duplicate > 0 {
+                    "duplicate"
+                } else {
+                    "not_attributed"
+                }
+            }
+            Err(_) => "skipped",
+        };
+        value["feedback_opened"] = json!(status);
     }
 
     fn verify_by_id(&self, knowledge_id: &str, expected: Option<&str>) -> SResult<Value> {
@@ -997,7 +1059,20 @@ fn parse_scope(args: &Value) -> std::result::Result<Option<MemoryScope>, String>
     if !raw.is_object() {
         return Err("memory_scope must be an object with scope_type and scope_id".into());
     }
-    let parsed: MemoryScope = serde_json::from_value(raw.clone())
+    let mut normalized = raw.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        // Model ergonomics: global scope is frequently sent as scope_id "global" or omitted;
+        // normalize only these harmless spellings to canonical empty scope_id.
+        if obj.get("scope_type").and_then(Value::as_str) == Some("global")
+            && obj
+                .get("scope_id")
+                .map(|v| v.is_null() || v.as_str().is_some_and(|s| s.is_empty() || s == "global"))
+                .unwrap_or(true)
+        {
+            obj.insert("scope_id".into(), json!(""));
+        }
+    }
+    let parsed: MemoryScope = serde_json::from_value(normalized)
         .map_err(|error| format!("invalid memory_scope: {error}"))?;
     let valid = MemoryScope::new(parsed.scope_type, &parsed.scope_id)
         .map_err(|error| format!("invalid memory_scope: {error}"))?;
