@@ -23,8 +23,8 @@ use self::chain_identity::*;
 pub use self::chain_identity::{ranking_version, retrieval_params};
 use self::decision::*;
 pub(crate) use self::decision::{
-    decision_attribution_error, validate_decision_exposure, validate_decision_member,
-    validate_search_outcome_exposure,
+    decision_attribution_error, validate_decision_exposure, validate_decision_exposures_batch,
+    validate_decision_member, validate_search_outcome_exposure,
 };
 pub use self::text::ablation_description;
 pub(crate) use self::text::index_object;
@@ -688,6 +688,10 @@ impl<'a> SearchService<'a> {
             }
             let decision_id = decision_id_for_chain(&payload.chain)?;
             let storage_key = chain_storage_key(&payload.chain)?;
+            // Serialize once and reuse; never reload/deserialize a ~400KB chain_json just to check
+            // three scalar identity fields.
+            let fusion_root_json = serde_json::to_string(&payload.chain.fusion_root)?;
+            let chain_json = serde_json::to_string(&payload.chain)?;
             connection.execute(
                 "INSERT OR IGNORE INTO canonical_recall_decision(
                     decision_id,snapshot_id,query_hash,original_operation_id,
@@ -698,21 +702,29 @@ impl<'a> SearchService<'a> {
                     payload.chain.snapshot_id.as_str(),
                     storage_key,
                     payload.chain.original_operation_id.as_str(),
-                    serde_json::to_string(&payload.chain.fusion_root)?,
-                    serde_json::to_string(&payload.chain)?,
+                    fusion_root_json,
+                    chain_json,
                     Utc::now().to_rfc3339()
                 ],
             )?;
-            let persisted = load_decision_record_on_connection(connection, &decision_id)?;
-            if persisted.snapshot_id != payload.chain.snapshot_id
-                || persisted.query_hash != storage_key
-                || persisted.fusion_root.hash != payload.chain.fusion_root.hash
-            {
+            let persisted: Option<(String, String, Option<String>)> = connection
+                .query_row(
+                    "SELECT snapshot_id,query_hash,json_extract(fusion_root_json,'$.hash')
+                     FROM canonical_recall_decision WHERE decision_id=?1",
+                    [decision_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let matches = persisted.is_some_and(|(snapshot_id, query_hash, fusion_hash)| {
+                snapshot_id == payload.chain.snapshot_id.as_str()
+                    && query_hash == storage_key
+                    && fusion_hash.as_deref() == Some(payload.chain.fusion_root.hash.as_str())
+            });
+            if !matches {
                 return Err(decision_conflict());
             }
             if payload.cache_chain {
                 let chain = &payload.chain;
-                let storage_key = chain_storage_key(chain)?;
                 // Best-effort cache persistence: losing it only costs cursor reuse.
                 let _ = connection.execute(
                     "INSERT OR IGNORE INTO canonical_search_chain(
@@ -722,7 +734,7 @@ impl<'a> SearchService<'a> {
                         chain.snapshot_id.as_str(),
                         storage_key,
                         chain.original_operation_id.as_str(),
-                        serde_json::to_string(chain)?,
+                        chain_json,
                         Utc::now().to_rfc3339()
                     ],
                 );

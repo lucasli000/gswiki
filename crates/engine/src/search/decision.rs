@@ -197,20 +197,53 @@ pub(crate) fn validate_decision_exposure(
     revision_id: &str,
     event_scope: &MemoryScope,
 ) -> Result<()> {
+    validate_decision_exposures_batch(
+        artifacts,
+        connection,
+        decision_id,
+        operation_id,
+        &[(knowledge_id.to_owned(), revision_id.to_owned())],
+        event_scope,
+    )
+}
+
+/// Batch variant of `validate_decision_exposure`: loads the decision and fusion
+/// artifact ONCE and validates all `(knowledge_id, revision_id)` pairs against them
+/// in memory. Prevents N-per-card JSON/artifact re-parses while inside a write lock.
+pub(crate) fn validate_decision_exposures_batch(
+    artifacts: &ArtifactStore,
+    connection: &rusqlite::Connection,
+    decision_id: &str,
+    operation_id: &str,
+    items: &[(String, String)],
+    event_scope: &MemoryScope,
+) -> Result<()> {
     let evidence = load_exposure_evidence(artifacts, connection, decision_id, operation_id)?;
     validate_decision_scope(&evidence.decision.chain, event_scope)?;
-    let on_page = evidence.run_slice.items.iter().any(|item| {
-        item.knowledge_id.as_str() == knowledge_id && item.revision_id.as_str() == revision_id
-    });
-    let in_fusion = evidence.fused.iter().any(|candidate| {
-        candidate.knowledge_id.as_str() == knowledge_id
-            && candidate.revision_id.as_str() == revision_id
-    });
-    if on_page && in_fusion {
-        Ok(())
-    } else {
-        Err(decision_attribution_error())
+    let fused_set: std::collections::HashSet<(&str, &str)> = evidence
+        .fused
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.knowledge_id.as_str(),
+                candidate.revision_id.as_str(),
+            )
+        })
+        .collect();
+    let slice_set: std::collections::HashSet<(&str, &str)> = evidence
+        .run_slice
+        .items
+        .iter()
+        .map(|item| (item.knowledge_id.as_str(), item.revision_id.as_str()))
+        .collect();
+    for (knowledge_id, revision_id) in items {
+        if !slice_set.contains(&(knowledge_id.as_str(), revision_id.as_str()))
+            || !fused_set.contains(&(knowledge_id.as_str(), revision_id.as_str()))
+        {
+            return Err(decision_attribution_error());
+        }
     }
+    Ok(())
 }
 
 /// A typed SearchOutcome must describe exactly the page persisted under its own

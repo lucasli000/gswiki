@@ -293,9 +293,10 @@ pub fn record_search_slice_exposed(
     let artifacts = store.artifact_store()?;
 
     with_immediate_transaction(store, |connection| {
-        let row: Option<(String, String, Option<String>, Option<String>)> = connection
+        let row: Option<(String, String, Option<String>, Option<i64>)> = connection
             .query_row(
-                "SELECT r.slice_json, r.snapshot_id, d.decision_id, d.chain_json
+                "SELECT r.slice_json, r.snapshot_id, d.decision_id,
+                        COALESCE(json_extract(d.chain_json,'$.rank_state_epoch'), 0)
                  FROM canonical_search_run r
                  LEFT JOIN canonical_recall_decision d
                    ON d.query_hash = r.query_hash AND d.snapshot_id = r.snapshot_id
@@ -310,7 +311,7 @@ pub fn record_search_slice_exposed(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((slice_json, snapshot_id, decision_id, chain_json)) = row else {
+        let Some((slice_json, snapshot_id, decision_id, rank_state_epoch)) = row else {
             return Err(EngineError::NotFound(
                 "canonical search run not found for operation_id".into(),
             ));
@@ -325,17 +326,12 @@ pub fn record_search_slice_exposed(
                 "canonical recall decision_id is empty".into(),
             ));
         }
-        let chain_json = chain_json.ok_or_else(|| {
-            EngineError::InvalidState("canonical recall decision has no chain_json".into())
-        })?;
-        let chain: serde_json::Value = serde_json::from_str(&chain_json)?;
-        let rank_state_epoch = i64::try_from(
-            chain
-                .get("rank_state_epoch")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        )
-        .map_err(|_| EngineError::InvalidData("rank_state_epoch exceeds i64".into()))?;
+        let rank_state_epoch = rank_state_epoch.unwrap_or(0);
+        if rank_state_epoch < 0 {
+            return Err(EngineError::InvalidData(
+                "rank_state_epoch exceeds u64 range".into(),
+            ));
+        }
         // header scope 取自本次曝光规范化后的 event_scope，使后续同 scope 的
         // Opened/Applied 能通过 manifest_scope_matches。global 对应 manifest 的 (None, None)
         //（manifest_scope_matches 约定 None scope_type 只匹配 request_scope=None）。
@@ -377,17 +373,18 @@ pub fn record_search_slice_exposed(
                 outcome.ignored_unrendered += 1;
                 continue;
             };
-            crate::search::validate_decision_exposure(
-                &artifacts,
-                connection,
-                &decision_id,
-                operation_id.as_str(),
-                knowledge_id,
-                revision_id,
-                &event_scope,
-            )?;
             validated_items.push((knowledge_id.to_owned(), (*revision_id).to_owned()));
         }
+        // Single batch load/validation instead of re-reading & re-parsing the ~400KB chain and
+        // fusion artifact for every returned card inside the write transaction.
+        crate::search::validate_decision_exposures_batch(
+            &artifacts,
+            connection,
+            &decision_id,
+            operation_id.as_str(),
+            &validated_items,
+            &event_scope,
+        )?;
 
         type ManifestHeader = (Option<String>, Option<i64>, Option<String>, Option<String>);
         let existing_header: Option<ManifestHeader> = connection
