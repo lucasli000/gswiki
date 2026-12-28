@@ -308,7 +308,54 @@ impl<'a> McpService<'a> {
                 "scope_id": scope_id.unwrap_or_default(),
             });
         }
-        let status = match self.feedback_access(&fb_args) {
+        // Permission pre-check: read-only principals never trigger a writer connection.
+        if !self
+            .principal
+            .allows(crate::security::tool_capability("memory_access"))
+        {
+            value["feedback_opened"] = json!("skipped");
+            return;
+        }
+        let query_only: i64 = self
+            .store
+            .connection()
+            .query_row("PRAGMA query_only", [], |r| r.get(0))
+            .unwrap_or(1);
+        let result = if query_only != 0 {
+            // HTTP ReadPool runs verify on PRAGMA query_only=ON connections; use a separate
+            // short-lived writable Store for the feedback row so the read pool stays pure,
+            // carrying the exact caller principal/harness into full permission checks.
+            let db_file: String = self
+                .store
+                .connection()
+                .query_row(
+                    "SELECT file FROM pragma_database_list WHERE name='main'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if db_file.is_empty() {
+                self.feedback_access(&fb_args)
+            } else {
+                let root_dir = std::path::Path::new(&db_file)
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default();
+                match gswiki_engine::Store::open(root_dir) {
+                    Ok(mut rw_store) => {
+                        let mut tmp = McpService::new(&mut rw_store)
+                            .with_harness(self.harness.clone())
+                            .with_surface(self.surface)
+                            .with_principal(self.principal.clone());
+                        tmp.feedback_access(&fb_args)
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        } else {
+            self.feedback_access(&fb_args)
+        };
+        let status = match result {
             Ok(res) => {
                 let inserted = res.get("inserted").and_then(Value::as_u64).unwrap_or(0);
                 let duplicate = res.get("duplicate").and_then(Value::as_u64).unwrap_or(0);

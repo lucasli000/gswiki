@@ -1345,3 +1345,61 @@ fn global_scope_normalization_does_not_relax_non_global_validation() {
         "session scope without scope_id must fail: {bad}"
     );
 }
+
+#[test]
+fn verify_on_read_only_pool_store_records_open_only_for_authorized_principal() {
+    let (dir, mut store, _fx) = fixture();
+    let (kid, before_count) = {
+        let mut service = McpService::new(&mut store).with_surface(McpSurface::AgentNative);
+        let recall_res = call_raw(
+            &mut service,
+            "recall",
+            json!({"query": "Distributed Budget Protocol", "limit": 1, "max_chars": 1800}),
+        );
+        let rec = ok_body(&recall_res, 1800);
+        let kid = rec["cards"][0]["id"].as_str().unwrap().to_owned();
+        let cnt: i64 = service.store.connection().query_row(
+            "SELECT COUNT(*) FROM canonical_memory_event_log WHERE knowledge_id=?1 AND event_kind='opened'",
+            [&kid], |r| r.get(0)).unwrap();
+        (kid, cnt)
+    };
+    drop(store);
+
+    // 1. Authorized principal on PRAGMA query_only=ON Store (exact HTTP ReadPool mode) -> records via short writer.
+    let mut ro_store = gswiki_engine::Store::open_read_only(dir.path()).unwrap();
+    {
+        let mut service = McpService::new(&mut ro_store)
+            .with_surface(McpSurface::AgentNative)
+            .with_principal(crate::security::Principal::local_owner());
+        let v = call_raw(&mut service, "verify", json!({"knowledge_id": kid}));
+        let val = ok_body(&v, 1800);
+        assert_eq!(val["status"], "current");
+        assert_eq!(
+            val["feedback_opened"], "recorded",
+            "authorized verify on read-only pool must record via short writer: {val}"
+        );
+    }
+    drop(ro_store);
+
+    // 2. Read-only principal (Principal::local() has Read/Search only) -> must NOT write even with render present.
+    let mut ro_store2 = gswiki_engine::Store::open_read_only(dir.path()).unwrap();
+    {
+        let mut service = McpService::new(&mut ro_store2)
+            .with_surface(McpSurface::AgentNative)
+            .with_principal(crate::security::Principal::local());
+        let v = call_raw(&mut service, "verify", json!({"knowledge_id": kid}));
+        let val = ok_body(&v, 1800);
+        assert_eq!(val["status"], "current");
+        assert_eq!(
+            val["feedback_opened"], "skipped",
+            "read-only principal must be skipped cleanly: {val}"
+        );
+    }
+    drop(ro_store2);
+
+    let rw_check = gswiki_engine::Store::open(dir.path()).unwrap();
+    let final_count: i64 = rw_check.connection().query_row(
+        "SELECT COUNT(*) FROM canonical_memory_event_log WHERE knowledge_id=?1 AND event_kind='opened'",
+        [&kid], |r| r.get(0)).unwrap();
+    assert_eq!(final_count, before_count + 1, "exactly one opened event from authorized verify only (read-only token added zero): {final_count} vs {before_count}");
+}
