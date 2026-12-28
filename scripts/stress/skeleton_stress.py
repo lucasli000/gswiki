@@ -522,7 +522,10 @@ def main():
         t_kill = time.time()
         new_proc = subprocess.Popen(
             [args.bin, "serve", "--root", args.root,
-             "--web", "/Users/admin/Documents/deepseek-harness/default-workspace/gswiki-memory-product/web/dist",
+             "--web", os.environ.get(
+                 "GSWIKI_WEB_DIST",
+                 str(Path(__file__).resolve().parents[2] / "web" / "dist"),
+             ),
              "--listen", "127.0.0.1:18145"],
             stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
         )
