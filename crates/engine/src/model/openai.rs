@@ -10,7 +10,10 @@
 use super::{secret_for, Chat, ChatConfig, ChatMessage, Embedder, EmbeddingConfig};
 use crate::{EngineError, Result as EngineResult};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Fallback cap when the configured limit is unusable. Real deployments set this
@@ -20,6 +23,10 @@ const DEFAULT_MAX_INPUT_CHARS: usize = 1024;
 
 /// How many times a transient failure is retried before reporting it.
 const MAX_RETRIES: u32 = 4;
+
+/// Upper bound on cached single-query embedding vectors. At 1024 dimensions this
+/// keeps roughly 1 MB of vectors (plus map/key overhead) per embedder instance.
+const QUERY_CACHE_CAP: usize = 256;
 
 /// A local inference server answers 503 while it loads a model, and loading can
 /// take tens of seconds. Backing off briefly guarantees a failed index build, so
@@ -38,6 +45,19 @@ fn retryable(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         || status.is_server_error()
+}
+
+/// Deterministic context/size overflow responses must NOT be retried with sleeps:
+/// retrying an oversized batch never makes it smaller. Return Err immediately so
+/// `embed_adaptive` bisects the batch right away instead of burning ~27s per level.
+fn is_context_size_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || (lower.contains("context")
+            && (lower.contains("exceed")
+                || lower.contains("too many")
+                || lower.contains("too long")))
+        || lower.contains("too many tokens")
 }
 
 fn build_client(timeout_ms: u64) -> EngineResult<reqwest::blocking::Client> {
@@ -133,8 +153,18 @@ struct EmbedDatum {
     index: usize,
 }
 
+struct QueryCache {
+    map: HashMap<String, Vec<f32>>,
+    order: VecDeque<String>,
+}
+
+type ChunkSlot = Mutex<Option<EngineResult<Vec<Vec<f32>>>>>;
+
 pub struct OpenAiEmbedder {
     client: reqwest::blocking::Client,
+    /// Separate client with a generous timeout for multi-text batch arrays:
+    /// bulk batches legitimately take longer than interactive single-query timeouts.
+    batch_client: reqwest::blocking::Client,
     url: String,
     model: String,
     dim: usize,
@@ -142,6 +172,9 @@ pub struct OpenAiEmbedder {
     max_input_chars: usize,
     max_batch_chars: usize,
     api_key: Option<String>,
+    query_cache: Mutex<QueryCache>,
+    /// Cached `/props` total_slots probe (None when endpoint does not expose it).
+    probed_slots: std::sync::OnceLock<Option<usize>>,
 }
 
 impl OpenAiEmbedder {
@@ -153,6 +186,7 @@ impl OpenAiEmbedder {
         }
         Ok(Self {
             client: build_client(config.timeout_ms)?,
+            batch_client: build_client(config.timeout_ms.max(60_000))?,
             url: endpoint(&config.base_url, "embeddings"),
             model: config.model.clone(),
             dim: config.dim,
@@ -164,7 +198,105 @@ impl OpenAiEmbedder {
             },
             max_batch_chars: config.max_batch_chars.max(1024),
             api_key: secret_for(root, "embedding"),
+            query_cache: Mutex::new(QueryCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+            probed_slots: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Probe llama.cpp-compatible `/props` once per client instance to learn actual
+    /// inference slots (`total_slots`). Fail-open to None for non-llama servers.
+    fn server_slots(&self) -> Option<usize> {
+        *self
+            .probed_slots
+            .get_or_init(|| probe_server_slots(&self.client, &self.url))
+    }
+
+    /// Lock the query cache, recovering the contents if a previous holder panicked.
+    fn lock_query_cache(&self) -> MutexGuard<'_, QueryCache> {
+        self.query_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn truncate_input(&self, text: &str) -> String {
+        if text.chars().count() > self.max_input_chars {
+            text.chars().take(self.max_input_chars).collect()
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn parallel_workers(&self) -> usize {
+        let env_value = std::env::var("GSWIKI_EMBED_PARALLELISM").ok();
+        resolve_parallel_workers(&self.url, env_value.as_deref(), self.server_slots())
+    }
+
+    /// Split texts into batches by count and character budget, preserving order.
+    fn chunk_inputs(&self, texts: &[String]) -> Vec<Vec<String>> {
+        let mut chunks = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        let mut current_chars = 0usize;
+        for text in texts {
+            let chars = text.chars().count().min(self.max_input_chars);
+            if !current.is_empty()
+                && (current.len() >= self.batch_size
+                    || current_chars + chars > self.max_batch_chars)
+            {
+                chunks.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            current_chars += chars;
+            current.push(text.clone());
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        chunks
+    }
+
+    /// Run chunk requests on a fixed pool of scoped worker threads, reassembling
+    /// results in original chunk order and returning the lowest-index error.
+    fn embed_parallel(
+        &self,
+        chunks: &[Vec<String>],
+        workers: usize,
+    ) -> EngineResult<Vec<Vec<f32>>> {
+        let slots: Vec<ChunkSlot> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let worker_count = workers.min(chunks.len());
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let result = self.embed_adaptive(&chunks[idx]);
+                    let mut slot = slots[idx]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *slot = Some(result);
+                });
+            }
+        });
+
+        let mut out = Vec::new();
+        for slot in &slots {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.take() {
+                Some(Ok(vectors)) => out.extend(vectors),
+                Some(Err(error)) => return Err(error),
+                None => {
+                    return Err(EngineError::InvalidData(
+                        "parallel embedding chunk did not produce a result".into(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Send a batch, halving it on failure until it succeeds or reaches one item.
@@ -186,16 +318,7 @@ impl OpenAiEmbedder {
     }
 
     fn embed_batch(&self, texts: &[String]) -> EngineResult<Vec<Vec<f32>>> {
-        let payload: Vec<String> = texts
-            .iter()
-            .map(|text| {
-                if text.chars().count() > self.max_input_chars {
-                    text.chars().take(self.max_input_chars).collect()
-                } else {
-                    text.clone()
-                }
-            })
-            .collect();
+        let payload: Vec<String> = texts.iter().map(|text| self.truncate_input(text)).collect();
         let body = EmbedRequest {
             model: &self.model,
             input: &payload,
@@ -204,7 +327,12 @@ impl OpenAiEmbedder {
 
         let mut last_error = None;
         for attempt in 0..=MAX_RETRIES {
-            let mut request = self.client.post(&self.url).json(&body);
+            let client = if texts.len() > 1 {
+                &self.batch_client
+            } else {
+                &self.client
+            };
+            let mut request = client.post(&self.url).json(&body);
             if let Some(key) = &self.api_key {
                 request = request.bearer_auth(key);
             }
@@ -217,8 +345,8 @@ impl OpenAiEmbedder {
                             "embedding service returned {status}: {}",
                             detail.chars().take(200).collect::<String>()
                         )));
-                        // 4xx other than 429 will not succeed on retry.
-                        if !retryable(status) {
+                        // 4xx other than 429 or deterministic context overflow never succeed on retry.
+                        if !retryable(status) || is_context_size_error(&detail) {
                             break;
                         }
                         if attempt < MAX_RETRIES {
@@ -285,26 +413,45 @@ impl Embedder for OpenAiEmbedder {
         }
         // Chunk by count first, then by total characters: a batch of 32 short
         // strings and a batch of 32 long ones stress a server very differently.
-        let mut out = Vec::with_capacity(texts.len());
-        let mut current: Vec<String> = Vec::new();
-        let mut current_chars = 0usize;
-        for text in texts {
-            let chars = text.chars().count().min(self.max_input_chars);
-            if !current.is_empty()
-                && (current.len() >= self.batch_size
-                    || current_chars + chars > self.max_batch_chars)
-            {
-                out.extend(self.embed_adaptive(&current)?);
-                current.clear();
-                current_chars = 0;
-            }
-            current_chars += chars;
-            current.push(text.clone());
+        let chunks = self.chunk_inputs(texts);
+        let workers = self.parallel_workers();
+        if workers > 1 && chunks.len() > 1 {
+            return self.embed_parallel(&chunks, workers);
         }
-        if !current.is_empty() {
-            out.extend(self.embed_adaptive(&current)?);
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in &chunks {
+            out.extend(self.embed_adaptive(chunk)?);
         }
         Ok(out)
+    }
+
+    /// Embed one query with a bounded FIFO cache. The mutex is never held across
+    /// HTTP requests, so distinct uncached queries proceed concurrently.
+    fn embed_one(&self, text: &str) -> EngineResult<Vec<f32>> {
+        let key = self.truncate_input(text);
+        if let Some(cached) = self.lock_query_cache().map.get(&key) {
+            return Ok(cached.clone());
+        }
+
+        let mut vectors = self.embed_adaptive(std::slice::from_ref(&key))?;
+        let vector = vectors.pop().ok_or_else(|| {
+            EngineError::InvalidData("embedding service returned no vector".into())
+        })?;
+
+        let mut cache = self.lock_query_cache();
+        if !cache.map.contains_key(&key) {
+            while cache.map.len() >= QUERY_CACHE_CAP {
+                match cache.order.pop_front() {
+                    Some(oldest) => {
+                        cache.map.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+            cache.order.push_back(key.clone());
+        }
+        cache.map.insert(key, vector.clone());
+        Ok(vector)
     }
 
     fn model(&self) -> &str {
@@ -492,6 +639,71 @@ impl Chat for OpenAiChat {
     }
 }
 
+/// Resolve embedding batch parallelism for a URL and optional env override.
+/// Loopback servers default to 4 concurrent sub-batches; remote APIs stay at 1
+/// unless `GSWIKI_EMBED_PARALLELISM` explicitly requests 1..=8.
+/// Resolve effective parallel chunk workers, capping default loopback workers by
+/// the server's real `total_slots` so a single-slot (`--parallel 1`) server never
+/// gets flooded with concurrent large arrays (which caused timeout storms).
+fn resolve_parallel_workers(
+    url: &str,
+    env_opt: Option<&str>,
+    server_slots: Option<usize>,
+) -> usize {
+    let base = parallel_workers_for(url, env_opt);
+    let explicit_env = env_opt
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 0);
+    if explicit_env {
+        return base;
+    }
+    match server_slots {
+        Some(slots) if slots >= 1 => base.min(slots).max(1),
+        _ => base,
+    }
+}
+
+fn probe_server_slots(client: &reqwest::blocking::Client, embed_url: &str) -> Option<usize> {
+    let (scheme, rest) = embed_url.split_once("://").unwrap_or(("http", embed_url));
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return None;
+    }
+    let props_url = format!("{scheme}://{host_port}/props");
+    let resp = client
+        .get(&props_url)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = resp.json().ok()?;
+    value
+        .get("total_slots")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(64) as usize)
+}
+
+fn parallel_workers_for(url: &str, env_opt: Option<&str>) -> usize {
+    if let Some(raw) = env_opt {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed > 0 {
+                return parsed.clamp(1, 8);
+            }
+        }
+    }
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        4
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +718,563 @@ mod tests {
             endpoint("http://127.0.0.1:5101/v1/", "embeddings"),
             "http://127.0.0.1:5101/v1/embeddings"
         );
+    }
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const TEST_DIM: usize = 4;
+
+    fn mock_vector(text: &str) -> Vec<f32> {
+        let count = text.chars().count() as f32;
+        let first = text.chars().next().map(u32::from).unwrap_or(0) as f32;
+        let last = text.chars().next_back().map(u32::from).unwrap_or(0) as f32;
+        let sum = (text.chars().map(u32::from).sum::<u32>() % 100_000) as f32;
+        vec![count, first, last, sum]
+    }
+
+    struct MockState {
+        requests: AtomicUsize,
+        active: AtomicUsize,
+        peak_active: AtomicUsize,
+        delay_ms: AtomicU64,
+    }
+
+    struct MockServer {
+        url: String,
+        state: Arc<MockState>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(delay_ms: u64) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind: {e}"));
+            listener
+                .set_nonblocking(true)
+                .unwrap_or_else(|e| panic!("nonblocking: {e}"));
+            let addr = listener
+                .local_addr()
+                .unwrap_or_else(|e| panic!("local_addr: {e}"));
+            let state = Arc::new(MockState {
+                requests: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                peak_active: AtomicUsize::new(0),
+                delay_ms: AtomicU64::new(delay_ms),
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            let accept_state = Arc::clone(&state);
+            let accept_stop = Arc::clone(&stop);
+            let join = std::thread::spawn(move || {
+                while !accept_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let state = Arc::clone(&accept_state);
+                            std::thread::spawn(move || handle_conn(stream, state));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            Self {
+                url: format!("http://{addr}/v1"),
+                state,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.state.requests.load(Ordering::Relaxed)
+        }
+
+        fn peak_active(&self) -> usize {
+            self.state.peak_active.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn handle_conn(stream: TcpStream, state: Arc<MockState>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(&stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let inputs: Vec<&str> = parsed["input"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+
+        let active_now = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+        state.peak_active.fetch_max(active_now, Ordering::Relaxed);
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(
+            state.delay_ms.load(Ordering::Relaxed),
+        ));
+
+        let data: Vec<serde_json::Value> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                serde_json::json!({ "index": index, "embedding": mock_vector(text) })
+            })
+            .collect();
+        let response = serde_json::to_string(&serde_json::json!({ "data": data }))
+            .unwrap_or_else(|e| panic!("serialize: {e}"));
+        let mut writer = stream;
+        let _ = writer.set_nodelay(true);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        );
+        let packet = format!("{header}{response}");
+        let _ = writer.write_all(packet.as_bytes());
+        let _ = writer.flush();
+        state.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn make_embedder(url: &str, batch_size: usize) -> (OpenAiEmbedder, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = EmbeddingConfig {
+            provider: "openai".into(),
+            base_url: url.to_owned(),
+            model: "mock-model".into(),
+            dim: TEST_DIM,
+            batch_size,
+            max_input_chars: 1024,
+            max_batch_chars: 24_000,
+            timeout_ms: 5_000,
+            allow_remote: true,
+        };
+        let embedder = OpenAiEmbedder::new(&config, dir.path())
+            .unwrap_or_else(|e| panic!("embedder new: {e}"));
+        (embedder, dir)
+    }
+
+    #[test]
+    fn multi_chunk_parallel_embed_overlaps_and_preserves_order() {
+        let server = MockServer::start(30);
+        // Loopback URL defaults to 4 workers without touching process env.
+        let (embedder, _dir) = make_embedder(&server.url, 2);
+        let texts: Vec<String> = (0..10)
+            .map(|i| format!("第 {i} 条测试文本 alpha-{i}"))
+            .collect();
+
+        let vectors = embedder
+            .embed(&texts)
+            .unwrap_or_else(|e| panic!("embed: {e}"));
+        assert_eq!(vectors.len(), texts.len());
+        for (idx, text) in texts.iter().enumerate() {
+            assert_eq!(vectors[idx], mock_vector(text), "order mismatch at {idx}");
+        }
+        assert!(
+            server.peak_active() >= 2,
+            "expected overlapping requests on loopback, peak in-flight was {}",
+            server.peak_active()
+        );
+    }
+
+    #[test]
+    fn remote_url_defaults_to_sequential_batches() {
+        assert_eq!(parallel_workers_for("https://api.example.com/v1", None), 1);
+        assert_eq!(parallel_workers_for("http://127.0.0.1:5101/v1", None), 4);
+        assert_eq!(parallel_workers_for("http://localhost:8080/v1", None), 4);
+        assert_eq!(
+            parallel_workers_for("https://api.example.com/v1", Some("3")),
+            3
+        );
+        assert_eq!(
+            parallel_workers_for("https://api.example.com/v1", Some("99")),
+            8
+        );
+    }
+
+    #[test]
+    fn embed_one_caches_query_vectors_without_breaking_semantics() {
+        let server = MockServer::start(1);
+        let (embedder, _dir) = make_embedder(&server.url, 8);
+
+        let first = embedder
+            .embed_one("同一个查询")
+            .unwrap_or_else(|e| panic!("embed_one: {e}"));
+        for _ in 0..2 {
+            let again = embedder
+                .embed_one("同一个查询")
+                .unwrap_or_else(|e| panic!("embed_one: {e}"));
+            assert_eq!(again, first);
+        }
+        assert_eq!(server.requests(), 1, "expected cache hits without HTTP");
+
+        let second = embedder
+            .embed_one("另一个查询")
+            .unwrap_or_else(|e| panic!("embed_one: {e}"));
+        assert_eq!(second, mock_vector("另一个查询"));
+        assert_eq!(server.requests(), 2);
+
+        // Uncached batch path must agree bit-for-bit with cached embed_one.
+        let batch = embedder
+            .embed(&["同一个查询".to_owned(), "另一个查询".to_owned()])
+            .unwrap_or_else(|e| panic!("embed: {e}"));
+        assert_eq!(batch[0], first);
+        assert_eq!(batch[1], second);
+
+        // Overflow FIFO capacity with distinct queries: oldest entries are evicted.
+        for i in 0..300 {
+            embedder
+                .embed_one(&format!("cache-fill-query-{i}"))
+                .unwrap_or_else(|e| panic!("embed_one fill {i}: {e}"));
+        }
+        let before = server.requests();
+        embedder
+            .embed_one("cache-fill-query-0")
+            .unwrap_or_else(|e| panic!("evicted re-fetch: {e}"));
+        assert_eq!(
+            server.requests(),
+            before + 1,
+            "oldest evicted query must hit the backend again"
+        );
+        embedder
+            .embed_one("cache-fill-query-299")
+            .unwrap_or_else(|e| panic!("recent query: {e}"));
+        assert_eq!(
+            server.requests(),
+            before + 1,
+            "recent query must still be cached"
+        );
+    }
+
+    #[test]
+    fn concurrent_distinct_queries_do_not_serialize_on_cache_lock() {
+        let server = MockServer::start(40);
+        let (embedder, _dir) = make_embedder(&server.url, 8);
+        let embedder = Arc::new(embedder);
+
+        let started = std::time::Instant::now();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let embedder = Arc::clone(&embedder);
+                std::thread::spawn(move || {
+                    embedder.embed_one(&format!("distinct concurrent query {i}"))
+                })
+            })
+            .collect();
+        for handle in handles {
+            let result = handle.join().unwrap_or_else(|_| panic!("worker panicked"));
+            result.unwrap_or_else(|e| panic!("embed_one: {e}"));
+        }
+        let elapsed = started.elapsed();
+        // Overlap at the mock backend is deterministic and immune to host CPU load:
+        // holding the cache mutex across HTTP would cap peak in-flight at 1.
+        assert!(
+            server.peak_active() >= 2,
+            "distinct queries serialized on cache lock (peak={}, elapsed={elapsed:?})",
+            server.peak_active()
+        );
+    }
+}
+
+#[cfg(test)]
+mod context_overflow_retry_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn context_size_overflow_is_not_retried_and_bisects_immediately() {
+        for msg in [
+            "request (2531 tokens) exceeds the available context size (2048 tokens), try increasing it",
+            "{\"error\":{\"code\":\"context_length_exceeded\"}}",
+            "too many tokens in input",
+        ] {
+            assert!(is_context_size_error(msg), "should detect {msg}");
+        }
+        assert!(!is_context_size_error(
+            "upstream temporarily unavailable, please retry"
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let sizes_thread = Arc::clone(&sizes);
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(8) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let sizes_c = Arc::clone(&sizes_thread);
+                        std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            let mut buf = vec![0u8; content_len];
+                            reader.read_exact(&mut buf).unwrap_or(());
+                            if buf.is_empty() {
+                                let body = "{\"total_slots\":4}";
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                                return;
+                            }
+                            let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                            let n = v["input"].as_array().map(|a| a.len()).unwrap_or(0);
+                            sizes_c.lock().unwrap().push(n);
+                            if n > 8 {
+                                let body = "{\"error\":\"request exceeds the available context size (2048 tokens)\"}";
+                                let hdr = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                            } else {
+                                let data: Vec<String> = (0..n)
+                                    .map(|i| {
+                                        format!(
+                                            "{{\"index\":{i},\"embedding\":[{i}.0,1.0,2.0,3.0]}}"
+                                        )
+                                    })
+                                    .collect();
+                                let body = format!("{{\"data\":[{}]}}", data.join(","));
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "mock-model".into(),
+            dim: 4,
+            batch_size: 16,
+            max_input_chars: 1024,
+            max_batch_chars: 24_000,
+            timeout_ms: 5_000,
+            allow_remote: true,
+        };
+        let embedder = OpenAiEmbedder::new(&config, dir.path()).unwrap();
+        let texts: Vec<String> = (0..16).map(|i| format!("item-{i}-abc")).collect();
+        let t0 = Instant::now();
+        let vectors = embedder.embed(&texts).unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(vectors.len(), 16);
+        let recorded = sizes.lock().unwrap().clone();
+        assert_eq!(
+            recorded.iter().filter(|&&n| n == 16).count(),
+            1,
+            "oversized batch must be attempted once only, got {recorded:?}"
+        );
+        assert_eq!(recorded.iter().filter(|&&n| n == 8).count(), 2);
+        assert!(
+            elapsed_ms < 3000,
+            "context overflow retry wasted too much time: {elapsed_ms}ms"
+        );
+        drop(embedder);
+        handle.join().ok();
+    }
+}
+
+#[cfg(test)]
+mod slot_aware_parallel_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn default_workers_capped_by_probed_slots_and_env_overrides() {
+        assert_eq!(
+            resolve_parallel_workers("http://127.0.0.1:5101/v1/embeddings", None, Some(1)),
+            1
+        );
+        assert_eq!(
+            resolve_parallel_workers("http://127.0.0.1:5101/v1/embeddings", None, Some(4)),
+            4
+        );
+        assert_eq!(
+            resolve_parallel_workers("http://127.0.0.1:5101/v1/embeddings", None, None),
+            4
+        );
+        assert_eq!(
+            resolve_parallel_workers("http://127.0.0.1:5101/v1/embeddings", Some("3"), Some(1)),
+            3
+        );
+        assert_eq!(
+            resolve_parallel_workers("https://api.example.com/v1/embeddings", None, Some(8)),
+            1
+        );
+    }
+
+    #[test]
+    fn server_reported_single_slot_serializes_chunks_and_props_probed_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let props_hits = Arc::new(AtomicUsize::new(0));
+        let active_posts = Arc::new(AtomicUsize::new(0));
+        let peak_posts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let (ph_t, ac_t, pk_t) = (
+            Arc::clone(&props_hits),
+            Arc::clone(&active_posts),
+            Arc::clone(&peak_posts),
+        );
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !stop_t.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(15) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let (ph, ac, pk) =
+                            (Arc::clone(&ph_t), Arc::clone(&ac_t), Arc::clone(&pk_t));
+                        std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut first_line = String::new();
+                            if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            let mut buf = vec![0u8; content_len];
+                            let _ = reader.read_exact(&mut buf);
+                            if first_line.contains("GET /props") {
+                                ph.fetch_add(1, Ordering::SeqCst);
+                                let body = "{\"total_slots\":1}";
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                                return;
+                            }
+                            let cur = ac.fetch_add(1, Ordering::SeqCst) + 1;
+                            pk.fetch_max(cur, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(30));
+                            ac.fetch_sub(1, Ordering::SeqCst);
+                            let v: serde_json::Value =
+                                serde_json::from_slice(&buf).unwrap_or_default();
+                            let n = v["input"].as_array().map(|a| a.len()).unwrap_or(1);
+                            let data: Vec<String> = (0..n)
+                                .map(|i| {
+                                    format!("{{\"index\":{i},\"embedding\":[{i}.0,1.0,2.0,3.0]}}")
+                                })
+                                .collect();
+                            let body = format!("{{\"data\":[{}]}}", data.join(","));
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "m".into(),
+            dim: 4,
+            batch_size: 2,
+            max_input_chars: 1024,
+            max_batch_chars: 24_000,
+            timeout_ms: 5_000,
+            allow_remote: true,
+        };
+        let embedder = OpenAiEmbedder::new(&config, dir.path()).unwrap();
+        let texts: Vec<String> = (0..8).map(|i| format!("t{i}")).collect();
+        embedder.embed(&texts).unwrap();
+        embedder.embed(&texts).unwrap();
+        assert_eq!(
+            peak_posts.load(Ordering::SeqCst),
+            1,
+            "server total_slots=1 must cap concurrent chunk POSTs to 1"
+        );
+        assert_eq!(
+            props_hits.load(Ordering::SeqCst),
+            1,
+            "/props must be probed only once per client instance"
+        );
+        drop(embedder);
+        stop.store(true, Ordering::Relaxed);
+        handle.join().ok();
     }
 }

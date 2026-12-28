@@ -1176,13 +1176,10 @@ impl<'a> SearchService<'a> {
         const VECTOR_MIN_SCORE: f64 = 0.42;
         let __t_like = __bt.elapsed();
         let semantic_ready = match self.embedder {
-            Some(embedder) => {
-                crate::vector::state(
-                    self.store,
-                    Some((embedder.model().to_owned(), embedder.dim())),
-                )?
-                .usable
-            }
+            Some(embedder) => crate::vector::is_usable(
+                self.store,
+                Some((embedder.model().to_owned(), embedder.dim())),
+            )?,
             None => false,
         };
         if semantic_ready {

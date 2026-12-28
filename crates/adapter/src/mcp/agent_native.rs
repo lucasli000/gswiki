@@ -106,6 +106,15 @@ impl<'a> McpService<'a> {
         let include_evidence = opt_bool(args, "include_evidence", false)?;
         let scope = parse_scope(args)?;
 
+        // Drain pending outbox only when non-empty (same freshness contract as HTTP /search),
+        // avoiding an unconditional writer transaction on every concurrent recall.
+        let outbox = gswiki_engine::outbox::OutboxWorker::new(&*self.store);
+        let pending = outbox.health().map_err(|error| error.to_string())?.pending;
+        if pending > 0 {
+            outbox
+                .process_pending()
+                .map_err(|error| error.to_string())?;
+        }
         let spec = QuerySpec::for_text(&query, limit);
         let mut search = SearchService::new(self.store);
         if let Some(embedder) = self.embedder.as_ref() {
@@ -116,7 +125,21 @@ impl<'a> McpService<'a> {
                 .with_memory_scope(scope)
                 .map_err(|error| error.to_string())?;
         }
-        let outcome = search.search(spec).map_err(|error| error.to_string())?;
+        // Pure compute + short audit persist (same pattern as HTTP /search) avoids running
+        // OutboxWorker::process_pending() inside every concurrent recall on a write transaction.
+        let outcome = match search.search_compute(spec.clone()) {
+            Ok((outcome, audit)) => {
+                SearchService::persist_audit(self.store, audit)
+                    .map_err(|error| error.to_string())?;
+                outcome
+            }
+            Err(gswiki_engine::EngineError::InvalidState(message))
+                if message == SearchService::NEEDS_INDEX_REBUILD =>
+            {
+                search.search(spec).map_err(|error| error.to_string())?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let operation_id = outcome.operation_id.as_str().to_owned();
         let decision_id = outcome.decision_id.as_ref().map(|d| d.as_str().to_owned());
         let rank_state_epoch = outcome.rank_state_epoch;

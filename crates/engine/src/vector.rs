@@ -1,6 +1,6 @@
 //! [修改内容→影响范围→验证方式]
-//! 统一 staging/激活的有效 active-head 单元口径，非 staging 补齐后恢复 ready 身份。
-//! 仅改向量索引路径；通过 review_fixes_vector、vector_atomicity、vector_consistency 回归验证。
+//! 向量检索增加按 (db, model, dim, G, meta) 失效的连续内存矩阵缓存与 O(N) top-k 部分选择。
+//! 仅改本文件向量索引与测试路径；位等比对、缓存失效/并发单测与 bench_vector_matrix_cache 验证。
 //!
 //! Vector embeddings for semantic recall.
 //!
@@ -22,7 +22,9 @@
 use crate::{EngineError, Result, Store};
 use gswiki_domain::{ContentHash, KnowledgeId, RevisionId};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Maximum objects embedded per `backfill` call. The provider batches
 /// internally; this bounds how much work one request performs.
@@ -64,6 +66,26 @@ const TARGET_UNITS_JOIN: &str = "JOIN knowledge_object ko ON ko.knowledge_id=u.k
 
 const ALL_UNITS_STALE_MESSAGE: &str =
     "canonical vector units have no current active head; run rebuild_units before activating vectors";
+
+/// Exact active-head admission SQL shared by the cached matrix loader and the uncached scan.
+const SEARCH_VECTOR_SQL: &str = "SELECT v.knowledge_id,v.revision_id,v.embedding
+     FROM canonical_search_vector v
+     JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+       AND ko.head_revision=v.revision_id AND ko.state='active'
+     JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
+       AND u.revision_id=v.revision_id AND u.content_hash=v.content_hash
+     JOIN canonical_search_meta active_model
+       ON active_model.key='vector_model' AND active_model.value=?1
+     JOIN canonical_search_meta active_dim
+       ON active_dim.key='vector_dim' AND active_dim.value=CAST(?2 AS TEXT)
+     JOIN canonical_search_meta active_state
+       ON active_state.key='vector_state' AND active_state.value='ready'
+     WHERE v.model=?1 AND v.dim=?2";
+
+/// Above this many active rows the matrix falls back to the uncached SQL scan so memory stays bounded.
+const MAX_CACHED_VECTOR_ROWS: usize = 200_000;
+/// Global cap on distinct (db, model, dim) matrix slots across all databases in one process.
+const MAX_MATRIX_CACHE_SLOTS: usize = 32;
 
 fn ensure_staging_table(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -702,21 +724,93 @@ impl<'a> VectorIndex<'a> {
         provider_dim: usize,
     ) -> Result<Vec<VectorCandidate>> {
         validate_vector_values(query, provider_dim, "query")?;
-        let mut statement = self.store.connection().prepare(
-            "SELECT v.knowledge_id,v.revision_id,v.embedding
-                 FROM canonical_search_vector v
-                 JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
-                   AND ko.head_revision=v.revision_id AND ko.state='active'
-                 JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
-                   AND u.revision_id=v.revision_id AND u.content_hash=v.content_hash
-                 JOIN canonical_search_meta active_model
-                   ON active_model.key='vector_model' AND active_model.value=?1
-                 JOIN canonical_search_meta active_dim
-                   ON active_dim.key='vector_dim' AND active_dim.value=CAST(?2 AS TEXT)
-                 JOIN canonical_search_meta active_state
-                   ON active_state.key='vector_state' AND active_state.value='ready'
-                 WHERE v.model=?1 AND v.dim=?2",
-        )?;
+        let connection = self.store.connection();
+        let key = matrix_cache_key(connection, provider_model, provider_dim)?;
+        let slot = (
+            key.db_path.clone(),
+            key.provider_model.clone(),
+            key.provider_dim,
+        );
+        // Cheap row cap before pulling BLOBs: oversized corpora stay on the uncached SQL path.
+        let total_vectors: i64 =
+            connection.query_row("SELECT COUNT(*) FROM canonical_search_vector", [], |row| {
+                row.get(0)
+            })?;
+        if total_vectors > MAX_CACHED_VECTOR_ROWS as i64 {
+            return self.search_for_provider_uncached(query, limit, provider_model, provider_dim);
+        }
+        // Single-flight: all concurrent callers for the same generation share one OnceLock cell
+        // so only ONE thread builds the matrix; the rest wait and reuse the Arc (no 16x stampede).
+        let cell: Arc<MatrixInit> = {
+            let mut cache = matrix_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = cache.get(&slot).filter(|entry| entry.key == key) {
+                Arc::clone(&existing.matrix)
+            } else {
+                if cache.len() >= MAX_MATRIX_CACHE_SLOTS && !cache.contains_key(&slot) {
+                    if let Some(victim) = cache.keys().next().cloned() {
+                        cache.remove(&victim);
+                    }
+                }
+                let fresh = Arc::new(MatrixInit::new());
+                cache.insert(
+                    slot.clone(),
+                    MatrixCacheEntry {
+                        key: key.clone(),
+                        matrix: Arc::clone(&fresh),
+                    },
+                );
+                fresh
+            }
+        };
+        let built = cell.get_or_init(|| {
+            let r = VectorMatrix::load(connection, provider_model, provider_dim).map(Arc::new);
+            MATRIX_CACHE_BUILDS.fetch_add(1, Ordering::Relaxed);
+            r.map_err(|error| format!("{error}"))
+        });
+        let matrix = match built {
+            Ok(matrix) => Arc::clone(matrix),
+            Err(message) => {
+                // Remove failed cell so later callers can retry instead of caching an error forever.
+                let mut cache = matrix_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if cache
+                    .get(&slot)
+                    .is_some_and(|e| Arc::ptr_eq(&e.matrix, &cell))
+                {
+                    cache.remove(&slot);
+                }
+                return Err(EngineError::InvalidData(message.clone()));
+            }
+        };
+        // If another connection committed a new generation mid-build, do not keep serving this
+        // snapshot from cache; current caller still gets this consistent snapshot.
+        if crate::retrieval::retrieval_generation(connection)? != key.generation {
+            let mut cache = matrix_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache
+                .get(&slot)
+                .is_some_and(|e| Arc::ptr_eq(&e.matrix, &cell))
+            {
+                cache.remove(&slot);
+            }
+        }
+        matrix.search(query, limit)
+    }
+
+    /// Uncached reference path: full 6-table SQL pull and per-row decode on every query.
+    fn search_for_provider_uncached(
+        &self,
+        query: &[f32],
+        limit: usize,
+        provider_model: &str,
+        provider_dim: usize,
+    ) -> Result<Vec<VectorCandidate>> {
+        validate_vector_values(query, provider_dim, "query")?;
+        let mut statement = self.store.connection().prepare(SEARCH_VECTOR_SQL)?;
         let rows = statement.query_map(
             rusqlite::params![provider_model, provider_dim as i64],
             |row| {
@@ -883,6 +977,316 @@ impl<'a> VectorIndex<'a> {
         )?;
         Ok(true)
     }
+}
+
+/// Immutable in-memory matrix for one exact `(db_path, model, dim, G, vector_meta)` snapshot.
+///
+/// Lifecycle symmetry: created outside the cache lock on a miss, shared immutably via `Arc`,
+/// replaced in-place under the same `(db_path, model, dim)` slot on the next generation, and
+/// freed as soon as the last in-flight reader drops its `Arc` (or evicted at the 32-slot cap).
+struct VectorMatrix {
+    rows: usize,
+    dim: usize,
+    data: Vec<f32>,
+    ids: Vec<KnowledgeId>,
+    revs: Vec<RevisionId>,
+    norm_b_sqrt: Vec<f64>,
+    norm_b_zero: Vec<bool>,
+}
+
+impl VectorMatrix {
+    fn load(connection: &Connection, provider_model: &str, provider_dim: usize) -> Result<Self> {
+        let mut statement = connection.prepare(SEARCH_VECTOR_SQL)?;
+        let rows = statement.query_map(
+            rusqlite::params![provider_model, provider_dim as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )?;
+        let mut data = Vec::new();
+        let mut ids = Vec::new();
+        let mut revs = Vec::new();
+        let mut norm_b_sqrt = Vec::new();
+        let mut norm_b_zero = Vec::new();
+        for row in rows {
+            let (knowledge_id, revision_id, blob) = row?;
+            if blob.len() != provider_dim * 4 {
+                return Err(EngineError::InvalidData(format!(
+                    "active vector blob length {} does not match dimension {provider_dim}",
+                    blob.len()
+                )));
+            }
+            let embedding = unpack_f32(&blob);
+            validate_vector_values(&embedding, provider_dim, "active embedding")?;
+            // Accumulate norm_b in the exact index order of cosine_similarity so sqrt bits match.
+            let mut norm_b = 0.0_f64;
+            for value in &embedding {
+                let right = f64::from(*value);
+                norm_b += right * right;
+            }
+            norm_b_zero.push(norm_b == 0.0);
+            norm_b_sqrt.push(norm_b.sqrt());
+            data.extend_from_slice(&embedding);
+            ids.push(KnowledgeId::from_value(knowledge_id).map_err(EngineError::InvalidData)?);
+            revs.push(RevisionId::from_value(revision_id).map_err(EngineError::InvalidData)?);
+        }
+        Ok(Self {
+            rows: ids.len(),
+            dim: provider_dim,
+            data,
+            ids,
+            revs,
+            norm_b_sqrt,
+            norm_b_zero,
+        })
+    }
+
+    /// Exact cosine scores + O(N) top-k selection; no string allocation until the final `limit` rows.
+    fn search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorCandidate>> {
+        if limit == 0 || self.rows == 0 {
+            return Ok(Vec::new());
+        }
+        // Query-side norm_a accumulated once in the same index order as cosine_similarity.
+        let mut norm_a = 0.0_f64;
+        for value in query {
+            let left = f64::from(*value);
+            norm_a += left * left;
+        }
+        let norm_a_sqrt = norm_a.sqrt();
+        // Parallelize across disjoint rows (each row keeps sequential f64 dot accumulation,
+        // so every score is bit-identical to single-thread cosine_similarity). Small matrices
+        // score on the current thread to avoid thread spawn overhead.
+        // Only very large matrices spawn scoped threads; typical corpora score single-threaded
+        // on contiguous f32 rows (~ms scale) so N concurrent queries never create N*8 threads.
+        let workers = if self.rows >= 131_072 && self.dim >= 8 {
+            std::thread::available_parallelism()
+                .map_or(4, |count| count.get())
+                .min(8)
+                .min(self.rows.div_ceil(64))
+        } else {
+            1
+        };
+        let mut scored: Vec<(usize, f64)> = Vec::with_capacity(self.rows);
+        if workers > 1 {
+            // Dynamic work-stealing over small row chunks avoids E-core / external-load stragglers.
+            let chunk_rows = self.rows.div_ceil(workers * 8).max(32);
+            let chunk_count = self.rows.div_ceil(chunk_rows);
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let dim = self.dim;
+            let parts = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                if chunk_idx >= chunk_count {
+                                    break;
+                                }
+                                let row_start = chunk_idx * chunk_rows;
+                                let row_end = (row_start + chunk_rows).min(self.rows);
+                                for row in row_start..row_end {
+                                    let start = row * dim;
+                                    local.push((
+                                        row,
+                                        cosine_row_with_norms(
+                                            query,
+                                            &self.data[start..start + dim],
+                                            norm_a,
+                                            norm_a_sqrt,
+                                            self.norm_b_sqrt[row],
+                                            self.norm_b_zero[row],
+                                        ),
+                                    ));
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect::<Vec<_>>()
+            });
+            for part in parts {
+                scored.extend(part);
+            }
+        }
+        if scored.len() != self.rows {
+            // Fallback also serves small matrices that run on the current thread.
+            scored.clear();
+            scored.reserve(self.rows);
+            for row in 0..self.rows {
+                let start = row * self.dim;
+                scored.push((
+                    row,
+                    cosine_row_with_norms(
+                        query,
+                        &self.data[start..start + self.dim],
+                        norm_a,
+                        norm_a_sqrt,
+                        self.norm_b_sqrt[row],
+                        self.norm_b_zero[row],
+                    ),
+                ));
+            }
+        }
+        if scored.iter().any(|(_, score)| !score.is_finite()) {
+            return Err(EngineError::InvalidData(
+                "active vector produced a non-finite cosine score".into(),
+            ));
+        }
+        let keep = limit.min(scored.len());
+        if scored.len() > keep {
+            // Partition by the exact full sort order (score desc, knowledge_id asc) so
+            // boundary ties pick the exact same knowledge_ids as a full sort.
+            let ids = &self.ids;
+            scored.select_nth_unstable_by(keep, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| ids[a.0].cmp(&ids[b.0]))
+            });
+        }
+        let mut out: Vec<VectorCandidate> = scored[..keep]
+            .iter()
+            .map(|(idx, score)| VectorCandidate {
+                knowledge_id: self.ids[*idx].clone(),
+                revision_id: self.revs[*idx].clone(),
+                score: *score,
+            })
+            .collect();
+        out.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.knowledge_id.cmp(&right.knowledge_id))
+        });
+        Ok(out)
+    }
+}
+
+/// Row-local cosine using precomputed norms; keeps identical sequential f64 addition order
+/// so the returned bits equal `cosine_similarity(query, vector)` exactly.
+#[inline]
+fn cosine_row_with_norms(
+    query: &[f32],
+    vector: &[f32],
+    norm_a: f64,
+    norm_a_sqrt: f64,
+    norm_b_sqrt: f64,
+    norm_b_zero: bool,
+) -> f64 {
+    let mut dot = 0.0_f64;
+    for (left, right) in query.iter().zip(vector.iter()) {
+        dot += f64::from(*left) * f64::from(*right);
+    }
+    if norm_a == 0.0 || norm_b_zero {
+        0.0
+    } else {
+        dot / (norm_a_sqrt * norm_b_sqrt)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MatrixCacheKey {
+    db_path: String,
+    provider_model: String,
+    provider_dim: usize,
+    generation: u64,
+    vector_model: Option<String>,
+    vector_dim: Option<String>,
+    vector_state: Option<String>,
+}
+
+type MatrixInit = std::sync::OnceLock<std::result::Result<Arc<VectorMatrix>, String>>;
+
+struct MatrixCacheEntry {
+    key: MatrixCacheKey,
+    matrix: Arc<MatrixInit>,
+}
+
+type MatrixCacheSlot = (String, String, usize);
+type MatrixMetaRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn matrix_cache() -> &'static Mutex<HashMap<MatrixCacheSlot, MatrixCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<MatrixCacheSlot, MatrixCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static MATRIX_CACHE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+fn matrix_cache_key(
+    connection: &Connection,
+    provider_model: &str,
+    provider_dim: usize,
+) -> Result<MatrixCacheKey> {
+    let (db_file, generation_str, vector_model, vector_dim, vector_state): MatrixMetaRow =
+        connection.query_row(
+            "SELECT
+            (SELECT file FROM pragma_database_list WHERE name='main'),
+            (SELECT value FROM canonical_search_meta WHERE key='retrieval_generation'),
+            (SELECT value FROM canonical_search_meta WHERE key='vector_model'),
+            (SELECT value FROM canonical_search_meta WHERE key='vector_dim'),
+            (SELECT value FROM canonical_search_meta WHERE key='vector_state')",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    let generation = match generation_str {
+        Some(value) => value.parse::<u64>().map_err(|error| {
+            EngineError::InvalidData(format!("invalid retrieval_generation: {error}"))
+        })?,
+        None => 0,
+    };
+    let raw_path = db_file.unwrap_or_default();
+    let db_path = if raw_path.is_empty() {
+        format!("memory:{connection:p}")
+    } else {
+        std::fs::canonicalize(&raw_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&raw_path))
+            .to_string_lossy()
+            .into_owned()
+    };
+    Ok(MatrixCacheKey {
+        db_path,
+        provider_model: provider_model.to_owned(),
+        provider_dim,
+        generation,
+        vector_model,
+        vector_dim,
+        vector_state,
+    })
+}
+
+#[cfg(test)]
+fn matrix_cache_build_count() -> usize {
+    MATRIX_CACHE_BUILDS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn matrix_cache_slot_count_for_model(model: &str, dim: usize) -> usize {
+    matrix_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter(|entry| entry.key.provider_model == model && entry.key.provider_dim == dim)
+        .count()
 }
 
 pub fn pack_f32(vec: &[f32]) -> Vec<u8> {
@@ -1123,6 +1527,39 @@ pub fn mark_stale(store: &Store) -> Result<()> {
 }
 
 /// Resolve the current lifecycle against the active provider.
+/// Fast boolean usability check for hot search paths: skips total COUNT(*) and uses
+/// `SELECT 1 ... LIMIT 1` with `v` (vector table) as the CROSS JOIN outer table so SQLite
+/// probes the first valid vector and stops (~microseconds instead of ~46ms / >1s cold
+/// full-table COUNT driven from 132k active knowledge_object rows).
+pub fn is_usable(store: &Store, provider: Option<(String, usize)>) -> Result<bool> {
+    let Some((provider_model, provider_dim)) = provider else {
+        return Ok(false);
+    };
+    let index_model = meta_value_on(store.connection(), "vector_model")?;
+    let index_dim = meta_value_on(store.connection(), "vector_dim")?;
+    let index_state = meta_value_on(store.connection(), "vector_state")?;
+    let matches = index_model.as_deref() == Some(provider_model.as_str())
+        && index_dim.as_deref() == Some(provider_dim.to_string().as_str())
+        && index_state.as_deref() == Some("ready");
+    if !matches {
+        return Ok(false);
+    }
+    let found: Option<i64> = store
+        .connection()
+        .query_row(
+            "SELECT 1 FROM canonical_search_vector v
+         CROSS JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+           AND ko.head_revision=v.revision_id AND ko.state='active'
+         CROSS JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
+           AND u.revision_id=v.revision_id AND u.content_hash=v.content_hash
+         WHERE v.model=?1 AND v.dim=?2 LIMIT 1",
+            rusqlite::params![provider_model, provider_dim as i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 pub fn state(store: &Store, provider: Option<(String, usize)>) -> Result<VectorState> {
     let vectors: i64 = store.connection().query_row(
         "SELECT COUNT(*) FROM canonical_search_vector",
@@ -1150,9 +1587,9 @@ pub fn state(store: &Store, provider: Option<(String, usize)>) -> Result<VectorS
     let current_vectors = if matches {
         store.connection().query_row(
             "SELECT COUNT(*) FROM canonical_search_vector v
-             JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+             CROSS JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
                AND ko.head_revision=v.revision_id AND ko.state='active'
-             JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
+             CROSS JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
                AND u.revision_id=v.revision_id AND u.content_hash=v.content_hash
              WHERE v.model=?1 AND v.dim=?2",
             rusqlite::params![provider_model, provider_dim as i64],
@@ -1187,6 +1624,8 @@ pub fn state(store: &Store, provider: Option<(String, usize)>) -> Result<VectorS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CanonicalEngine, CommandControl};
+    use gswiki_domain::CanonicalPayload;
 
     #[test]
     fn cosine_identical_vectors() {
@@ -1311,6 +1750,720 @@ mod tests {
             pool.contains(&readable_id.as_str().to_owned())
                 && pool.contains(&assertion_id.as_str().to_owned()),
             "有正文对象的向量必须保留（顺序回归防护）: {pool:?}"
+        );
+    }
+
+    fn next_rand_unit(state: &mut u64) -> f32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (((*state >> 40) as f32) / ((1_u32 << 24) as f32)) * 2.0 - 1.0
+    }
+
+    fn assert_bit_identical(left: &[VectorCandidate], right: &[VectorCandidate]) {
+        assert_eq!(left.len(), right.len(), "candidate count differs");
+        for (a, b) in left.iter().zip(right.iter()) {
+            assert_eq!(a.knowledge_id, b.knowledge_id, "knowledge_id order differs");
+            assert_eq!(a.revision_id, b.revision_id, "revision_id differs");
+            assert_eq!(
+                a.score.to_bits(),
+                b.score.to_bits(),
+                "score bits differ for {}: {} vs {}",
+                a.knowledge_id,
+                a.score,
+                b.score
+            );
+        }
+    }
+
+    /// Publish `vectors.len()` readable concepts, rebuild units, attach `vectors` as active
+    /// embeddings for `model`/`dim`, and leave `vector_state='ready'`.
+    fn seed_active_vectors(
+        store: &mut Store,
+        model: &str,
+        dim: usize,
+        vectors: &[Vec<f32>],
+        tag: &str,
+    ) -> Vec<(KnowledgeId, RevisionId)> {
+        for i in 0..vectors.len() {
+            CanonicalEngine::new(store)
+                .publish(
+                    KnowledgeId::new(),
+                    CanonicalPayload::Concept {
+                        name: format!("{tag} concept {i}"),
+                        aliases: vec![],
+                        summary: format!(
+                            "{tag} summary body for object {i} with enough prose for unit tests."
+                        ),
+                    },
+                    None,
+                    CommandControl::new("vector-cache-test", "publish", &format!("{tag}-{i}")),
+                )
+                .unwrap();
+        }
+        set_meta_on(store.connection(), "vector_model", model).unwrap();
+        set_meta_on(store.connection(), "vector_dim", &dim.to_string()).unwrap();
+        set_meta_on(store.connection(), "vector_state", "ready").unwrap();
+        let index = VectorIndex::new(store);
+        index.rebuild_units().unwrap();
+        let units: Vec<(String, String, String)> = store
+            .connection()
+            .prepare(
+                "SELECT knowledge_id, revision_id, content_hash
+                 FROM canonical_vector_unit ORDER BY knowledge_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(units.len(), vectors.len());
+        let mut out = Vec::with_capacity(units.len());
+        for ((kid, rid, hash), vector) in units.iter().zip(vectors.iter()) {
+            assert_eq!(vector.len(), dim);
+            let kid = KnowledgeId::from_value(kid).unwrap();
+            let rid = RevisionId::from_value(rid).unwrap();
+            index
+                .upsert_embedding(
+                    &kid,
+                    &rid,
+                    vector,
+                    &ContentHash::from_value(hash).unwrap(),
+                    model,
+                )
+                .unwrap();
+            out.push((kid, rid));
+        }
+        out
+    }
+
+    #[test]
+    fn matrix_cache_results_are_bit_identical_to_uncached_reference() {
+        for dim in [4_usize, 32] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut store = crate::Store::open(directory.path()).unwrap();
+            let model = format!("matrix-bit-{dim}");
+            let mut rng = 0x9e37_79b9_7f4a_7c15_u64 ^ dim as u64;
+            let base: Vec<f32> = (0..dim).map(|_| next_rand_unit(&mut rng)).collect();
+            let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(64);
+            vectors.push(vec![0.0; dim]); // zero norm row
+            vectors.push(base.clone());
+            vectors.push(base.iter().map(|x| x * 2.0).collect()); // scaled duplicate score
+            vectors.push(base.iter().map(|x| x * 0.5).collect()); // scaled duplicate score
+            vectors.push(base.clone()); // exact duplicate vector
+            vectors.push(base.iter().map(|x| -x).collect()); // opposite vector
+            for _ in 6..64 {
+                vectors.push((0..dim).map(|_| next_rand_unit(&mut rng)).collect());
+            }
+            seed_active_vectors(&mut store, &model, dim, &vectors, &model);
+            let index = VectorIndex::new(&store);
+
+            let queries = [
+                base.clone(),
+                vec![0.0; dim], // zero-norm query: every score 0.0, pure id tie-break
+                (0..dim)
+                    .map(|_| next_rand_unit(&mut rng))
+                    .collect::<Vec<f32>>(),
+            ];
+            let mut first_search = true;
+            for query in &queries {
+                let uncached = index
+                    .search_for_provider_uncached(query, 64, &model, dim)
+                    .unwrap();
+                for limit in [0_usize, 1, 7, 50, 200] {
+                    let before = matrix_cache_build_count();
+                    let cold = index
+                        .search_for_provider(query, limit, &model, dim)
+                        .unwrap();
+                    let after_first = matrix_cache_build_count();
+                    let expected_after_first = if first_search {
+                        first_search = false;
+                        before + 1
+                    } else {
+                        before
+                    };
+                    assert_eq!(
+                        after_first, expected_after_first,
+                        "matrix must build exactly once and stay cached across queries/limits"
+                    );
+                    let expected = &uncached[..limit.min(uncached.len())];
+                    assert_bit_identical(&cold, expected);
+                    let warm = index
+                        .search_for_provider(query, limit, &model, dim)
+                        .unwrap();
+                    assert_bit_identical(&warm, expected);
+                    assert_eq!(matrix_cache_build_count(), expected_after_first);
+                }
+            }
+            assert_eq!(
+                matrix_cache_slot_count_for_model(&model, dim),
+                1,
+                "one matrix slot per (db, model, dim)"
+            );
+            assert!(index
+                .search_for_provider(&vec![0.0; dim + 1], 10, &model, dim)
+                .is_err());
+            let mut bad = base.clone();
+            bad[0] = f32::NAN;
+            assert!(index.search_for_provider(&bad, 10, &model, dim).is_err());
+        }
+
+        // Verify bit-exact tie-break behavior on multi-model rows (both cached and uncached)
+        // with heavy score ties and zero-query tie-breaks.
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(directory.path()).unwrap();
+        let model = "matrix-parallel-branch";
+        let dim = 16_usize;
+        let mut rng = 777_u64;
+        let prototype: Vec<f32> = (0..dim).map(|_| next_rand_unit(&mut rng)).collect();
+        let mut vectors = Vec::with_capacity(700);
+        for i in 0..700 {
+            if i % 5 == 0 {
+                vectors.push(vec![0.0; dim]);
+            } else if i % 3 == 0 {
+                vectors.push(prototype.iter().map(|x| x * (1 + i % 4) as f32).collect());
+            } else {
+                vectors.push(prototype.clone());
+            }
+        }
+        seed_active_vectors(&mut store, model, dim, &vectors, model);
+        let index = VectorIndex::new(&store);
+        let queries = [prototype.clone(), vec![0.0; dim]];
+        for q in &queries {
+            for limit in [0_usize, 1, 7, 50, 333, 700, 900] {
+                let cached = index.search_for_provider(q, limit, model, dim).unwrap();
+                let cached_warm = index.search_for_provider(q, limit, model, dim).unwrap();
+                let uncached = index
+                    .search_for_provider_uncached(q, limit, model, dim)
+                    .unwrap();
+                assert_bit_identical(&cached, &uncached);
+                assert_bit_identical(&cached_warm, &uncached);
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_cache_invalidates_on_vector_write_lifecycle_and_merge() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(directory.path()).unwrap();
+        let model = format!("matrix-inv-{}", uuid::Uuid::new_v4().simple());
+        let dim = 4;
+        let vectors = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+            vec![1.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.5, 0.5, 0.0],
+        ];
+        let ids = seed_active_vectors(&mut store, &model, dim, &vectors, &model);
+        let query = [1.0, 0.2, 0.0, 0.0];
+        let first = VectorIndex::new(&store)
+            .search_for_provider(&query, 10, &model, dim)
+            .unwrap();
+        assert_bit_identical(
+            &first,
+            &VectorIndex::new(&store)
+                .search_for_provider_uncached(&query, 10, &model, dim)
+                .unwrap(),
+        );
+
+        // 1. Vector write advances G and must be visible immediately; only one slot kept.
+        VectorIndex::new(&store)
+            .upsert_embedding(
+                &ids[1].0,
+                &ids[1].1,
+                &[1.0, 0.0, 0.0, 0.0],
+                &unit_content_hash(&store, &ids[1].0),
+                &model,
+            )
+            .unwrap();
+        let after_upsert = VectorIndex::new(&store)
+            .search_for_provider(&query, 10, &model, dim)
+            .unwrap();
+        assert_bit_identical(
+            &after_upsert,
+            &VectorIndex::new(&store)
+                .search_for_provider_uncached(&query, 10, &model, dim)
+                .unwrap(),
+        );
+        let row1 = after_upsert
+            .iter()
+            .find(|c| c.knowledge_id == ids[1].0)
+            .unwrap();
+        assert_eq!(
+            row1.score.to_bits(),
+            cosine_similarity(&query, &[1.0, 0.0, 0.0, 0.0]).to_bits(),
+            "updated vector must be scored from fresh matrix"
+        );
+        assert_eq!(matrix_cache_slot_count_for_model(&model, dim), 1);
+
+        // 2. Canonical revise moves head revision: old revision vector must vanish.
+        let target = ids[2].0.clone();
+        let old_rev = ids[2].1.clone();
+        CanonicalEngine::new(&mut store)
+            .publish(
+                target.clone(),
+                CanonicalPayload::Concept {
+                    name: "revised concept".into(),
+                    aliases: vec![],
+                    summary: "revised summary with enough prose content for canonical validation."
+                        .into(),
+                },
+                Some(old_rev.clone()),
+                CommandControl::new("vector-cache-test", "revise", "revise-1"),
+            )
+            .unwrap();
+        let after_revise = VectorIndex::new(&store)
+            .search_for_provider(&[0.0, 0.0, 1.0, 0.0], 10, &model, dim)
+            .unwrap();
+        assert!(!after_revise.iter().any(|c| c.revision_id == old_rev));
+        assert!(!after_revise.iter().any(|c| c.knowledge_id == target));
+        assert_bit_identical(
+            &after_revise,
+            &VectorIndex::new(&store)
+                .search_for_provider_uncached(&[0.0, 0.0, 1.0, 0.0], 10, &model, dim)
+                .unwrap(),
+        );
+        assert_eq!(matrix_cache_slot_count_for_model(&model, dim), 1);
+
+        // 3. Merge removes duplicate from active JOIN: cached matrix must not return it.
+        crate::consolidate::merge_objects(
+            &mut store,
+            &ids[0].0,
+            &ids[3].0,
+            "matrix cache merge invalidation",
+        )
+        .unwrap();
+        let after_merge = VectorIndex::new(&store)
+            .search_for_provider(&query, 10, &model, dim)
+            .unwrap();
+        assert!(!after_merge.iter().any(|c| c.knowledge_id == ids[3].0));
+        assert_bit_identical(
+            &after_merge,
+            &VectorIndex::new(&store)
+                .search_for_provider_uncached(&query, 10, &model, dim)
+                .unwrap(),
+        );
+        assert_eq!(matrix_cache_slot_count_for_model(&model, dim), 1);
+
+        // 4. Lifecycle mark_stale flips vector_state; search returns empty and stays consistent.
+        mark_stale(&store).unwrap();
+        let stale = VectorIndex::new(&store)
+            .search_for_provider(&query, 10, &model, dim)
+            .unwrap();
+        assert!(stale.is_empty());
+        assert_bit_identical(
+            &stale,
+            &VectorIndex::new(&store)
+                .search_for_provider_uncached(&query, 10, &model, dim)
+                .unwrap(),
+        );
+        set_meta_on(store.connection(), "vector_state", "ready").unwrap();
+        crate::retrieval::advance_retrieval_generation(store.connection()).unwrap();
+        let restored = VectorIndex::new(&store)
+            .search_for_provider(&query, 10, &model, dim)
+            .unwrap();
+        assert!(!restored.is_empty());
+
+        // 5. Two different DB directories sharing the same G and model/dim never cross-pollute.
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let mut store_a = crate::Store::open(dir_a.path()).unwrap();
+        let mut store_b = crate::Store::open(dir_b.path()).unwrap();
+        let share_model = format!("matrix-share-{}", uuid::Uuid::new_v4().simple());
+        let only_a = seed_active_vectors(
+            &mut store_a,
+            &share_model,
+            4,
+            &[vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+            "db-a",
+        );
+        let only_b = seed_active_vectors(
+            &mut store_b,
+            &share_model,
+            4,
+            &[vec![0.0, 1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0, 0.0]],
+            "db-b",
+        );
+        for s in [&store_a, &store_b] {
+            set_meta_on(s.connection(), "retrieval_generation", "42").unwrap();
+        }
+        let index_a = VectorIndex::new(&store_a);
+        let index_b = VectorIndex::new(&store_b);
+        for _ in 0..2 {
+            let ra = index_a
+                .search_for_provider(&[1.0, 0.0, 0.0, 0.0], 10, &share_model, 4)
+                .unwrap();
+            let rb = index_b
+                .search_for_provider(&[1.0, 0.0, 0.0, 0.0], 10, &share_model, 4)
+                .unwrap();
+            assert_bit_identical(
+                &ra,
+                &index_a
+                    .search_for_provider_uncached(&[1.0, 0.0, 0.0, 0.0], 10, &share_model, 4)
+                    .unwrap(),
+            );
+            assert_bit_identical(
+                &rb,
+                &index_b
+                    .search_for_provider_uncached(&[1.0, 0.0, 0.0, 0.0], 10, &share_model, 4)
+                    .unwrap(),
+            );
+        }
+        let ra_top = index_a
+            .search_for_provider(&[1.0, 0.0, 0.0, 0.0], 1, &share_model, 4)
+            .unwrap()
+            .remove(0)
+            .knowledge_id;
+        let rb_top = index_b
+            .search_for_provider(&[1.0, 0.0, 0.0, 0.0], 1, &share_model, 4)
+            .unwrap()
+            .remove(0)
+            .knowledge_id;
+        assert_ne!(ra_top, rb_top, "distinct DBs must not share top candidate");
+        assert!(only_a.iter().any(|(id, _)| *id == ra_top));
+        assert!(only_b.iter().any(|(id, _)| *id == rb_top));
+        assert!(!only_a.iter().any(|(id, _)| *id == rb_top));
+        assert!(!only_b.iter().any(|(id, _)| *id == ra_top));
+        assert_eq!(
+            matrix_cache_slot_count_for_model(&share_model, 4),
+            2,
+            "two distinct DB files coexist in cache slots"
+        );
+
+        // 6. Two Store connections (writer + read-only) to the same DB share cache safely.
+        let ro_store = crate::Store::open_read_only(dir_a.path()).unwrap();
+        let ro_index = VectorIndex::new(&ro_store);
+        let ro_hit = ro_index
+            .search_for_provider(&[1.0, 0.0, 0.0, 0.0], 10, &share_model, 4)
+            .unwrap();
+        assert_bit_identical(
+            &ro_hit,
+            &index_a
+                .search_for_provider_uncached(&[1.0, 0.0, 0.0, 0.0], 10, &share_model, 4)
+                .unwrap(),
+        );
+    }
+
+    fn unit_content_hash(store: &Store, kid: &KnowledgeId) -> ContentHash {
+        let hash: String = store
+            .connection()
+            .query_row(
+                "SELECT content_hash FROM canonical_vector_unit WHERE knowledge_id=?1",
+                [kid.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        ContentHash::from_value(hash).unwrap()
+    }
+
+    #[test]
+    fn matrix_cache_concurrent_reads_safe() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(directory.path()).unwrap();
+        let model = format!("matrix-conc-{}", uuid::Uuid::new_v4().simple());
+        let dim = 32;
+        let mut rng = 42_u64;
+        let vectors: Vec<Vec<f32>> = (0..128)
+            .map(|_| (0..dim).map(|_| next_rand_unit(&mut rng)).collect())
+            .collect();
+        seed_active_vectors(&mut store, &model, dim, &vectors, &model);
+        let index = VectorIndex::new(&store);
+        index
+            .search_for_provider(&vectors[0], 20, &model, dim)
+            .unwrap();
+        let queries: Vec<Vec<f32>> = vectors.iter().take(8).cloned().collect();
+        let expected: Vec<Vec<VectorCandidate>> = queries
+            .iter()
+            .map(|q| {
+                index
+                    .search_for_provider_uncached(q, 20, &model, dim)
+                    .unwrap()
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let path = directory.path().to_path_buf();
+                let model = &model;
+                let queries = &queries;
+                let expected = &expected;
+                scope.spawn(move || {
+                    let ro = crate::Store::open_read_only(&path).unwrap();
+                    let ro_index = VectorIndex::new(&ro);
+                    for iter in 0..25 {
+                        let qi = (t + iter) % queries.len();
+                        let limit = if iter % 3 == 0 { 5 } else { 20 };
+                        let got = ro_index
+                            .search_for_provider(&queries[qi], limit, model, dim)
+                            .unwrap();
+                        assert_bit_identical(&got, &expected[qi][..limit]);
+                    }
+                });
+            }
+        });
+        assert_eq!(matrix_cache_slot_count_for_model(&model, dim), 1);
+    }
+
+    /// Reproducible benchmark:
+    /// `cargo test -p gswiki-engine --lib vector::tests::bench_vector_matrix_cache -- --ignored --nocapture`
+    /// Optional real clone DB: `GSWIKI_BENCH_DB=/path/to/gswiki.db` (or its parent directory).
+    /// Without `GSWIKI_BENCH_DB`, seeds 50,000 synthetic 1024-dim vectors in a temp DB.
+    #[test]
+    #[ignore]
+    fn bench_vector_matrix_cache() {
+        use std::time::Instant;
+
+        fn summarize(mut samples: Vec<f64>) -> (f64, f64, f64) {
+            samples.sort_by(f64::total_cmp);
+            let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+            let p50 = samples[samples.len() / 2];
+            let idx = ((samples.len() * 95) / 100).min(samples.len() - 1);
+            let p95 = samples[idx];
+            (p50, p95, mean)
+        }
+
+        let limit = 100_usize;
+        let env_db = std::env::var("GSWIKI_BENCH_DB")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let (_synthetic_guard, store) = if let Some(db_path) = env_db {
+            let path = std::path::PathBuf::from(db_path);
+            let root = if path.is_file() || path.file_name().is_some_and(|name| name == "gswiki.db")
+            {
+                path.parent().unwrap().to_path_buf()
+            } else {
+                path
+            };
+            (None, Store::open_read_only(&root).unwrap())
+        } else {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let model = "bench-synth";
+            let dim = 1024_usize;
+            let rows = 50_000_usize;
+            let now = chrono::Utc::now().to_rfc3339();
+            let hash = ContentHash::from_bytes(b"synthetic-bench-unit")
+                .as_str()
+                .to_owned();
+            let mut rng = 0x1234_5678_9abc_def0_u64;
+            {
+                let tx = store.connection().unchecked_transaction().unwrap();
+                {
+                    let mut ko_stmt = tx
+                        .prepare(
+                            "INSERT INTO knowledge_object(knowledge_id,kind,state,head_revision,revision_no,created_at,updated_at)
+                             VALUES (?1,'topic','active',?2,1,?3,?3)",
+                        )
+                        .unwrap();
+                    let mut unit_stmt = tx
+                        .prepare(
+                            "INSERT INTO canonical_vector_unit(knowledge_id,revision_id,unit_kind,text,content_hash,updated_at)
+                             VALUES (?1,?2,'topic','synthetic benchmark unit text body',?3,?4)",
+                        )
+                        .unwrap();
+                    let mut vec_stmt = tx
+                        .prepare(
+                            "INSERT INTO canonical_search_vector(knowledge_id,revision_id,model,dim,embedding,content_hash,commit_seq,created_at)
+                             VALUES (?1,?2,?3,?4,?5,?6,0,?7)",
+                        )
+                        .unwrap();
+                    let mut floats = vec![0.0_f32; dim];
+                    for i in 0..rows {
+                        let kid = format!("kno_bench_{i:08}");
+                        let rid = format!("rev_bench_{i:08}");
+                        for f in &mut floats {
+                            *f = next_rand_unit(&mut rng);
+                        }
+                        let blob = pack_f32(&floats);
+                        ko_stmt.execute(rusqlite::params![kid, rid, now]).unwrap();
+                        unit_stmt
+                            .execute(rusqlite::params![kid, rid, hash, now])
+                            .unwrap();
+                        vec_stmt
+                            .execute(rusqlite::params![
+                                kid, rid, model, dim as i64, blob, hash, now
+                            ])
+                            .unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+            }
+            set_meta_on(store.connection(), "vector_model", model).unwrap();
+            set_meta_on(store.connection(), "vector_dim", &dim.to_string()).unwrap();
+            set_meta_on(store.connection(), "vector_state", "ready").unwrap();
+            crate::retrieval::advance_retrieval_generation(store.connection()).unwrap();
+            (Some(dir), store)
+        };
+
+        let model = meta_value_on(store.connection(), "vector_model")
+            .unwrap()
+            .expect("vector_model metadata must exist for benchmark");
+        let dim: usize = meta_value_on(store.connection(), "vector_dim")
+            .unwrap()
+            .expect("vector_dim metadata must exist")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            meta_value_on(store.connection(), "vector_state")
+                .unwrap()
+                .as_deref(),
+            Some("ready"),
+            "vector_state must be ready for benchmark"
+        );
+
+        // 30 query vectors sampled from real stored embeddings (cycled if corpus < 30).
+        let raw_queries: Vec<Vec<u8>> = store
+            .connection()
+            .prepare(
+                "SELECT v.embedding FROM canonical_search_vector v
+                 JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+                   AND ko.head_revision=v.revision_id AND ko.state='active'
+                 WHERE v.model=?1 AND v.dim=?2 ORDER BY v.knowledge_id LIMIT 30",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![model, dim as i64], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            !raw_queries.is_empty(),
+            "benchmark needs at least one vector"
+        );
+        let queries: Vec<Vec<f32>> = (0..30)
+            .map(|i| unpack_f32(&raw_queries[i % raw_queries.len()]))
+            .collect();
+
+        let index = VectorIndex::new(&store);
+        let cold_start = Instant::now();
+        let cold = index
+            .search_for_provider(&queries[0], limit, &model, dim)
+            .unwrap();
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Correctness gate: cached hits must be bit-identical to uncached SQL reference.
+        let mut expected_uncached = Vec::with_capacity(30);
+        for q in &queries {
+            let cached = index.search_for_provider(q, limit, &model, dim).unwrap();
+            let uncached = index
+                .search_for_provider_uncached(q, limit, &model, dim)
+                .unwrap();
+            assert_bit_identical(&cached, &uncached);
+            expected_uncached.push(uncached);
+        }
+        assert_eq!(cold.len(), expected_uncached[0].len());
+
+        let mut cached_ms = Vec::with_capacity(30);
+        for q in &queries {
+            let start = Instant::now();
+            let got =
+                std::hint::black_box(index.search_for_provider(q, limit, &model, dim).unwrap());
+            cached_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(got.len(), limit.min(expected_uncached[0].len()));
+        }
+        let mut uncached_ms = Vec::with_capacity(30);
+        for q in &queries {
+            let start = Instant::now();
+            std::hint::black_box(
+                index
+                    .search_for_provider_uncached(q, limit, &model, dim)
+                    .unwrap(),
+            );
+            uncached_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        for (q, uncached) in queries.iter().zip(expected_uncached.iter()) {
+            let cached = index.search_for_provider(q, limit, &model, dim).unwrap();
+            assert_bit_identical(&cached, uncached);
+        }
+
+        let (c_p50, c_p95, c_mean) = summarize(cached_ms);
+        let (u_p50, u_p95, u_mean) = summarize(uncached_ms);
+        println!("\n=== bench_vector_matrix_cache ===");
+        println!("model={model} dim={dim} limit={limit} iterations=30");
+        println!("uncached_full_sql : p50={u_p50:.3} ms  p95={u_p95:.3} ms  mean={u_mean:.3} ms");
+        println!("matrix_cache_hit  : p50={c_p50:.3} ms  p95={c_p95:.3} ms  mean={c_mean:.3} ms");
+        println!("cold_matrix_build : {cold_ms:.3} ms");
+        println!(
+            "speedup           : p50={:.1}x  mean={:.1}x",
+            u_p50 / c_p50,
+            u_mean / c_mean
+        );
+    }
+
+    #[test]
+    fn matrix_cache_concurrent_cold_miss_builds_once() {
+        use std::sync::Barrier;
+        let directory = tempfile::tempdir().unwrap();
+        let mut setup = crate::Store::open(directory.path()).unwrap();
+        let model = "single-flight-stampede-model";
+        let dim = 8_usize;
+        let vectors: Vec<Vec<f32>> = (0..1200)
+            .map(|i| vec![(i % 7 + 1) as f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+            .collect();
+        seed_active_vectors(&mut setup, model, dim, &vectors, model);
+        let path = directory.path().to_path_buf();
+        drop(setup);
+
+        let builds_before = matrix_cache_build_count();
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..8 {
+                let b = Arc::clone(&barrier);
+                let p = path.clone();
+                handles.push(scope.spawn(move || {
+                    let store = crate::Store::open(&p).unwrap();
+                    let idx = VectorIndex::new(&store);
+                    let q = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+                    b.wait();
+                    idx.search_for_provider(&q, 10 + (t % 3), model, dim)
+                        .unwrap()
+                }));
+            }
+            for h in handles {
+                let out = h.join().unwrap();
+                assert!(!out.is_empty());
+            }
+        });
+        let builds_after = matrix_cache_build_count();
+        assert_eq!(
+            builds_after - builds_before,
+            1,
+            "cold concurrent miss must build matrix exactly once, got delta {}",
+            builds_after - builds_before
+        );
+    }
+
+    #[test]
+    fn is_usable_matches_full_state_across_lifecycle_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(dir.path()).unwrap();
+        let model = "usable-eq-model";
+        let dim = 4_usize;
+        let provider = Some((model.to_owned(), dim));
+        assert!(!is_usable(&store, None).unwrap());
+        assert!(!is_usable(&store, provider.clone()).unwrap());
+        seed_active_vectors(
+            &mut store,
+            model,
+            dim,
+            &[vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 2.0, 0.0, 0.0]],
+            "useed",
+        );
+        let st = state(&store, provider.clone()).unwrap();
+        assert!(st.usable);
+        assert!(is_usable(&store, provider.clone()).unwrap());
+        assert_eq!(
+            is_usable(&store, Some(("other-model".into(), dim))).unwrap(),
+            state(&store, Some(("other-model".into(), dim)))
+                .unwrap()
+                .usable
+        );
+        mark_stale(&store).unwrap();
+        assert!(!is_usable(&store, provider.clone()).unwrap());
+        assert_eq!(
+            is_usable(&store, provider.clone()).unwrap(),
+            state(&store, provider.clone()).unwrap().usable
         );
     }
 }
