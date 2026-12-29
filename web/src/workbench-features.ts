@@ -174,7 +174,8 @@ export async function mountWorkbenchFeatures(): Promise<void> {
     });
 
     const onSearchRendered = createSearchExposureHandler(
-      (path, body) => postJson(path, body),
+      // [修改内容→影响范围→验证方式] 后台曝光回执 401/403 由上层 catch 静默忽略，不触发全局登录框
+      (path, body) => postJson(path, body, { suppressUnauthorizedPrompt: true }),
       doc,
       () => deps.state.memoryScope ?? null,
     );

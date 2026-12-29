@@ -59,6 +59,9 @@ const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 export interface ApiOptions {
   /** Abort after this many milliseconds. Defaults to 30s for normal reads. */
   timeoutMs?: number;
+  /** Best-effort background calls (e.g. exposure receipts) handle 401/403 themselves
+   * without popping the global login dialog on anonymous loopback clients. */
+  suppressUnauthorizedPrompt?: boolean;
 }
 
 export async function api<T>(
@@ -87,7 +90,10 @@ export async function api<T>(
       signal: init?.signal ?? controller.signal,
     });
     const body = await response.json().catch(() => ({}));
-    if (response.status === 401 || (response.status === 403 && !bearerToken && !csrfToken)) {
+    if (
+      !options.suppressUnauthorizedPrompt &&
+      (response.status === 401 || (response.status === 403 && !bearerToken && !csrfToken))
+    ) {
       unauthorizedHandler?.();
     }
     if (!response.ok) {
