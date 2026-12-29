@@ -77,8 +77,9 @@ const CLOUD_FRAGMENT = `
     vec2 uv = gl_PointCoord * 2.0 - 1.0;
     float r2 = dot(uv, uv);
     if (r2 > 1.0) discard;
-    float gaussian = exp(-3.6 * r2);
-    float alpha = gaussian * smoothstep(1.0, 0.35, r2) * vColor.a;
+    // [修改内容→影响范围→验证方式] 柔化高斯边缘衰减（(1-r2) 边界归零）并略提不透明度，使云团更饱满可辨
+    float gaussian = exp(-2.8 * r2) * (1.0 - r2);
+    float alpha = min(1.0, gaussian * vColor.a * 1.45);
     vec3 color = mix(vColor.rgb, vec3(1.0), vSelected * 0.2);
     gl_FragColor = vec4(color, alpha);
   }
@@ -304,8 +305,8 @@ export class GaussianSplatRenderer {
         colors[index * 4] = Math.min(color.r * lightness, 1);
         colors[index * 4 + 1] = Math.min(color.g * lightness, 1);
         colors[index * 4 + 2] = Math.min(color.b * lightness, 1);
-        colors[index * 4 + 3] = (splat.rgba[3] / 255) * (0.55 + seeded(index, 11) * 0.4);
-        sizes[index] = 0.085 + seeded(index, 12) * 0.095;
+        colors[index * 4 + 3] = (splat.rgba[3] / 255) * (0.72 + seeded(index, 11) * 0.26);
+        sizes[index] = 0.12 + seeded(index, 12) * 0.13;
         delays[index] = Math.min(nodeIndex * 0.018 + seeded(index, 13) * 0.32, 0.65);
         this.particleOwners[index] = splat.knowledge_id;
       }
@@ -463,7 +464,8 @@ export class GaussianSplatRenderer {
       this.currentSplats.forEach((splat) => box.expandByPoint(new THREE.Vector3(...splat.center)));
       box.getCenter(this.center);
       const size = box.getSize(new THREE.Vector3());
-      this.fittedDistance = Math.max(7, size.length() * 1.25 + 4);
+      // [修改内容→影响范围→验证方式] 收紧远景留白，让知识云在舞台中央占据更饱满视野
+      this.fittedDistance = Math.max(5.5, size.length() * 0.98 + 2.6);
     }
     this.controls.target.copy(this.center);
     this.camera.position.set(this.center.x, this.center.y + this.fittedDistance * 0.2, this.center.z + this.fittedDistance);
