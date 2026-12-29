@@ -12,7 +12,7 @@ import { loadSettings, bindSettings } from './settings';
 import { refreshHealth, loadOps, bindOps } from './ops';
 import { api, setBearerToken, setCsrfToken, setUnauthorizedHandler, restoreBearerToken } from './api';
 import { loadRenderer } from './lazy-renderer';
-import { switchLeftTab, applyListViewMode, memoryScopeForValue, WORKBENCH_TABS, type WorkbenchTab } from './workbench-layout';
+import { switchLeftTab, applyListViewMode, memoryScopeForValue, WORKBENCH_TABS, isEditableTarget, type WorkbenchTab } from './workbench-layout';
 import { mountWorkbenchFeatures } from './workbench-features';
 import { dismissImportDialog } from './import-panel';
 import { mountBrainWorkbench, refreshBrainWorkbench } from './brain-workbench';
@@ -194,7 +194,8 @@ function bindEvents() {
     catch (error) { view.textContent = error instanceof Error ? error.message : String(error); }
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === '/' && document.activeElement !== element('search-input')) {
+    if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey
+      && !isEditableTarget(event.target) && document.activeElement !== element('search-input')) {
       event.preventDefault();
       element<HTMLInputElement>('search-input').focus();
     }

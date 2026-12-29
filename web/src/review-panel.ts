@@ -4,7 +4,7 @@
  * 副作用说明：模块内缓存仅保存待重试 event_id/occurredAt 与展开摘要；按钮 onclick 覆写幂等，无定时器；
  * scope-changed 监听在重复 mount 时先解绑旧回调再绑定新回调，保持单实例。
  */
-import { reviewStatusLabel, searchScopeSummary, recallStatusLabel } from './present';
+import { reviewStatusLabel, searchScopeSummary, recallStatusLabel, formatLocalDateTime } from './present';
 import { payloadBody } from './payload';
 
 export interface ReviewMemoryScope {
@@ -405,7 +405,7 @@ export async function handleSubmitReview(
   try {
     const dueAt = await pending;
     reviewCardErrors.delete(id);
-    renderDueReviews(`下次复习：${dueAt}`);
+    renderDueReviews(`下次复习：${formatLocalDateTime(String(dueAt ?? ''))}`);
   } catch (error) {
     reviewCardErrors.set(id, `评分未保存：${errorText(error)}（点击原按钮重试，沿用同一事件 ID）`);
     renderDueReviews();

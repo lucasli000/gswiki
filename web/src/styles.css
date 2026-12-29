@@ -1297,6 +1297,145 @@ body.no-webgl #canvas, body.no-webgl .scene-tools, body.no-webgl .scene-vignette
   color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere;
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+   第二轮深度排版与原生控件质感治理（2026-12-29）
+   [修改内容→影响范围→验证方式] 依据 CDP 全界面量化巡检（详情/任务/接入/审计/设置/帮助/导入实测）
+   消除 7–9px 遗留蚂蚁字与 .proposal-badge 7px 字号外溢；引入 color-scheme 使原生下拉弹出层、
+   复选框与滚动条跟随深浅主题；统一次级按钮、状态徽章、证据卡、审计步骤与设置表单可读层级。
+   验证：ux-deep-polish.test.mjs + CDP 巡检 tinyCount 显著收敛 + 真实深浅主题截图复核。
+   ══════════════════════════════════════════════════════════════════════ */
+:root { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+/* 细腻的统一滚动条（webkit 系浏览器与 Firefox 同时生效） */
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 28%, transparent) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--muted) 26%, transparent); border-radius: 999px; }
+*::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted) 46%, transparent); }
+
+/* 按钮平滑过渡（长属性写法，不影响抽屉 transform 位移过渡） */
+button { transition-property: background-color, border-color, color, box-shadow, opacity; transition-duration: .15s; transition-timing-function: ease; }
+
+/* 导航轨标签与抽屉头 */
+.rail-button span { font-size: 10px; }
+.drawer-eyebrow { font-size: 10px; letter-spacing: 1.1px; font-weight: 560; color: var(--muted); }
+.drawer > header { padding: 16px 18px 10px; flex-shrink: 0; }
+.drawer > header h2 { font-size: 16px; font-weight: 600; margin: 3px 0 0; }
+.drawer > header h2 b, .reader-library > header h2 b { font-size: 10.5px; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 7px; }
+.drawer-close { width: 30px; height: 30px; font-size: 20px; flex: 0 0 auto; }
+
+/* 次级按钮基线：告别 9px 灰字，统一可读玻璃次级按钮 */
+.secondary-button {
+  font-size: 11.5px; line-height: 1.25; color: var(--text);
+  background: color-mix(in srgb, var(--surface-solid) 76%, transparent);
+  border-color: var(--glass-border);
+}
+.secondary-button:hover { color: var(--blue); background: color-mix(in srgb, var(--blue) 10%, var(--surface-solid)); border-color: color-mix(in srgb, var(--blue) 28%, var(--line)); }
+
+/* 详情浮窗阅读层级 */
+.kind-label { font-size: 10.5px; letter-spacing: .2px; font-weight: 560; padding: 3px 9px; border-radius: 999px; text-transform: none; }
+.detail-heading { padding: 4px 20px 14px; }
+.detail-heading h2 { font-size: 18px; line-height: 1.38; margin: 9px 0 8px; }
+.detail-heading code { font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.detail-heading button { max-width: 100%; cursor: pointer; }
+.tabs { padding: 0 14px; gap: 4px; }
+.tabs button { font-size: 12px; padding: 10px 8px; }
+.tabs b { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; }
+.tab-pane h3, .inspector-drawer .tab-pane h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 16px 0 8px; }
+.detail-summary { font-size: 12.5px; line-height: 1.72; color: var(--text); }
+.meta-row { gap: 10px; margin-top: 12px; }
+.meta-row span {
+  font-size: 10.5px; padding: 10px 11px; border-radius: 11px; color: var(--muted);
+  background: color-mix(in srgb, var(--soft) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 70%, transparent);
+}
+.meta-row b { font-size: 12px; font-weight: 560; color: var(--text); margin-top: 5px; overflow-wrap: anywhere; line-height: 1.4; }
+.summary-provenance { font-size: 10.5px; color: var(--muted); margin-top: 8px; }
+.summary-draft span { font-size: 10.5px; }
+.summary-draft p { font-size: 11.5px; line-height: 1.62; color: var(--text); }
+.hash { font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); line-height: 1.5; }
+.relation-item { font-size: 11.5px; padding: 9px 11px; background: color-mix(in srgb, var(--soft) 72%, transparent); border-radius: 0 10px 10px 0; margin-bottom: 8px; }
+.relation-item b { font-size: 10.5px; margin-bottom: 3px; }
+.evidence-card {
+  background: color-mix(in srgb, var(--surface-solid) 72%, transparent);
+  border-color: var(--glass-border); border-radius: 12px; padding: 12px; margin-bottom: 9px;
+}
+.evidence-card p { font-size: 12px; line-height: 1.65; color: var(--text); }
+.evidence-card code, .evidence-card small { font-size: 10.5px; line-height: 1.5; }
+
+/* 审计抽屉：可读哈希、步骤名与时间线 */
+.audit-state {
+  font-size: 12px; padding: 11px 13px; border-radius: 11px;
+  background: color-mix(in srgb, var(--soft) 72%, transparent); border: 1px solid var(--glass-border);
+}
+.audit-state strong { font-size: 12px; }
+.audit-meta { margin: 14px 0 18px; }
+.audit-meta span { font-size: 10px; letter-spacing: .7px; font-weight: 560; color: var(--muted); margin: 12px 0 5px; }
+.audit-meta code {
+  font-size: 11px; color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.5;
+  background: color-mix(in srgb, var(--soft) 62%, transparent); border: 1px solid color-mix(in srgb, var(--glass-border) 65%, transparent);
+  padding: 6px 9px; border-radius: 8px; overflow-wrap: anywhere;
+}
+.trace-step { font-size: 11.5px; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; padding-bottom: 14px; line-height: 1.45; }
+.trace-step b { font-size: 12px; font-weight: 600; color: var(--text); }
+.trace-step > span { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.trace-step small { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; }
+#manifest-view { font-size: 11px; line-height: 1.55; background: color-mix(in srgb, var(--soft) 65%, transparent); border: 1px solid var(--glass-border); }
+.audit-note { font-size: 11px; color: var(--muted); line-height: 1.6; }
+
+/* 通用徽章 / 提案 / 任务 / 接入暂存卡：彻底消除 7–9px 字号 */
+.proposal-badge { font-size: 10.5px; line-height: 1.3; padding: 3px 8px; border-radius: 999px; font-weight: 530; }
+.proposal-top strong { font-size: 12px; font-weight: 600; }
+.proposal-card, .pair-card, .evaluation-card {
+  padding: 12px 13px; margin-bottom: 10px; border-radius: 13px;
+  background: color-mix(in srgb, var(--surface-solid) 72%, transparent); border-color: var(--glass-border);
+}
+.proposal-card p { font-size: 12px; line-height: 1.6; color: var(--text); margin: 8px 0; }
+.proposal-card small { font-size: 10.5px; color: var(--muted); line-height: 1.55; }
+.pair-card { font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+.pair-card span { font-size: 10.5px; color: var(--muted); }
+.evaluation-card { font-size: 11px; color: var(--muted); line-height: 1.5; }
+.proposal-actions { gap: 8px; margin-top: 10px; }
+.proposal-actions button {
+  font-size: 11.5px; min-height: 30px; padding: 7px 10px; border-radius: 9px;
+  color: var(--text); background: color-mix(in srgb, var(--surface-solid) 82%, transparent); border-color: var(--glass-border);
+}
+.proposal-actions .apply-proposal { color: var(--blue); background: color-mix(in srgb, var(--blue) 10%, var(--surface-solid)); border-color: color-mix(in srgb, var(--blue) 25%, var(--line)); }
+
+.job-row .job-state.job-state-succeeded { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
+.job-row .job-state.job-state-failed { color: #d56473; background: color-mix(in srgb, #d56473 13%, transparent); }
+.job-row .job-state.job-state-running { color: var(--blue); background: color-mix(in srgb, var(--blue) 13%, transparent); }
+.proposal-card.job-row { padding: 12px 13px; margin: 0 0 10px; }
+.proposal-card.job-row .proposal-top { align-items: center; justify-content: space-between; }
+.proposal-card.job-row .proposal-top strong { font-size: 12.5px; }
+.proposal-card.job-row p.job-progress { font-size: 11.5px; color: var(--muted); margin: 8px 0 0; line-height: 1.5; }
+
+/* 工坊抽屉与运维指标 */
+.pipeline-strip { font-size: 10.5px; flex-wrap: wrap; gap: 6px; padding: 10px 12px; background: color-mix(in srgb, var(--soft) 65%, transparent); border: 1px solid color-mix(in srgb, var(--glass-border) 60%, transparent); }
+.diagnostic-metric { font-size: 10.5px; padding: 10px 8px; border-color: var(--glass-border); background: color-mix(in srgb, var(--surface-solid) 66%, transparent); }
+.diagnostic-metric b { font-size: 16px; }
+.workshop-heading { font-size: 11.5px; }
+.workshop-heading b { font-size: 10.5px; }
+.ops-card span, .ops-metrics span, .ops-types span { font-size: 10.5px; }
+.ops-card small { font-size: 10.5px; }
+.relation-legend .legend-note { font-size: 10.5px; color: var(--muted); }
+.ops-hint, .skill-conflicts .conflict-row { font-size: 11px; }
+.reader-doc-item span { font-size: 11px; }
+.reader-library > footer { font-size: 10.5px; }
+
+/* 设置抽屉表单质感 */
+.settings-badge { font-size: 10.5px; padding: 3px 9px; }
+.settings-role { background: color-mix(in srgb, var(--surface-solid) 72%, transparent); border-color: var(--glass-border); border-radius: 14px; padding: 14px 15px; }
+.settings-role label { font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+.settings-role input:not([type="checkbox"]), .settings-role select {
+  background: color-mix(in srgb, var(--surface-solid) 82%, transparent); border-color: var(--glass-border);
+  font-size: 12px; padding: 8px 10px; color: var(--text);
+}
+.settings-check { font-size: 11px; }
+.settings-actions button { font-size: 11.5px; min-height: 34px; }
+.settings-vector span { font-size: 10.5px; }
+
 @media (max-width: 900px) {
   #app #workbench-left.floating-panel,
   #app #workbench-left.floating-panel:has(#left-tab-brain:not(.hidden)) {

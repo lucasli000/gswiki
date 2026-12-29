@@ -248,5 +248,5 @@ export interface SettingsResponse {
     index_model: string | null;
     index_dim: number | null;
   };
-  config_path: string;
+  config_path?: string;
 }

@@ -68,3 +68,11 @@ export function applyListViewMode(options: {
   }
   return showList;
 }
+
+/** 判断键盘事件目标是否为正在输入的表单控件（避免 "/" 快捷键抢走输入框光标）。 */
+export function isEditableTarget(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: unknown; isContentEditable?: unknown };
+  const tag = String(el.tagName ?? '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable === true;
+}

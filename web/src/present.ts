@@ -275,3 +275,19 @@ export function lineDiff(current: string, proposed: string): DiffLine[] {
   while (j < n) out.push({ type: 'added', text: b[j++] });
   return out;
 }
+
+/** 将 ISO 时间格式化为本地 YYYY-MM-DD HH:mm（无 T/毫秒，非法输入原样返回）。 */
+export function formatLocalDateTime(value: string): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** /settings/models 未必返回 config_path，缺字段时显示可读兜底而非 undefined。 */
+export function formatConfigSourceText(settings?: { config_path?: string } | null): string {
+  const p = typeof settings?.config_path === 'string' ? settings.config_path.trim() : '';
+  return p ? `配置文件：${p}` : '本地模型配置文件（服务端托管）';
+}

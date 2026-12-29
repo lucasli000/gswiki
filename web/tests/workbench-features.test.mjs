@@ -474,7 +474,9 @@ test('DOM review flow: title+badge only until expand, rating disables while pend
   assert.equal(bodies[0].body.quality, 3);
   assert.deepEqual(bodies[0].body.memory_scope, { scope_type: 'harness', scope_id: 'dsh' });
   assert.ok(!list.textContent.includes('复习标题'), 'reviewed card removed');
-  assert.ok(list.textContent.includes('下次复习：2027-02-01T00:00:00Z'));
+  const { formatLocalDateTime } = present;
+  assert.ok(list.textContent.includes(`下次复习：${formatLocalDateTime('2027-02-01T00:00:00Z')}`), '下次复习显示本地格式化时间而非原始 ISO');
+  assert.ok(!list.textContent.includes('2027-02-01T00:00:00'), '下次复习不再包含原始 T 分隔 ISO');
 });
 
 test('DOM governance flow: unhides panel, keeps draft in reviewDrafts and disables gated publish', async () => {

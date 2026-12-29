@@ -3,6 +3,7 @@
 import { element, toast, setLoading } from './state';
 import { api } from './api';
 import { runJob } from './jobs';
+import { formatConfigSourceText } from './present';
 import type { SettingsResponse, ProviderStatus } from './types';
 
 export const ROLE_FIELDS: Record<string, string[]> = {
@@ -25,7 +26,7 @@ export async function loadSettings() {
   try {
     const settings = await api<SettingsResponse>('/settings/models');
     settingsCache = settings;
-    element('settings-path').textContent = `配置文件：${settings.config_path}`;
+    element('settings-path').textContent = formatConfigSourceText(settings);
     ROLE_FIELDS.embedding.concat(['allow_remote']).forEach(() => undefined);
     (Object.keys(ROLE_FIELDS) as string[]).forEach((role) => {
       const config = (settings.config[role] ?? {}) as Record<string, unknown>;
