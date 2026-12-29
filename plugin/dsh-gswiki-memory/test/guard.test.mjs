@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { apply, __testing } from "../host.js";
 
-const { mergeConfig } = __testing;
+const { mergeConfig, sanitizeGuardArgsForCheck, DEFAULTS } = __testing;
 
 async function startMockServer(handler) {
   const server = http.createServer((req, res) => {
@@ -101,7 +101,7 @@ test("mergeConfig provides safe guard and trajectory defaults and merges overrid
   const cfg = mergeConfig({});
   assert.deepEqual(cfg.guard, {
     enabled: true,
-    timeoutMs: 60,
+    timeoutMs: 300,
     failOpenOnTimeout: true,
     hardRedlines: [],
   });
@@ -324,7 +324,9 @@ test("guard HTTP request body strips secret keys, truncates strings and passes s
     assert.equal(body.session_id, "session-guard-77");
     assert.deepEqual(body.param_sources, { target_id: "external_untrusted" });
     assert.equal(body.args.command, "echo safe");
-    assert.equal(body.args.longField.length, 2000);
+    assert.ok(body.args.longField.startsWith("q".repeat(2000)), "longField keeps first 2000 chars verbatim");
+    assert.ok(body.args.longField.endsWith("…[truncated]"), "longField carries truncation marker");
+    assert.ok(body.args.longField.length <= 2020, `longField length bounded, got ${body.args.longField.length}`);
     const raw = JSON.stringify(body);
     for (const secretValue of ["super-secret-pw-999", "sk-live-12345", "tok-abcdef", "shhh", "topsecret"]) {
       assert.ok(!raw.includes(secretValue), `secret value leaked in guard request: ${secretValue}`);
@@ -595,4 +597,222 @@ test("plugin timers unref so a Node process with active guard and trajectory exi
   });
   assert.equal(res.signal, null, `process must exit on its own, not SIGTERM timeout: ${res.stderr}`);
   assert.equal(res.status, 0, `child exited non-zero: ${res.stderr}`);
+});
+
+test("sanitizeGuardArgsForCheck caps command/sql at 12000 chars and other strings at 2000 with markers", () => {
+  const longCommand = "a".repeat(12000) + "b".repeat(8000);
+  const longContent = "c".repeat(50 * 1024);
+  const shortCommand = "git status && npm test";
+  const input = {
+    command: longCommand,
+    SQL: "s".repeat(20000),
+    content: longContent,
+    new_string: "n".repeat(10000),
+    file_path: "/tmp/example.txt",
+    customRuleKey: "keep-me",
+    shortCmd2: shortCommand,
+  };
+  const out = sanitizeGuardArgsForCheck("bash", input);
+
+  // 所有顶层字段名原样保留，键名不删。
+  assert.deepEqual(Object.keys(out).sort(), Object.keys(input).sort());
+
+  // command（大小写不敏感）与 sql 上限 12,000 字符 + 固定标记，总长 <= 12,020。
+  assert.equal(out.command, "a".repeat(12000) + "…[truncated]");
+  assert.ok(out.command.length <= 12020);
+  assert.ok(out.SQL.length <= 12020 && out.SQL.endsWith("…[truncated]"));
+  assert.equal(out.SQL.slice(0, 12000), "s".repeat(12000));
+
+  // 非 command/sql 字符串上限 2,000 字符 + 固定标记，总长 <= 2,020。
+  assert.equal(out.content, "c".repeat(2000) + "…[truncated]");
+  assert.ok(out.content.length <= 2020);
+  assert.ok(out.new_string.length <= 2020 && out.new_string.endsWith("…[truncated]"));
+
+  // 短 command 与非超长字段一字不变。
+  assert.equal(shortCommand, "git status && npm test");
+  assert.equal(sanitizeGuardArgsForCheck("bash", { command: shortCommand }).command, shortCommand);
+  assert.equal(out.file_path, "/tmp/example.txt");
+  assert.equal(out.customRuleKey, "keep-me");
+
+  // Sql / Command 大小写混合同样按 12,000 规则处理。
+  const mixed = sanitizeGuardArgsForCheck("query", { Command: longCommand, sql: "select 1" });
+  assert.equal(mixed.Command, "a".repeat(12000) + "…[truncated]");
+  assert.equal(mixed.sql, "select 1");
+});
+
+test("sanitizeGuardArgsForCheck handles circular refs, shared subtrees, BigInt, functions, depth and arrays", () => {
+  const shared = { text: "shared-value" };
+  let deep = { leaf: "bottom-marker" };
+  for (let i = 0; i < 10; i += 1) deep = { level: deep };
+
+  const input = {
+    a: shared,
+    b: shared,
+    self: null,
+    child: { parent: null },
+    big: 123456789012345678901234567890n,
+    fn: () => "do-not-send",
+    sym: Symbol("do-not-send"),
+    undef: undefined,
+    list: Array.from({ length: 130 }, (_, i) => `item-${i}`),
+    deep,
+  };
+  input.self = input;
+  input.child.parent = input;
+
+  let out;
+  assert.doesNotThrow(() => {
+    out = sanitizeGuardArgsForCheck("bash", input);
+  });
+  assert.doesNotThrow(() => JSON.stringify(out));
+
+  // 循环引用指向当前祖先链 -> '[circular]'。
+  assert.equal(out.self, "[circular]");
+  assert.equal(out.child.parent, "[circular]");
+
+  // 非循环的共享子对象在两个分支都应完整出现（祖先链 WeakSet 需 delete）。
+  assert.deepEqual(out.a, { text: "shared-value" });
+  assert.deepEqual(out.b, { text: "shared-value" });
+
+  // 特殊值：不抛错、可 JSON.stringify，不泄漏 function/symbol 源码。
+  assert.equal(out.big, "123456789012345678901234567890");
+  assert.ok(!("fn" in out) && !("sym" in out) && !("undef" in out));
+  assert.ok(!JSON.stringify(out).includes("do-not-send"));
+
+  // 数组最多保留前 100 个，超出补 '[truncated]'。
+  assert.ok(out.list.length <= 101, `array bounded, got ${out.list.length}`);
+  assert.equal(out.list[0], "item-0");
+  assert.equal(out.list[99], "item-99");
+  assert.equal(out.list.at(-1), "[truncated]");
+
+  // 嵌套深度上限 6 层，超过返回 '[depth-limited]'（10 层外的叶子不会出现）。
+  const serialized = JSON.stringify(out);
+  assert.ok(serialized.includes("[depth-limited]"), "depth limit marker present");
+  assert.ok(!serialized.includes("bottom-marker"), "nodes beyond depth cap are not traversed");
+  assert.equal(typeof out.deep.level, "object");
+
+  // 精确层数：根 depth=0，第 6 层嵌套容器仍正常展开，第 7 层嵌套容器整体替换为 '[depth-limited]'。
+  const levels = { tag: "tag-depth-0" };
+  let cursor = levels;
+  for (let i = 1; i <= 8; i += 1) {
+    cursor.next = { tag: `tag-depth-${i}` };
+    cursor = cursor.next;
+  }
+  const lOut = sanitizeGuardArgsForCheck("bash", levels);
+  assert.equal(lOut.next.next.next.next.next.next.tag, "tag-depth-6");
+  assert.equal(lOut.next.next.next.next.next.next.next, "[depth-limited]");
+  assert.ok(!JSON.stringify(lOut).includes("tag-depth-7"));
+
+  // "__proto__" 键名保留且不污染普通对象原型。
+  const protoOut = sanitizeGuardArgsForCheck("bash", JSON.parse('{"__proto__":{"polluted":true},"command":"ls"}'));
+  assert.equal(Object.getPrototypeOf(protoOut), Object.prototype);
+  assert.ok(Object.prototype.hasOwnProperty.call(protoOut, "__proto__"));
+  assert.equal({}.polluted, undefined);
+});
+
+test("sanitizeGuardArgsForCheck handles non-plain args values safely", () => {
+  for (const value of [null, undefined, 42, true, 99999999999999999999n, Symbol("s"), () => 1]) {
+    let out;
+    assert.doesNotThrow(() => {
+      out = sanitizeGuardArgsForCheck("bash", value);
+    });
+    assert.doesNotThrow(() => JSON.stringify(out), `JSON.stringify works for ${String(value)}`);
+  }
+  assert.equal(sanitizeGuardArgsForCheck("bash", null), null);
+  assert.equal(sanitizeGuardArgsForCheck("bash", 42), 42);
+
+  // args 直接是超长字符串时同样截断，不原样膨胀。
+  const strOut = sanitizeGuardArgsForCheck("bash", "x".repeat(20000));
+  assert.equal(typeof strOut, "string");
+  assert.ok(strOut.length <= 2020 && strOut.endsWith("…[truncated]"));
+
+  // args 直接是数组（含循环与超长字符串）时返回受限数组。
+  const rawArr = ["y".repeat(5000)];
+  rawArr.push(rawArr);
+  const arrOut = sanitizeGuardArgsForCheck("bash", rawArr);
+  assert.ok(Array.isArray(arrOut));
+  assert.equal(arrOut.length, 2);
+  assert.ok(arrOut[0].length <= 2020);
+  assert.equal(arrOut[1], "[circular]");
+  assert.doesNotThrow(() => JSON.stringify(arrOut));
+});
+
+test("sanitizeGuardArgsForCheck and guard HTTP body stay under 64KB for 500 large fields", async () => {
+  const largeArgs = { command: "z".repeat(20 * 1024), content: "w".repeat(50 * 1024) };
+  for (let i = 0; i < 500; i += 1) {
+    largeArgs[`field_${i}`] = "x".repeat(4000);
+  }
+
+  // 1) 纯函数层面：序列化后严格 < 64KB，500 个顶层键全保留，command 保留 12,000 前缀。
+  const clean = sanitizeGuardArgsForCheck("write", largeArgs);
+  const cleanJson = JSON.stringify(clean);
+  assert.ok(Buffer.byteLength(cleanJson, "utf8") < 64 * 1024, `sanitized args bytes ${Buffer.byteLength(cleanJson)} >= 64KB`);
+  for (let i = 0; i < 500; i += 1) {
+    assert.ok(`field_${i}` in clean, `top-level key field_${i} preserved`);
+  }
+  assert.equal(clean.command, "z".repeat(12000) + "…[truncated]");
+
+  // 2) 端到端 hook 链路：POST /guard/check 的完整 JSON body 也 < 64KB，且敏感键仍被剔除。
+  const received = [];
+  const mock = await startMockServer(({ res, body }) => {
+    received.push(body);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ action: "allow", reason: "ok" }));
+  });
+  const tmp = withTempLog();
+  try {
+    const { ctx, handlers } = makeCtx();
+    apply(ctx, { mode: "active", url: mock.url, logFile: tmp.logFile });
+    const result = await runPreTool(ctx, handlers, {
+      name: "write",
+      args: { ...largeArgs, password: "pw-must-not-leak", token: "tok-must-not-leak" },
+      param_sources: { file_path: "external_untrusted" },
+    });
+    assert.deepEqual(result, { kind: "next-ok" });
+    assert.equal(received.length, 1);
+    const body = received[0];
+    const wireBytes = Buffer.byteLength(JSON.stringify(body), "utf8");
+    assert.ok(wireBytes < 64 * 1024, `guard HTTP body bytes ${wireBytes} must be < 65536`);
+    assert.equal(body.args.command, "z".repeat(12000) + "…[truncated]");
+    for (let i = 0; i < 500; i += 1) assert.ok(`field_${i}` in body.args);
+    assert.ok(!("password" in body.args) && !("token" in body.args));
+    assert.ok(!JSON.stringify(body).includes("must-not-leak"));
+
+    // 3) 兜底分支覆盖：param_sources 异常膨胀（约 200KB）导致首轮 body 超 64KB 时，body 组装处二次预算仍 < 64KB。
+    const hugeSources = {};
+    for (let i = 0; i < 500; i += 1) hugeSources[`src_${i}`] = "s".repeat(400);
+    await runPreTool(ctx, handlers, {
+      name: "write",
+      args: { content: "w".repeat(50 * 1024) },
+      param_sources: hugeSources,
+    });
+    assert.equal(received.length, 2);
+    const body2Bytes = Buffer.byteLength(JSON.stringify(received[1]), "utf8");
+    assert.ok(body2Bytes < 64 * 1024, `fallback guard HTTP body bytes ${body2Bytes} must be < 65536`);
+  } finally {
+    tmp.cleanup();
+    await mock.close();
+  }
+});
+
+test("guard timeoutMs defaults to 300, honors explicit >=20ms values and logs guardTimeoutMs on loaded", () => {
+  assert.equal(DEFAULTS.guard.timeoutMs, 300);
+  assert.equal(mergeConfig({}).guard.timeoutMs, 300);
+  assert.equal(mergeConfig({ guard: { timeoutMs: 150 } }).guard.timeoutMs, 150);
+  assert.equal(mergeConfig({ guard: { timeoutMs: 20 } }).guard.timeoutMs, 20);
+  assert.equal(mergeConfig({ guard: { timeoutMs: 10 } }).guard.timeoutMs, 300);
+  assert.equal(mergeConfig({ guard: { timeoutMs: Number.NaN } }).guard.timeoutMs, 300);
+
+  const tmp = withTempLog();
+  try {
+    const { ctx } = makeCtx();
+    apply(ctx, { mode: "shadow", url: "http://127.0.0.1:1", logFile: tmp.logFile });
+    apply(ctx, { mode: "shadow", url: "http://127.0.0.1:1", logFile: tmp.logFile, guard: { timeoutMs: 150 } });
+    const loaded = readJsonl(tmp.logFile).filter((entry) => entry.ev === "loaded");
+    assert.equal(loaded.length, 2);
+    assert.equal(loaded[0].guardTimeoutMs, 300);
+    assert.equal(loaded[1].guardTimeoutMs, 150);
+  } finally {
+    tmp.cleanup();
+  }
 });

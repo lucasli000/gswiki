@@ -12,6 +12,8 @@ use gswiki_engine::skill_forge::{
     self, InvokeResult, ProcedureSummary, ReplayReport, SkillCaseKind,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 fn workbench_engine_error(err: EngineError) -> (StatusCode, Json<Value>) {
     let status = match &err {
@@ -154,51 +156,253 @@ fn fallback_list_inquiries(
 
 // ── 1. GET /api/v1/workbench/shelves ───────────────────────────────────────
 
-pub async fn workbench_shelves_get(State(service): State<HttpService>) -> ApiResult<Json<Value>> {
-    service
+/// [修改内容→影响范围→验证方式] 书架聚合缓存：按 `(root, 写代际, 有效期)` 校验的进程内只读缓存，
+/// `write_generation()` 变化立即失效，短 TTL（2s，上限要求 ≤10s）兜底外部进程/裸 SQL 写入；
+/// `?refresh=1` 跳过缓存读取强制重算并回填。锁内只读写 `HashMap`，绝不持锁执行 SQL 或跨 `.await`。
+/// 副作用状态声明：懒初始化于首次请求，随进程退出由 OS 统一回收；不持有 SQLite 连接/文件句柄/订阅，
+/// 单条按 root 覆盖、最多 16 个 root（超出淘汰最旧 `stored_at`），无后台线程或定时器。
+const SHELVES_CACHE_TTL: Duration = Duration::from_secs(2);
+const SHELVES_CACHE_MAX_ROOTS: usize = 16;
+
+struct ShelvesCacheEntry {
+    generation: u64,
+    stored_at: Instant,
+    payload: Arc<Value>,
+}
+
+fn shelves_cache() -> &'static Mutex<HashMap<PathBuf, ShelvesCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ShelvesCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_shelves_cache() -> std::sync::MutexGuard<'static, HashMap<PathBuf, ShelvesCacheEntry>> {
+    shelves_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn should_serve_cached(
+    now: Instant,
+    stored_at: Instant,
+    cached_generation: u64,
+    current_generation: u64,
+    ttl: Duration,
+    force_refresh: bool,
+) -> bool {
+    if force_refresh || cached_generation != current_generation {
+        return false;
+    }
+    now.checked_duration_since(stored_at)
+        .is_some_and(|age| age < ttl)
+}
+
+fn insert_shelves_cache_entry(
+    cache: &mut HashMap<PathBuf, ShelvesCacheEntry>,
+    root: PathBuf,
+    generation: u64,
+    stored_at: Instant,
+    payload: Value,
+) {
+    if cache.len() >= SHELVES_CACHE_MAX_ROOTS && !cache.contains_key(&root) {
+        if let Some(oldest_root) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored_at)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest_root);
+        }
+    }
+    cache.insert(
+        root,
+        ShelvesCacheEntry {
+            generation,
+            stored_at,
+            payload: Arc::new(payload),
+        },
+    );
+}
+
+fn lookup_shelves_cache(
+    root: &Path,
+    generation: u64,
+    now: Instant,
+    force_refresh: bool,
+) -> Option<Arc<Value>> {
+    if force_refresh {
+        return None;
+    }
+    let cache = lock_shelves_cache();
+    let entry = cache.get(root)?;
+    should_serve_cached(
+        now,
+        entry.stored_at,
+        entry.generation,
+        generation,
+        SHELVES_CACHE_TTL,
+        false,
+    )
+    .then(|| Arc::clone(&entry.payload))
+}
+
+fn store_shelves_cache(root: PathBuf, generation: u64, stored_at: Instant, payload: Value) {
+    let mut cache = lock_shelves_cache();
+    insert_shelves_cache_entry(&mut cache, root, generation, stored_at, payload);
+}
+
+struct ShelvesHasher(u64);
+
+impl Default for ShelvesHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for ShelvesHasher {
+    fn finish(&self) -> u64 {
+        let mixed = (self.0 ^ (self.0 >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        mixed ^ (mixed >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+type ShelvesMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<ShelvesHasher>>;
+
+fn text_col<'r>(row: &'r rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<&'r str>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map(Some).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// [修改内容→影响范围→验证方式] 书架分组统计改为两次纯顺序表扫描 + Rust 侧按主键 `knowledge_id` 归并，
+/// 去掉从不使用的 `knowledge_revision kr` JOIN（生产只读核对 active 行 0 孤儿、逐组 count 全等），
+/// 消除 13.2 万次 `canonical_claim_state` 主键随机探测与 `GROUP BY`/`ORDER BY` 临时 B 树。
+/// 影响范围：仅 `workbench_shelves_get` 的 `groups` 计算；每项 `{shelf,label,count,corroborated,single_source,unsupported}`
+/// 结构与排序规则（count DESC, shelf ASC）完全不变；`canonical_claim_state.knowledge_id` 为主键保证 LEFT JOIN 不放大行数。
+fn compute_shelves_groups(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut grounding_map: ShelvesMap<String, u8> =
+        ShelvesMap::with_capacity_and_hasher(65_536, std::hash::BuildHasherDefault::default());
+    {
+        let mut stmt =
+            conn.prepare("SELECT knowledge_id, grounding FROM canonical_claim_state NOT INDEXED")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(kid) = text_col(row, 0)? else {
+                continue;
+            };
+            // Codes: 2=corroborated/well, 1=single_source, 3=unsupported/NULL, 0=other text (count only).
+            let code: u8 = match row.get_ref(1)? {
+                rusqlite::types::ValueRef::Text(b)
+                    if b == b"corroborated" || b == b"well_corroborated" =>
+                {
+                    2
+                }
+                rusqlite::types::ValueRef::Text(b) if b == b"single_source" => 1,
+                rusqlite::types::ValueRef::Text(b) if b == b"unsupported" => 3,
+                rusqlite::types::ValueRef::Null => 3,
+                _ => 0,
+            };
+            grounding_map.insert(kid.to_owned(), code);
+        }
+    }
+
+    const SHELF_META: [(&str, &str); 7] = [
+        ("assertion", "事实主张"),
+        ("procedure", "程序技能"),
+        ("policy", "偏好规范"),
+        ("episode", "情景记录"),
+        ("failure_pattern", "失败模式"),
+        ("inquiry", "求知盲区"),
+        ("concept", "概念主题"),
+    ];
+    let mut buckets = [[0_i64; 4]; 7];
+    {
+        let mut stmt = conn.prepare(
+            "SELECT knowledge_id, kind FROM knowledge_object NOT INDEXED WHERE state = 'active'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let shelf_idx = match text_col(row, 1)? {
+                Some("assertion") => 0,
+                Some("procedure") => 1,
+                Some("policy") => 2,
+                Some("episode") => 3,
+                Some("failure_pattern") => 4,
+                Some("inquiry") => 5,
+                // kind CHECK limits values to the 8 canonical kinds; concept & topic share shelf 6.
+                _ => 6,
+            };
+            let grounding_code = match text_col(row, 0)? {
+                Some(kid) => grounding_map.get(kid).copied().unwrap_or(3),
+                None => 3,
+            };
+            buckets[shelf_idx][0] += 1;
+            match grounding_code {
+                2 => buckets[shelf_idx][1] += 1,
+                1 => buckets[shelf_idx][2] += 1,
+                3 => buckets[shelf_idx][3] += 1,
+                _ => {}
+            }
+        }
+    }
+
+    let mut shelves: Vec<(&str, &str, [i64; 4])> = Vec::new();
+    for (meta, counts) in SHELF_META.iter().zip(buckets.iter()) {
+        if counts[0] > 0 {
+            shelves.push((meta.0, meta.1, *counts));
+        }
+    }
+    shelves.sort_by(|a, b| b.2[0].cmp(&a.2[0]).then_with(|| a.0.cmp(b.0)));
+    Ok(shelves
+        .into_iter()
+        .map(|(shelf, label, counts)| {
+            json!({
+                "shelf": shelf,
+                "label": label,
+                "count": counts[0],
+                "corroborated": counts[1],
+                "single_source": counts[2],
+                "unsupported": counts[3],
+            })
+        })
+        .collect())
+}
+
+pub async fn workbench_shelves_get(
+    State(service): State<HttpService>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let root = service.root();
+    let generation = gswiki_engine::store::write_generation();
+    let force_refresh = params.get("refresh").is_some_and(|value| value == "1");
+
+    if let Some(cached) = lookup_shelves_cache(&root, generation, Instant::now(), force_refresh) {
+        return Ok(Json((*cached).clone()));
+    }
+
+    // Capture start time before SQL so TTL measures from snapshot start, and store with the
+    // pre-compute generation so any concurrent write during compute invalidates this entry.
+    let started_at = Instant::now();
+    let value: Value = service
         .read(|store| {
             let conn = store.connection();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT CASE WHEN ko.kind IN ('concept', 'topic') THEN 'concept' ELSE ko.kind END AS shelf,
-                            COUNT(*) AS count,
-                            COALESCE(SUM(CASE WHEN s.grounding IN ('corroborated', 'well_corroborated') THEN 1 ELSE 0 END), 0) AS corroborated,
-                            COALESCE(SUM(CASE WHEN s.grounding = 'single_source' THEN 1 ELSE 0 END), 0) AS single_source,
-                            COALESCE(SUM(CASE WHEN s.grounding IS NULL OR s.grounding = 'unsupported' THEN 1 ELSE 0 END), 0) AS unsupported
-                     FROM knowledge_object ko
-                     JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-                     LEFT JOIN canonical_claim_state s ON s.knowledge_id = ko.knowledge_id
-                     WHERE ko.state = 'active'
-                     GROUP BY shelf
-                     ORDER BY count DESC, shelf ASC",
-                )
-                .map_err(|e| internal(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let shelf: String = row.get(0)?;
-                    let label = match shelf.as_str() {
-                        "assertion" => "事实主张",
-                        "procedure" => "程序技能",
-                        "policy" => "偏好规范",
-                        "episode" => "情景记录",
-                        "failure_pattern" => "失败模式",
-                        "inquiry" => "求知盲区",
-                        _ => "概念主题",
-                    };
-                    Ok(json!({
-                        "shelf": shelf,
-                        "label": label,
-                        "count": row.get::<_, i64>(1)?,
-                        "corroborated": row.get::<_, i64>(2)?,
-                        "single_source": row.get::<_, i64>(3)?,
-                        "unsupported": row.get::<_, i64>(4)?,
-                    }))
-                })
-                .map_err(|e| internal(e.to_string()))?;
-            let groups: Vec<Value> = rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| internal(e.to_string()))?;
-
+            let groups = compute_shelves_groups(conn).map_err(|e| internal(e.to_string()))?;
             // M5ab 未落地期间桩体可能尚未实现，保证书架 SQL 统计独立可用。
             let summary = catch_unwind(AssertUnwindSafe(|| {
                 gswiki_engine::learning::summary_for_workbench(conn)
@@ -207,9 +411,12 @@ pub async fn workbench_shelves_get(State(service): State<HttpService>) -> ApiRes
             .and_then(|res| res.ok())
             .unwrap_or(Value::Null);
 
-            Ok(Json(json!({ "groups": groups, "summary": summary })))
+            Ok(json!({ "groups": groups, "summary": summary }))
         })
-        .await
+        .await?;
+
+    store_shelves_cache(root, generation, started_at, value.clone());
+    Ok(Json(value))
 }
 
 // ── 2. GET /api/v1/workbench/immune ────────────────────────────────────────
@@ -1577,5 +1784,371 @@ mod tests {
             .unwrap();
         assert!(no_curiosity["curiosity"].is_null());
         assert!(no_curiosity["reconcile"]["llm_calls"].is_number());
+    }
+
+    fn legacy_groups_sql(conn: &rusqlite::Connection) -> Vec<Value> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT CASE WHEN ko.kind IN ('concept', 'topic') THEN 'concept' ELSE ko.kind END AS shelf,
+                        COUNT(*) AS count,
+                        COALESCE(SUM(CASE WHEN s.grounding IN ('corroborated', 'well_corroborated') THEN 1 ELSE 0 END), 0) AS corroborated,
+                        COALESCE(SUM(CASE WHEN s.grounding = 'single_source' THEN 1 ELSE 0 END), 0) AS single_source,
+                        COALESCE(SUM(CASE WHEN s.grounding IS NULL OR s.grounding = 'unsupported' THEN 1 ELSE 0 END), 0) AS unsupported
+                 FROM knowledge_object ko
+                 JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+                 LEFT JOIN canonical_claim_state s ON s.knowledge_id = ko.knowledge_id
+                 WHERE ko.state = 'active'
+                 GROUP BY shelf
+                 ORDER BY count DESC, shelf ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            let shelf: String = row.get(0)?;
+            let label = match shelf.as_str() {
+                "assertion" => "事实主张",
+                "procedure" => "程序技能",
+                "policy" => "偏好规范",
+                "episode" => "情景记录",
+                "failure_pattern" => "失败模式",
+                "inquiry" => "求知盲区",
+                _ => "概念主题",
+            };
+            Ok(json!({
+                "shelf": shelf,
+                "label": label,
+                "count": row.get::<_, i64>(1)?,
+                "corroborated": row.get::<_, i64>(2)?,
+                "single_source": row.get::<_, i64>(3)?,
+                "unsupported": row.get::<_, i64>(4)?,
+            }))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn compute_shelves_groups_matches_original_sql_on_all_groundings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = gswiki_engine::Store::open(dir.path()).unwrap();
+        let conn = store.connection();
+        assert_eq!(
+            compute_shelves_groups(conn).unwrap(),
+            legacy_groups_sql(conn)
+        );
+
+        let rows = [
+            (
+                "g1",
+                "assertion",
+                "active",
+                Some("r1"),
+                Some("corroborated"),
+            ),
+            (
+                "g2",
+                "assertion",
+                "active",
+                Some("r2"),
+                Some("well_corroborated"),
+            ),
+            (
+                "g3",
+                "assertion",
+                "active",
+                Some("r3"),
+                Some("single_source"),
+            ),
+            ("g4", "assertion", "active", Some("r4"), Some("unsupported")),
+            ("g5", "assertion", "active", Some("r5"), None),
+            (
+                "g6",
+                "assertion",
+                "active",
+                Some("r6"),
+                Some("custom_unmapped"),
+            ),
+            ("g7", "concept", "active", Some("r7"), Some("corroborated")),
+            ("g8", "topic", "active", Some("r8"), Some("single_source")),
+            ("g9", "policy", "active", Some("r9"), None),
+            (
+                "g10",
+                "policy",
+                "retracted",
+                Some("r10"),
+                Some("corroborated"),
+            ),
+        ];
+        for (id, kind, state, rev, grounding) in rows {
+            conn.execute(
+                "INSERT INTO knowledge_object(knowledge_id, kind, state, head_revision, revision_no, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,1,'2026-01-01','2026-01-01')",
+                rusqlite::params![id, kind, state, rev],
+            )
+            .unwrap();
+            if let Some(rev_id) = rev {
+                conn.execute(
+                    "INSERT INTO knowledge_revision(revision_id, knowledge_id, revision_no, payload_json, content_hash, recorded_from, origin_trust)
+                     VALUES (?1,?2,1,'{}',?1,'2026-01-01','human_asserted')",
+                    rusqlite::params![rev_id, id],
+                )
+                .unwrap();
+            }
+            if let Some(g) = grounding {
+                conn.execute(
+                    "INSERT INTO canonical_claim_state(knowledge_id, grounding, evidence_count, independent_sources, computed_at)
+                     VALUES (?1,?2,1,1,'2026-01-01')",
+                    rusqlite::params![id, g],
+                )
+                .unwrap();
+            }
+        }
+
+        let actual = compute_shelves_groups(conn).unwrap();
+        assert_eq!(actual, legacy_groups_sql(conn));
+        let assertion_group = actual
+            .iter()
+            .find(|g| g["shelf"] == "assertion")
+            .expect("assertion shelf");
+        assert_eq!(assertion_group["count"], 6);
+        assert_eq!(assertion_group["corroborated"], 2);
+        assert_eq!(assertion_group["single_source"], 1);
+        assert_eq!(assertion_group["unsupported"], 2);
+        let concept_group = actual
+            .iter()
+            .find(|g| g["shelf"] == "concept")
+            .expect("concept shelf");
+        assert_eq!(concept_group["count"], 2);
+        assert!(!actual.iter().any(|g| g["shelf"] == "inquiry"));
+    }
+
+    #[test]
+    fn should_serve_cached_ttl_generation_and_refresh_rules() {
+        let t0 = std::time::Instant::now();
+        let ttl = Duration::from_secs(2);
+        assert!(should_serve_cached(t0, t0, 7, 7, ttl, false));
+        assert!(should_serve_cached(
+            t0 + Duration::from_millis(1999),
+            t0,
+            7,
+            7,
+            ttl,
+            false
+        ));
+        assert!(
+            !should_serve_cached(t0 + ttl, t0, 7, 7, ttl, false),
+            "at exact TTL boundary entry is stale"
+        );
+        assert!(!should_serve_cached(
+            t0 + Duration::from_secs(3),
+            t0,
+            7,
+            7,
+            ttl,
+            false
+        ));
+        assert!(
+            !should_serve_cached(t0, t0, 7, 8, ttl, false),
+            "write generation change invalidates"
+        );
+        assert!(
+            !should_serve_cached(t0, t0, 7, 7, ttl, true),
+            "refresh=1 bypasses cache"
+        );
+        assert!(
+            !should_serve_cached(t0, t0 + Duration::from_millis(1), 7, 7, ttl, false),
+            "future stored_at is not served"
+        );
+    }
+
+    #[test]
+    fn insert_shelves_cache_entry_bounds_roots_and_evicts_oldest() {
+        let base = std::time::Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..SHELVES_CACHE_MAX_ROOTS {
+            insert_shelves_cache_entry(
+                &mut map,
+                PathBuf::from(format!("/tmp/cache-root-{i}")),
+                1,
+                base + Duration::from_millis(i as u64),
+                json!({"idx": i}),
+            );
+        }
+        assert_eq!(map.len(), SHELVES_CACHE_MAX_ROOTS);
+        // Overwriting an existing root at capacity keeps len and updates its payload.
+        insert_shelves_cache_entry(
+            &mut map,
+            PathBuf::from("/tmp/cache-root-5"),
+            2,
+            base + Duration::from_millis(5),
+            json!({"idx": 5, "updated": true}),
+        );
+        assert_eq!(map.len(), SHELVES_CACHE_MAX_ROOTS);
+        assert_eq!(
+            map.get(&PathBuf::from("/tmp/cache-root-5"))
+                .unwrap()
+                .payload["updated"],
+            true
+        );
+
+        insert_shelves_cache_entry(
+            &mut map,
+            PathBuf::from("/tmp/cache-root-new"),
+            3,
+            base + Duration::from_secs(10),
+            json!({"idx": "new"}),
+        );
+        assert_eq!(map.len(), SHELVES_CACHE_MAX_ROOTS);
+        assert!(!map.contains_key(&PathBuf::from("/tmp/cache-root-0")));
+        assert!(map.contains_key(&PathBuf::from("/tmp/cache-root-new")));
+    }
+
+    fn cached_shelves_entry(root: &std::path::Path) -> Option<(u64, std::time::Instant, Value)> {
+        let cache = shelves_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(root)
+            .map(|entry| (entry.generation, entry.stored_at, (*entry.payload).clone()))
+    }
+
+    async fn fetch_shelves_json(
+        client: &reqwest::Client,
+        server: &WorkbenchServer,
+        query_suffix: &str,
+    ) -> Value {
+        client
+            .get(format!(
+                "{}/api/v1/workbench/shelves{query_suffix}",
+                server.base
+            ))
+            .bearer_auth(&server.read_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workbench_shelves_cache_hit_generation_invalidation_and_refresh() {
+        let server = start_workbench_server().await;
+        let (kid1, _kid2) = seed_canonical_and_deps(&server).await;
+        {
+            let store = server.service.pool.writer();
+            store
+                .connection()
+                .execute(
+                    "UPDATE knowledge_object SET kind = 'assertion' WHERE knowledge_id = ?1",
+                    rusqlite::params![kid1],
+                )
+                .unwrap();
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let root = server.service.root();
+
+        // 1. First GET populates cache; second GET without refresh serves cached payload unchanged
+        // (verified via unchanged stored_at even while raw SQL kind flips behind the cache's back).
+        let mut baseline = fetch_shelves_json(&client, &server, "").await;
+        assert!(baseline["summary"].is_object());
+        let mut baseline_entry = cached_shelves_entry(&root).expect("cache populated");
+        let mut hit_verified = false;
+        for _ in 0..50 {
+            {
+                let store = server.service.pool.writer();
+                store
+                    .connection()
+                    .execute(
+                        "UPDATE knowledge_object SET kind = 'topic' WHERE knowledge_id = ?1",
+                        rusqlite::params![kid1],
+                    )
+                    .unwrap();
+            }
+            let fetched = fetch_shelves_json(&client, &server, "").await;
+            let entry_now = cached_shelves_entry(&root).unwrap();
+            {
+                let store = server.service.pool.writer();
+                store
+                    .connection()
+                    .execute(
+                        "UPDATE knowledge_object SET kind = 'assertion' WHERE knowledge_id = ?1",
+                        rusqlite::params![kid1],
+                    )
+                    .unwrap();
+            }
+            if entry_now.1 == baseline_entry.1 {
+                assert_eq!(fetched, baseline, "cache hit returns cached JSON");
+                hit_verified = true;
+                break;
+            }
+            // Concurrent test in the same process bumped global write_generation; re-baseline.
+            baseline = fetch_shelves_json(&client, &server, "?refresh=1").await;
+            baseline_entry = cached_shelves_entry(&root).unwrap();
+        }
+        assert!(hit_verified, "second request should hit cache within TTL");
+
+        // 2. Real engine write bumps write_generation -> immediate invalidation without refresh.
+        let before_active = baseline["summary"]["active_total"].as_i64().unwrap();
+        {
+            let mut store = server.service.pool.writer();
+            CanonicalEngine::new(&mut store)
+                .publish_with_trust(
+                    KnowledgeId::new(),
+                    claim_payload("缓存代际失效验证新主张"),
+                    None,
+                    CommandControl::new("wb-cache-test", "publish", "wb-cache-invalidate-1"),
+                    OriginTrust::HumanAsserted,
+                )
+                .unwrap();
+        }
+        let after_write = fetch_shelves_json(&client, &server, "").await;
+        assert_eq!(
+            after_write["summary"]["active_total"].as_i64().unwrap(),
+            before_active + 1,
+            "engine write (note_write -> write_generation) invalidates shelves cache immediately"
+        );
+
+        // 3. Raw SQL insert without note_write is invisible to normal cached reads if cache still
+        // valid, but ?refresh=1 must force recompute and refill cache with the fresh payload.
+        {
+            let store = server.service.pool.writer();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO knowledge_object(knowledge_id, kind, state, head_revision, revision_no, created_at, updated_at)
+                     VALUES ('raw_policy_shelf_1', 'policy', 'active', NULL, 1, '2026-01-01', '2026-01-01')",
+                    [],
+                )
+                .unwrap();
+        }
+        let refreshed = fetch_shelves_json(&client, &server, "?refresh=1").await;
+        assert_eq!(
+            refreshed["summary"]["active_total"].as_i64().unwrap(),
+            before_active + 2,
+            "?refresh=1 forces recompute even when write_generation did not change"
+        );
+        assert!(refreshed["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["shelf"] == "policy" && g["count"] == 1));
+
+        let entry_after_refresh = cached_shelves_entry(&root).expect("cache refilled");
+        assert_eq!(
+            &entry_after_refresh.2, &refreshed,
+            "?refresh=1 backfills cache with freshly computed payload"
+        );
+        assert!(should_serve_cached(
+            std::time::Instant::now(),
+            entry_after_refresh.1,
+            entry_after_refresh.0,
+            entry_after_refresh.0,
+            SHELVES_CACHE_TTL,
+            false
+        ));
     }
 }

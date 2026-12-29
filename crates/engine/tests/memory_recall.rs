@@ -117,7 +117,7 @@ fn v34_upgrade_preserves_access_and_defaults_active() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 38);
+    assert_eq!(version, 39);
     let state = MemoryService::new(&store)
         .access_state(&id, &scope)
         .expect("access")

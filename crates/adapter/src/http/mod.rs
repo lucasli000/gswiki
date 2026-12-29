@@ -670,6 +670,9 @@ impl HttpService {
                 let task_models = models.clone();
                 let autofix_embed = autofix.split(',').any(|v| v.trim() == "embed");
                 let autofix_integrity = autofix.split(',').any(|v| v.trim() == "integrity");
+                let prune_outbox_enabled = std::env::var("GSWIKI_OUTBOX_PRUNE")
+                    .map(|v| !v.trim().eq_ignore_ascii_case("off"))
+                    .unwrap_or(true);
                 let _ = tokio::task::spawn_blocking(move || {
                     let mut store = task_pool.writer();
                     // 1. 索引版本过旧自动 rebuild（幂等，安全）。
@@ -713,6 +716,21 @@ impl HttpService {
                             ),
                             Err(error) => {
                                 eprintln!("maintenance: integrity rebuild failed: {error}")
+                            }
+                        }
+                    }
+                    // 4. outbox 已处理历史行分批有界清理（默认开启，仅删 processed_at 非空且非死信行；
+                    // GSWIKI_OUTBOX_PRUNE=off 可显式关闭）。绝不触碰未处理队列、死信或磁盘工件。
+                    if prune_outbox_enabled {
+                        match gswiki_engine::maintenance::prune_processed_outbox(
+                            &mut store, 5_000, 1, 20_000,
+                        ) {
+                            Ok(deleted) if deleted > 0 => {
+                                eprintln!("maintenance: pruned {deleted} processed outbox rows");
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                eprintln!("maintenance: outbox prune failed: {error}");
                             }
                         }
                     }

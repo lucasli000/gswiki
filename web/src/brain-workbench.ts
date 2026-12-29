@@ -503,10 +503,12 @@ export function mountBrainWorkbench(options: BrainWorkbenchOptions = {}): void {
     cleanups.push(() => node.removeEventListener(type, handler));
   };
 
-  async function loadShelves(): Promise<void> {
+  async function loadShelves(forceRefresh = false): Promise<void> {
     const box = byId('brain-shelves-box') ?? fallbackBox(doc);
     try {
-      const data = await api<{ groups?: unknown; summary?: unknown }>('/workbench/shelves');
+      const data = await api<{ groups?: unknown; summary?: unknown }>(
+        forceRefresh ? '/workbench/shelves?refresh=1' : '/workbench/shelves',
+      );
       renderShelves(doc, box, data.groups);
       const summaryEl = byId('brain-learning-summary');
       if (summaryEl) renderLearningSummary(doc, summaryEl, data.summary);
@@ -666,7 +668,7 @@ export function mountBrainWorkbench(options: BrainWorkbenchOptions = {}): void {
 
   // 2. 书架与盲区操作。
   on('brain-shelves-refresh', 'click', () => {
-    void Promise.allSettled([loadShelves(), loadInquiries()]);
+    void Promise.allSettled([loadShelves(true), loadInquiries()]);
   });
   on('brain-inquiries-refresh', 'click', () => {
     void loadInquiries();

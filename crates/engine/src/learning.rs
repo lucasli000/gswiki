@@ -367,64 +367,205 @@ pub fn run_reconcile_cycle(
     Ok(report)
 }
 
-#[allow(unused_variables)]
+// Non-cryptographic byte hasher for in-process string interning over trusted DB identifiers.
+// Avoids SipHash overhead in debug/test builds without adding a Cargo dependency.
+struct WorkbenchHasher(u64);
+
+impl Default for WorkbenchHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for WorkbenchHasher {
+    fn finish(&self) -> u64 {
+        let mixed = (self.0 ^ (self.0 >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        mixed ^ (mixed >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+fn text_ref<'r>(row: &'r rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<&'r str>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map(Some).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+type SummaryMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<WorkbenchHasher>>;
+type SummarySet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<WorkbenchHasher>>;
+
+fn summary_map<K, V>(capacity: usize) -> SummaryMap<K, V> {
+    SummaryMap::with_capacity_and_hasher(capacity, std::hash::BuildHasherDefault::default())
+}
+
+/// [修改内容→影响范围→验证方式] 保持「当前 head revision 上 effect='supports' 链接聚合 distinct source_id」
+/// 精确口径不变，改为 5 次纯顺序表扫描（`NOT INDEXED` 避免 2MB 页缓存下 97%+ 命中率的索引回表随机探测），
+/// 在 Rust 侧用紧凑整数对 `(subject_slot, src_id)` 排序去重统计互证源数；不依赖 integrity 表、不改连接 PRAGMA。
+/// 影响范围：仅 `summary_for_workbench` 计算方式与耗时；签名与全部返回 JSON 键及数值口径不变。
+/// 验证方式：`learning::tests` 中 `summary_for_workbench_matches_legacy_sql_on_edge_cases` 逐键对比旧 SQL 结果。
 pub fn summary_for_workbench(conn: &rusqlite::Connection) -> Result<Value> {
-    // Compute grounding directly from current-head supports links so numbers are accurate
-    // both before and after integrity::rebuild (and on an empty database).
-    // INNER JOINs let SQLite scan canonical_evidence_link once and probe PKs.
-    let (single_source, corroborated, well_corroborated, supported_claims): (i64, i64, i64, i64) =
-        conn.query_row(
-            "SELECT
-                COALESCE(SUM(CASE WHEN srcs <= 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN srcs = 2 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN srcs >= 3 THEN 1 ELSE 0 END), 0),
-                COUNT(*)
-             FROM (
-                SELECT el.subject_id,
-                       COUNT(e.evidence_id) AS evidence_count,
-                       COUNT(DISTINCT COALESCE(sr.source_id, 'unknown')) AS srcs
-                FROM canonical_evidence_link el
-                JOIN knowledge_object ko
-                  ON ko.knowledge_id = el.subject_id
-                 AND ko.head_revision = el.subject_revision
-                 AND ko.state = 'active'
-                JOIN canonical_evidence e ON e.evidence_id = el.evidence_id
-                LEFT JOIN canonical_source_revision sr
-                  ON sr.source_revision_id = e.source_revision_id
-                WHERE el.effect = 'supports'
-                GROUP BY el.subject_id
-             )",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    // 1. revision_ids with external_untrusted origin trust (small set; sequential scan avoids
+    // 132k random PK probes into the 100MB knowledge_revision table).
+    let untrusted_revs: SummarySet<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT revision_id FROM knowledge_revision NOT INDEXED
+             WHERE origin_trust = 'external_untrusted'",
         )?;
-    let active_total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM knowledge_object WHERE state = 'active'",
-        [],
-        |row| row.get(0),
-    )?;
+        let collected = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<SummarySet<String>>>()?;
+        collected
+    };
+
+    // 2. Active objects: counts plus knowledge_id -> (dense slot, head_revision).
+    // knowledge_id is the PRIMARY KEY so slots are 1:1 with active objects; NULL head_revision
+    // can never satisfy `ko.head_revision = el.subject_revision` and is omitted from `heads`.
+    let mut heads: SummaryMap<String, (u32, String)> = summary_map(65_536);
+    let mut active_total: i64 = 0;
+    let mut active_assertions: i64 = 0;
+    let mut external_untrusted: i64 = 0;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT knowledge_id, head_revision, kind FROM knowledge_object NOT INDEXED
+             WHERE state = 'active'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            active_total += 1;
+            if text_ref(row, 2)? == Some("assertion") {
+                active_assertions += 1;
+            }
+            if let Some(head_rev) = text_ref(row, 1)? {
+                if !untrusted_revs.is_empty() && untrusted_revs.contains(head_rev) {
+                    external_untrusted += 1;
+                }
+                if let Some(kid) = text_ref(row, 0)? {
+                    let slot = heads.len() as u32;
+                    heads.insert(kid.to_owned(), (slot, head_rev.to_owned()));
+                }
+            }
+        }
+    }
+
+    // 3. source_revision_id -> interned source_id u32. Pre-intern "unknown" at 0 so a NULL/missing
+    // source_revision row and a literal source_id='unknown' share the exact COALESCE bucket.
+    let unknown_src: u32 = 0;
+    let mut src_intern: SummaryMap<String, u32> = summary_map(1_024);
+    src_intern.insert("unknown".to_owned(), unknown_src);
+    let mut srev_to_src: SummaryMap<String, u32> = summary_map(65_536);
+    {
+        let mut stmt = conn.prepare(
+            "SELECT source_revision_id, COALESCE(source_id, 'unknown')
+             FROM canonical_source_revision NOT INDEXED",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(srev) = text_ref(row, 0)? else {
+                continue;
+            };
+            let sid = text_ref(row, 1)?.unwrap_or("unknown");
+            let src_u32 = if let Some(&id) = src_intern.get(sid) {
+                id
+            } else {
+                let id = src_intern.len() as u32;
+                src_intern.insert(sid.to_owned(), id);
+                id
+            };
+            srev_to_src.insert(srev.to_owned(), src_u32);
+        }
+    }
+
+    // 4. evidence_id -> interned src_u32 (reproduces INNER JOIN canonical_evidence on evidence_id PK).
+    let mut ev_to_src: SummaryMap<String, u32> = summary_map(65_536);
+    {
+        let mut stmt = conn.prepare(
+            "SELECT evidence_id, source_revision_id FROM canonical_evidence NOT INDEXED",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(eid) = text_ref(row, 0)? else {
+                continue;
+            };
+            let src_u32 = match text_ref(row, 1)? {
+                Some(srev) => srev_to_src.get(srev).copied().unwrap_or(unknown_src),
+                None => unknown_src,
+            };
+            ev_to_src.insert(eid.to_owned(), src_u32);
+        }
+    }
+    drop(srev_to_src);
+
+    // 5. Single sequential scan of evidence links; count link totals and collect matching supports
+    // (active head) pairs as primitive integers.
+    let mut evidence_links_total: i64 = 0;
+    let mut supports_links_total: i64 = 0;
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(65_536);
+    {
+        let mut stmt = conn.prepare(
+            "SELECT subject_id, subject_revision, evidence_id, effect
+             FROM canonical_evidence_link NOT INDEXED",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            evidence_links_total += 1;
+            if text_ref(row, 3)? != Some("supports") {
+                continue;
+            }
+            supports_links_total += 1;
+            let (Some(sid), Some(srev), Some(eid)) =
+                (text_ref(row, 0)?, text_ref(row, 1)?, text_ref(row, 2)?)
+            else {
+                continue;
+            };
+            let Some((subj_slot, head_rev)) = heads.get(sid) else {
+                continue;
+            };
+            if head_rev.as_str() != srev {
+                continue;
+            }
+            let Some(&src_u32) = ev_to_src.get(eid) else {
+                continue;
+            };
+            pairs.push((*subj_slot, src_u32));
+        }
+    }
+
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut single_source = 0_i64;
+    let mut corroborated = 0_i64;
+    let mut well_corroborated = 0_i64;
+    let mut supported_claims = 0_i64;
+    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+        let srcs = group.len() as i64;
+        if srcs <= 1 {
+            single_source += 1;
+        } else if srcs == 2 {
+            corroborated += 1;
+        } else {
+            well_corroborated += 1;
+        }
+        supported_claims += 1;
+    }
     let unsupported = (active_total - supported_claims).max(0);
-    let external_untrusted: i64 = conn.query_row(
-        "SELECT COUNT(*)
-         FROM knowledge_object ko
-         JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
-         WHERE ko.state = 'active' AND kr.origin_trust = 'external_untrusted'",
-        [],
-        |row| row.get(0),
-    )?;
-    let evidence_links_total: i64 =
-        conn.query_row("SELECT COUNT(*) FROM canonical_evidence_link", [], |row| {
-            row.get(0)
-        })?;
-    let supports_links_total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM canonical_evidence_link WHERE effect = 'supports'",
-        [],
-        |row| row.get(0),
-    )?;
-    let active_assertions: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM knowledge_object WHERE state = 'active' AND kind = 'assertion'",
-        [],
-        |row| row.get(0),
-    )?;
 
     Ok(serde_json::json!({
         "single_source": single_source,
@@ -1057,5 +1198,244 @@ mod tests {
         assert_eq!(summary["external_untrusted_active"], serde_json::json!(1));
         assert_eq!(summary["evidence_links_total"], serde_json::json!(4));
         assert_eq!(summary["grounding"]["corroborated"], serde_json::json!(1));
+    }
+
+    fn legacy_summary_for_workbench(conn: &rusqlite::Connection) -> Value {
+        let (single_source, corroborated, well_corroborated, supported_claims): (
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN srcs <= 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN srcs = 2 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN srcs >= 3 THEN 1 ELSE 0 END), 0),
+                    COUNT(*)
+                 FROM (
+                    SELECT el.subject_id,
+                           COUNT(e.evidence_id) AS evidence_count,
+                           COUNT(DISTINCT COALESCE(sr.source_id, 'unknown')) AS srcs
+                    FROM canonical_evidence_link el
+                    JOIN knowledge_object ko
+                      ON ko.knowledge_id = el.subject_id
+                     AND ko.head_revision = el.subject_revision
+                     AND ko.state = 'active'
+                    JOIN canonical_evidence e ON e.evidence_id = el.evidence_id
+                    LEFT JOIN canonical_source_revision sr
+                      ON sr.source_revision_id = e.source_revision_id
+                    WHERE el.effect = 'supports'
+                    GROUP BY el.subject_id
+                 )",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let active_total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM knowledge_object WHERE state = 'active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let unsupported = (active_total - supported_claims).max(0);
+        let external_untrusted: i64 = conn
+            .query_row(
+                "SELECT COUNT(*)
+             FROM knowledge_object ko
+             JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
+             WHERE ko.state = 'active' AND kr.origin_trust = 'external_untrusted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let evidence_links_total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM canonical_evidence_link", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let supports_links_total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM canonical_evidence_link WHERE effect = 'supports'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let active_assertions: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM knowledge_object WHERE state = 'active' AND kind = 'assertion'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        serde_json::json!({
+            "single_source": single_source,
+            "corroborated": corroborated,
+            "well_corroborated": well_corroborated,
+            "unsupported": unsupported,
+            "grounding": {
+                "single_source": single_source,
+                "corroborated": corroborated,
+                "well_corroborated": well_corroborated,
+                "unsupported": unsupported,
+            },
+            "active_total": active_total,
+            "active_assertions": active_assertions,
+            "external_untrusted": external_untrusted,
+            "external_untrusted_active": external_untrusted,
+            "evidence_links_total": evidence_links_total,
+            "evidence_links": evidence_links_total,
+            "supports_links_total": supports_links_total,
+        })
+    }
+
+    #[test]
+    fn summary_for_workbench_matches_legacy_sql_on_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store.connection();
+        assert_eq!(
+            summary_for_workbench(conn).unwrap(),
+            legacy_summary_for_workbench(conn)
+        );
+
+        let add_ko = |id: &str, kind: &str, state: &str, head: Option<&str>| {
+            conn.execute(
+                "INSERT INTO knowledge_object(knowledge_id, kind, state, head_revision, revision_no, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                rusqlite::params![id, kind, state, head],
+            ).unwrap();
+        };
+        let add_kr = |rev: &str, kid: &str, rev_no: i64, closed: bool, trust: &str| {
+            conn.execute(
+                "INSERT INTO knowledge_revision(revision_id, knowledge_id, revision_no, payload_json, content_hash, recorded_from, recorded_to, origin_trust)
+                 VALUES (?1,?2,?3,'{}',?1,'2026-01-01T00:00:00Z',?4,?5)",
+                rusqlite::params![
+                    rev,
+                    kid,
+                    rev_no,
+                    if closed { Some("2026-01-02T00:00:00Z") } else { None },
+                    trust
+                ],
+            ).unwrap();
+        };
+        let add_src = |sid: &str| {
+            conn.execute(
+                "INSERT INTO canonical_source(source_id, connector, external_id, created_at) VALUES (?1,'test',?1,'2026-01-01')",
+                rusqlite::params![sid],
+            ).unwrap();
+        };
+        let add_srev = |srev: &str, sid: &str| {
+            conn.execute(
+                "INSERT INTO canonical_source_revision(source_revision_id, source_id, content_hash, observed_at) VALUES (?1,?2,'h','2026-01-01')",
+                rusqlite::params![srev, sid],
+            ).unwrap();
+        };
+        let add_ev = |eid: &str, srev: &str| {
+            conn.execute(
+                "INSERT INTO canonical_evidence(evidence_id, source_revision_id, locator, excerpt, content_hash) VALUES (?1,?2,'l','x','h')",
+                rusqlite::params![eid, srev],
+            ).unwrap();
+        };
+        let add_link = |eid: &str, subj: &str, srev: &str, effect: &str| {
+            conn.execute(
+                "INSERT INTO canonical_evidence_link(evidence_id, subject_id, subject_revision, effect) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![eid, subj, srev, effect],
+            ).unwrap();
+        };
+
+        for sid in ["s1", "s2", "s3", "unknown"] {
+            add_src(sid);
+        }
+        add_srev("srev_s1_a", "s1");
+        add_srev("srev_s1_b", "s1");
+        add_srev("srev_s2", "s2");
+        add_srev("srev_s3", "s3");
+        add_srev("srev_unk_real", "unknown");
+        for (eid, srev) in [
+            ("ev_a1", "srev_s1_a"),
+            ("ev_a2", "srev_s1_b"),
+            ("ev_c1", "srev_s2"),
+            ("ev_c2", "srev_s2"),
+            ("ev_b1", "srev_s2"),
+            ("ev_b2", "srev_s3"),
+            ("ev_w1", "srev_s1_a"),
+            ("ev_w2", "srev_s2"),
+            ("ev_w3", "srev_s3"),
+            ("ev_w6", "srev_unk_real"),
+            ("ev_n1", "srev_s2"),
+            ("ev_r1", "srev_s3"),
+            ("ev_d1", "srev_s1_a"),
+        ] {
+            add_ev(eid, srev);
+        }
+
+        add_ko("k_single", "assertion", "active", Some("rev_k_single_h"));
+        add_kr(
+            "rev_k_single_old",
+            "k_single",
+            1,
+            true,
+            "model_derived_reviewed",
+        );
+        add_kr("rev_k_single_h", "k_single", 2, false, "human_asserted");
+        add_ko("k_corr", "assertion", "active", Some("rev_k_corr_h"));
+        add_kr("rev_k_corr_h", "k_corr", 1, false, "external_untrusted");
+        add_ko("k_well", "concept", "active", Some("rev_k_well_h"));
+        add_kr("rev_k_well_h", "k_well", 1, false, "model_derived_reviewed");
+        add_ko("k_null_head", "assertion", "active", None);
+        add_ko("k_retracted", "assertion", "retracted", Some("rev_k_ret_h"));
+        add_kr("rev_k_ret_h", "k_retracted", 1, false, "external_untrusted");
+        add_ko(
+            "k_dangling",
+            "assertion",
+            "active",
+            Some("rev_missing_head"),
+        );
+
+        add_link("ev_a1", "k_single", "rev_k_single_h", "supports");
+        add_link("ev_a2", "k_single", "rev_k_single_h", "supports");
+        add_link("ev_c1", "k_single", "rev_k_single_old", "supports");
+        add_link("ev_c2", "k_single", "rev_k_single_h", "contradicts");
+        add_link("ev_b1", "k_corr", "rev_k_corr_h", "supports");
+        add_link("ev_b2", "k_corr", "rev_k_corr_h", "supports");
+        add_link("ev_w1", "k_well", "rev_k_well_h", "supports");
+        add_link("ev_w2", "k_well", "rev_k_well_h", "supports");
+        add_link("ev_w3", "k_well", "rev_k_well_h", "supports");
+        add_link("ev_w6", "k_well", "rev_k_well_h", "supports");
+        add_link("ev_n1", "k_null_head", "rev_k_corr_h", "supports");
+        add_link("ev_r1", "k_retracted", "rev_k_ret_h", "supports");
+
+        // Deliberate FK-violating rows on this temp DB only: missing source_revision rows
+        // (LEFT JOIN NULL -> 'unknown'), orphan evidence link, and dangling head_revision link.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        add_ev("ev_w4", "srev_missing_1");
+        add_ev("ev_w5", "srev_missing_2");
+        add_link("ev_w4", "k_well", "rev_k_well_h", "supports");
+        add_link("ev_w5", "k_well", "rev_k_well_h", "supports");
+        add_link("ev_missing_ev", "k_corr", "rev_k_corr_h", "supports");
+        add_link("ev_d1", "k_dangling", "rev_missing_head", "supports");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        let summary = summary_for_workbench(conn).unwrap();
+        let legacy = legacy_summary_for_workbench(conn);
+        assert_eq!(summary, legacy, "all summary fields must match legacy SQL");
+        assert_eq!(summary.as_object().unwrap().len(), 12);
+        assert_eq!(summary["grounding"]["single_source"], serde_json::json!(2));
+        assert_eq!(summary["grounding"]["corroborated"], serde_json::json!(1));
+        assert_eq!(
+            summary["grounding"]["well_corroborated"],
+            serde_json::json!(1)
+        );
+        assert_eq!(summary["single_source"], serde_json::json!(2));
+        assert_eq!(summary["corroborated"], serde_json::json!(1));
+        assert_eq!(summary["well_corroborated"], serde_json::json!(1));
+        assert_eq!(summary["unsupported"], serde_json::json!(1));
+        assert_eq!(summary["active_total"], serde_json::json!(5));
+        assert_eq!(summary["active_assertions"], serde_json::json!(4));
+        assert_eq!(summary["external_untrusted"], serde_json::json!(1));
+        assert_eq!(summary["external_untrusted_active"], serde_json::json!(1));
+        assert_eq!(summary["evidence_links_total"], serde_json::json!(16));
+        assert_eq!(summary["evidence_links"], serde_json::json!(16));
+        assert_eq!(summary["supports_links_total"], serde_json::json!(15));
     }
 }

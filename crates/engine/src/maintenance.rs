@@ -130,6 +130,99 @@ fn referenced_artifact_ids(connection: &rusqlite::Connection) -> Result<HashSet<
     Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
 }
 
+/// [修改内容→影响范围→验证方式] 新增 outbox 已处理历史专用分批清理：只删除同时满足
+/// `processed_at IS NOT NULL AND dead_at IS NULL` 且落在「最新 max_keep 条 ∪ 最近 min_age_days 天」
+/// 保留并集之外的行；绝不触碰未处理行、死信行、`audit_operations` 或磁盘 `artifacts`。
+/// 影响范围：仅 `outbox` 表中满足上述安全谓词的已处理行；每批 ≤2000 行独立短事务提交，
+/// 单次调用删除总量受钳制后的 `max_delete_per_call` 限制，批间短暂让出写锁。
+/// 验证方式：本文件 `maintenance::tests` 的 `prune_processed_outbox_*` 单元测试。
+pub fn prune_processed_outbox(
+    store: &mut Store,
+    max_keep: i64,
+    min_age_days: i64,
+    max_delete_per_call: i64,
+) -> Result<u64> {
+    use rusqlite::OptionalExtension;
+
+    const MAX_KEEP_LIMIT: i64 = 1_000_000;
+    const MAX_AGE_DAYS_LIMIT: i64 = 3_650;
+    const MAX_DELETE_PER_CALL_CAP: i64 = 100_000;
+    const BATCH_SIZE: i64 = 2_000;
+
+    let max_keep = max_keep.clamp(0, MAX_KEEP_LIMIT);
+    let min_age_days = min_age_days.clamp(0, MAX_AGE_DAYS_LIMIT);
+    let max_total = max_delete_per_call.clamp(1, MAX_DELETE_PER_CALL_CAP);
+    // processed_at is stored as RFC3339 (`...T...+00:00`); wrap both sides in datetime()
+    // so it compares by instant against UTC `now` and also accepts plain SQLite datetimes.
+    let age_modifier = if min_age_days == 0 {
+        "0 days".to_owned()
+    } else {
+        format!("-{min_age_days} days")
+    };
+
+    // Top-max_keep rows all have composite key (COALESCE(commit_seq, rowid), rowid) >= cutoff.
+    // Computing this boundary once means deleting older batches never shrinks the keep set.
+    let keep_cutoff: Option<(i64, i64)> = if max_keep == 0 {
+        None
+    } else {
+        let boundary: Option<(i64, i64)> = store
+            .connection()
+            .query_row(
+                "SELECT COALESCE(commit_seq, rowid), rowid
+             FROM outbox
+             WHERE processed_at IS NOT NULL AND dead_at IS NULL
+             ORDER BY COALESCE(commit_seq, rowid) DESC, rowid DESC
+             LIMIT 1 OFFSET ?1",
+                rusqlite::params![max_keep - 1],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        match boundary {
+            Some(pair) => Some(pair),
+            None => return Ok(0),
+        }
+    };
+    let (cutoff_key, cutoff_rowid) = match keep_cutoff {
+        Some((key, rowid)) => (Some(key), rowid),
+        None => (None, 0),
+    };
+
+    let mut deleted_total: i64 = 0;
+    while deleted_total < max_total {
+        let batch_limit = BATCH_SIZE.min(max_total - deleted_total);
+        let deleted_now = {
+            let tx = store.connection().unchecked_transaction()?;
+            let deleted = tx.execute(
+                "DELETE FROM outbox
+                 WHERE rowid IN (
+                     SELECT rowid FROM outbox
+                     WHERE processed_at IS NOT NULL
+                       AND dead_at IS NULL
+                       AND datetime(processed_at) < datetime('now', ?1)
+                       AND (
+                            ?2 IS NULL
+                            OR COALESCE(commit_seq, rowid) < ?2
+                            OR (COALESCE(commit_seq, rowid) = ?2 AND rowid < ?3)
+                       )
+                     ORDER BY rowid ASC
+                     LIMIT ?4
+                 )",
+                rusqlite::params![age_modifier, cutoff_key, cutoff_rowid, batch_limit],
+            )?;
+            tx.commit()?;
+            deleted as i64
+        };
+        deleted_total += deleted_now;
+        if deleted_now < batch_limit {
+            break;
+        }
+        if deleted_total < max_total {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    Ok(deleted_total as u64)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupVerification {
     /// "full" for packages written by `gswiki backup`, "db_only" for a raw SQLite
@@ -613,5 +706,230 @@ mod tests {
         drop(first);
         let second = Store::open_exclusive(directory.path()).unwrap();
         drop(second);
+    }
+
+    struct OutboxSeed {
+        event_id: String,
+        created_at: String,
+        processed_at: Option<String>,
+        dead_at: Option<String>,
+        commit_seq: Option<i64>,
+    }
+
+    fn insert_outbox_rows(store: &Store, rows: &[OutboxSeed]) {
+        let tx = store.connection().unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO outbox(
+                        event_id, operation_id, event_kind, payload_json,
+                        created_at, processed_at, attempts, dead_at, commit_seq
+                     ) VALUES (?1, NULL, 'canonical_commit', '{}', ?2, ?3, 0, ?4, ?5)",
+                )
+                .unwrap();
+            for row in rows {
+                stmt.execute(rusqlite::params![
+                    row.event_id,
+                    row.created_at,
+                    row.processed_at,
+                    row.dead_at,
+                    row.commit_seq
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    fn count_where(store: &Store, where_sql: &str) -> i64 {
+        store
+            .connection()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM outbox WHERE {where_sql}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn prune_processed_outbox_caps_batches_and_never_deletes_protected_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let now = Utc::now();
+        let old_created = (now - Duration::days(30)).to_rfc3339();
+        let mut rows = Vec::new();
+
+        // 10 rows processed within the last hour but with low commit_seq (outside top max_keep),
+        // so age protection is tested independently of the max_keep union branch.
+        for i in 0..10_i64 {
+            rows.push(OutboxSeed {
+                event_id: format!("recent_{i:03}"),
+                created_at: (now - Duration::hours(2)).to_rfc3339(),
+                processed_at: Some((now - Duration::minutes(30)).to_rfc3339()),
+                dead_at: None,
+                commit_seq: Some(50 + i),
+            });
+        }
+        // 120 old processed non-dead rows: commit_seq 100..=219, processed 10 days ago.
+        for i in 0..120_i64 {
+            rows.push(OutboxSeed {
+                event_id: format!("old_{i:03}"),
+                created_at: (now - Duration::days(12)).to_rfc3339(),
+                processed_at: Some((now - Duration::days(10) + Duration::minutes(i)).to_rfc3339()),
+                dead_at: None,
+                commit_seq: Some(100 + i),
+            });
+        }
+        // 10 unprocessed old rows: must never be deleted.
+        for i in 0..10_i64 {
+            rows.push(OutboxSeed {
+                event_id: format!("pending_{i:03}"),
+                created_at: old_created.clone(),
+                processed_at: None,
+                dead_at: None,
+                commit_seq: Some(500 + i),
+            });
+        }
+        // 8 dead-letter old rows (4 also carry processed_at): must never be deleted.
+        for i in 0..8_i64 {
+            rows.push(OutboxSeed {
+                event_id: format!("dead_{i:03}"),
+                created_at: old_created.clone(),
+                processed_at: if i < 4 {
+                    Some((now - Duration::days(25)).to_rfc3339())
+                } else {
+                    None
+                },
+                dead_at: Some((now - Duration::days(20)).to_rfc3339()),
+                commit_seq: Some(600 + i),
+            });
+        }
+        insert_outbox_rows(&store, &rows);
+
+        write_artifact(
+            directory.path(),
+            "art_ee000000000000000000000000000009",
+            b"keep",
+        );
+        insert_audit(
+            &store,
+            "op_keep_audit",
+            "art_ee000000000000000000000000000009",
+            &old_created,
+        );
+
+        // 70 old rows are outside both keep sets (top 50 by commit_seq = 170..=219,
+        // age < 1 day = recent 10). Per-call cap 30 limits the first sweep.
+        let deleted_first = prune_processed_outbox(&mut store, 50, 1, 30).unwrap();
+        assert_eq!(
+            deleted_first, 30,
+            "first call bounded by max_delete_per_call"
+        );
+        assert_eq!(
+            count_where(&store, "processed_at IS NULL AND dead_at IS NULL"),
+            10,
+            "unprocessed rows never deleted"
+        );
+        assert_eq!(
+            count_where(&store, "dead_at IS NOT NULL"),
+            8,
+            "dead-letter rows never deleted"
+        );
+        assert_eq!(
+            count_where(&store, "event_id LIKE 'recent_%'"),
+            10,
+            "recently processed rows protected by age even outside max_keep"
+        );
+        assert_eq!(
+            count_where(
+                &store,
+                "processed_at IS NOT NULL AND dead_at IS NULL AND commit_seq BETWEEN 170 AND 219"
+            ),
+            50,
+            "newest max_keep old processed rows all retained"
+        );
+        assert_eq!(count_where(&store, "event_id LIKE 'old_%'"), 90);
+
+        // Enlarge per-call limit (also exercises upper clamp on i64::MAX) and converge.
+        let deleted_second = prune_processed_outbox(&mut store, 50, 1, i64::MAX).unwrap();
+        assert_eq!(
+            deleted_second, 40,
+            "only the remaining 40 eligible rows removed"
+        );
+        assert_eq!(count_where(&store, "event_id LIKE 'old_%'"), 50);
+        assert_eq!(count_where(&store, "processed_at IS NULL"), 10 + 4);
+        assert_eq!(count_where(&store, "dead_at IS NOT NULL"), 8);
+
+        let deleted_third = prune_processed_outbox(&mut store, 50, 1, i64::MAX).unwrap();
+        assert_eq!(deleted_third, 0, "idempotent convergence on protected rows");
+
+        let audits: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_operations WHERE operation_id = 'op_keep_audit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1, "audit_operations untouched");
+        assert!(directory
+            .path()
+            .join("artifacts")
+            .join("ee")
+            .join("ee000000000000000000000000000009.bin")
+            .exists());
+    }
+
+    #[test]
+    fn prune_processed_outbox_batches_at_2000_and_clamps_arguments() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let old = (Utc::now() - Duration::days(10)).to_rfc3339();
+        let mut rows = Vec::new();
+        for i in 1..=4500_i64 {
+            rows.push(OutboxSeed {
+                event_id: format!("bulk_{i:05}"),
+                created_at: old.clone(),
+                processed_at: Some(old.clone()),
+                dead_at: None,
+                commit_seq: Some(i),
+            });
+        }
+        insert_outbox_rows(&store, &rows);
+
+        let deleted = prune_processed_outbox(&mut store, 0, 0, 5_000).unwrap();
+        assert_eq!(
+            deleted, 4_500,
+            "4500 rows removed across internal 2000-row batches"
+        );
+        assert_eq!(count_where(&store, "1 = 1"), 0);
+
+        // Mixed timestamp formats (SQLite datetime vs RFC3339) and negative/zero clamps.
+        insert_outbox_rows(
+            &store,
+            &[
+                OutboxSeed {
+                    event_id: "fmt_sqlite".into(),
+                    created_at: "2020-01-01 00:00:00".into(),
+                    processed_at: Some("2020-01-01 00:00:00".into()),
+                    dead_at: None,
+                    commit_seq: None,
+                },
+                OutboxSeed {
+                    event_id: "fmt_rfc".into(),
+                    created_at: old.clone(),
+                    processed_at: Some(old.clone()),
+                    dead_at: None,
+                    commit_seq: Some(2),
+                },
+            ],
+        );
+        let deleted_clamped = prune_processed_outbox(&mut store, -10, -3, 0).unwrap();
+        assert_eq!(
+            deleted_clamped, 1,
+            "max_delete_per_call <= 0 clamps to 1; negative keep/age clamp to 0"
+        );
+        assert_eq!(count_where(&store, "1 = 1"), 1);
     }
 }

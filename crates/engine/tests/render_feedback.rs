@@ -218,7 +218,7 @@ fn schema_36_upgrade_preserves_existing_access_rows_and_epoch() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 38);
+    assert_eq!(version, 39);
     assert_eq!(manifest_count(&store), 0);
     assert!(exposed_count(&store, &store.connection().query_row(
         "SELECT knowledge_id FROM canonical_memory_event_log WHERE event_kind='exposed' LIMIT 1",

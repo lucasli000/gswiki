@@ -6,7 +6,7 @@
 | 项 | 值 | 来源 |
 |---|---|---|
 | 服务版本 | `2.0.0` | health |
-| schema 版本 | `38` | health |
+| schema 版本 | `39` | health |
 | 索引版本 | `13` | health |
 | 排序版本 | `21` | health |
 | 安全模式 | `local-only` | health |

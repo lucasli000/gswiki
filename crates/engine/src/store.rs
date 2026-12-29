@@ -1097,7 +1097,7 @@ CREATE TABLE IF NOT EXISTS immune_events (
     created_at TEXT NOT NULL,
     outcome_after TEXT
 );
-CREATE INDEX IF NOT EXISTS immune_events_time ON immune_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS immune_events_time ON immune_events(created_at);
 
 CREATE TABLE IF NOT EXISTS inquiry_queue (
     query_hash TEXT PRIMARY KEY,
@@ -1111,7 +1111,7 @@ CREATE TABLE IF NOT EXISTS inquiry_queue (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS inquiry_queue_status_pri ON inquiry_queue(status, priority DESC);
+CREATE INDEX IF NOT EXISTS inquiry_queue_status_pri ON inquiry_queue(status, priority DESC, updated_at ASC);
 "#;
 
 fn ensure_supported_schema_version(version: i64) -> Result<()> {
@@ -1127,7 +1127,7 @@ fn ensure_supported_schema_version(version: i64) -> Result<()> {
 /// Schema version written exactly once per upgrade. `PRAGMA user_version` used to live
 /// inside SCHEMA and was therefore executed on every open, which took a write lock for a
 /// read-only command and made the version a per-open side effect instead of a fact.
-const SCHEMA_VERSION: i64 = 38;
+const SCHEMA_VERSION: i64 = 39;
 
 /// Add access-tracking columns to databases created before the recall feedback
 /// loop existed. SQLite rejects `ADD COLUMN IF NOT EXISTS`, so probe first.
@@ -1329,6 +1329,89 @@ fn migrate_origin_trust_column(db: &Connection) -> Result<()> {
 /// v37: widen knowledge_object kind CHECK to 8 canonical kinds, allow `project` memory
 /// scope, and add immutable `knowledge_revision.origin_trust`. Runs after all legacy
 /// column-adding migrations so column lists below match both SCHEMA and upgraded tables.
+/// [修改内容→影响范围→验证方式] Schema 39 纯索引修正：去掉 created_at DESC 让二级 rowid 逆序免临时排序，
+/// inquiry_queue 复合索引补 updated_at ASC 消除 ORDER BY 最后列临时 B 树；不触碰任何数据表。
+/// DROP + CREATE 与 user_version 同事务提交，重复执行幂等。
+fn migrate_schema39_indexes(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DROP INDEX IF EXISTS immune_events_time;
+         DROP INDEX IF EXISTS inquiry_queue_status_pri;
+         CREATE INDEX IF NOT EXISTS immune_events_time ON immune_events(created_at);
+         CREATE INDEX IF NOT EXISTS inquiry_queue_status_pri
+             ON inquiry_queue(status, priority DESC, updated_at ASC);",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod schema39_index_tests {
+    use super::*;
+
+    #[test]
+    fn schema39_indexes_match_queries_without_temp_btree() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // Simulate an upgraded-from-v38 DB carrying old DESC index definition, then re-migrate.
+        store
+            .connection()
+            .execute_batch(
+                "DROP INDEX immune_events_time;
+                 CREATE INDEX immune_events_time ON immune_events(created_at DESC);",
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA user_version = 38;")
+            .unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        let uv: i64 = store
+            .connection()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA_VERSION);
+
+        let sql_immune: String = store
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'immune_events_time'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql_immune.contains("ON immune_events(created_at)"));
+        assert!(!sql_immune.contains("DESC"));
+
+        let plan_immune: String = store
+            .connection()
+            .prepare("EXPLAIN QUERY PLAN SELECT * FROM immune_events ORDER BY created_at DESC, rowid DESC LIMIT 100")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ");
+        assert!(
+            !plan_immune.contains("TEMP B-TREE"),
+            "immune order plan must not sort: {plan_immune}"
+        );
+
+        let plan_inquiry: String = store
+            .connection()
+            .prepare("EXPLAIN QUERY PLAN SELECT * FROM inquiry_queue WHERE status = 'open' AND attempts < 3 ORDER BY priority DESC, updated_at ASC LIMIT 10")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ");
+        assert!(
+            !plan_inquiry.contains("TEMP B-TREE"),
+            "inquiry order plan must not sort: {plan_inquiry}"
+        );
+    }
+}
+
 fn migrate_schema37(db: &Connection) -> Result<()> {
     migrate_origin_trust_column(db)?;
 
@@ -2138,6 +2221,7 @@ impl Store {
                 migrate_job(&db)?;
                 migrate_outbox_commit_seq(&db)?;
                 migrate_schema37(&db)?;
+                migrate_schema39_indexes(&db)?;
                 db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 Ok::<(), crate::EngineError>(())
             })();

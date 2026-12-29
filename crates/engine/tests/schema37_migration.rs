@@ -277,7 +277,7 @@ fn v36_fixture_migrates_to_v37_preserving_rows_indexes_and_foreign_keys() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 38, "user_version must be upgraded to 38");
+    assert_eq!(version, 39, "user_version must be upgraded to 39");
     let fk_enabled: i64 = conn
         .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
         .unwrap();
@@ -383,7 +383,7 @@ fn v36_fixture_migrates_to_v37_preserving_rows_indexes_and_foreign_keys() {
         ro.connection()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        38
+        39
     );
 }
 
@@ -414,7 +414,7 @@ fn v37_migration_is_idempotent_across_reopen_and_partial_upgrade() {
             .connection()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        38
+        39
     );
     assert_eq!(table_count(store.connection(), "knowledge_object"), 2);
     assert_eq!(
@@ -1045,7 +1045,7 @@ fn rehearse_v36_to_v37_on_apfs_clone() {
         .connection()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(post_version, 38);
+    assert_eq!(post_version, 39);
 
     let post_counts: Vec<i64> = main_tables
         .iter()
@@ -1158,7 +1158,7 @@ fn v36_fixture_with_preexisting_fk_orphan_upgrades_without_adding_violations() {
             .connection()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        38
+        39
     );
     let fk_on: i64 = store
         .connection()

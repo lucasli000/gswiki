@@ -34,7 +34,11 @@ pub async fn get_settings(State(service): State<HttpService>) -> ApiResult<Json<
     let root = service.root();
     let config = registry.config.clone();
     let vector_state = crate::engine_state::vector_state(&service, &registry);
+    let config_path = gswiki_engine::model::config_path(&root)
+        .display()
+        .to_string();
     Ok(Json(json!({
+        "config_path": config_path,
         "config": {
             "version": config.version,
             "embedding": {
@@ -401,4 +405,99 @@ pub async fn clear_vectors(State(service): State<HttpService>) -> ApiResult<Json
         "cleared": true,
         "vectors": crate::engine_state::vector_state(&service, &registry)
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    struct SettingsServer {
+        base_url: String,
+        owner_token: String,
+        _directory: tempfile::TempDir,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for SettingsServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_settings_models_returns_config_path_without_leaking_api_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = HttpService::new(directory.path()).unwrap();
+        let owner_token = service.owner_token().unwrap().to_owned();
+        let root = service.root();
+        let canary = "sk-settings-canary-9876543210";
+        for role in ["embedding", "rerank", "llm"] {
+            gswiki_engine::model::set_secret(&root, role, Some(canary)).unwrap();
+        }
+        let expected_config_path = gswiki_engine::model::config_path(&root)
+            .display()
+            .to_string();
+
+        // `HttpService::router` 是 `http` 模块私有方法；此处按相同路径与生产 `authorize` 中间件挂载真实 handler。
+        let app: axum::Router = axum::Router::new()
+            .route("/api/v1/settings/models", axum::routing::get(get_settings))
+            .with_state(service.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                service.clone(),
+                crate::security::authorize,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let server = SettingsServer {
+            base_url: format!("http://{addr}"),
+            owner_token,
+            _directory: directory,
+            handle,
+        };
+
+        let resp = reqwest::Client::new()
+            .get(format!("{}/api/v1/settings/models", server.base_url))
+            .bearer_auth(&server.owner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = resp.text().await.unwrap();
+        assert!(
+            !raw.contains(canary),
+            "plaintext api_key must never appear in settings response"
+        );
+        let body: Value = serde_json::from_str(&raw).unwrap();
+
+        let config_path = body["config_path"]
+            .as_str()
+            .expect("config_path must be a string");
+        assert!(!config_path.is_empty());
+        assert!(
+            config_path.ends_with("config.toml"),
+            "unexpected config_path: {config_path}"
+        );
+        assert_eq!(config_path, expected_config_path);
+
+        for role in ["embedding", "rerank", "llm"] {
+            let api_key = body["config"][role]["api_key"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{role}.api_key must be an object: {body}"));
+            assert_eq!(
+                api_key.len(),
+                2,
+                "{role}.api_key must only have configured and mask: {api_key:?}"
+            );
+            assert!(api_key.get("configured").and_then(Value::as_bool).is_some());
+            assert!(api_key.contains_key("mask"));
+        }
+    }
 }

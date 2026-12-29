@@ -64,6 +64,27 @@ export interface ApiOptions {
   suppressUnauthorizedPrompt?: boolean;
 }
 
+/** Convert non-JSON HTTP error bodies (e.g. axum 422 plain text or proxy HTML) into a concise Chinese message. */
+export function friendlyHttpErrorText(raw: string, status: number): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('<')) {
+    const withoutTags = trimmed.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    return withoutTags ? `请求失败 (${status})：${withoutTags.slice(0, 120)}` : '';
+  }
+  const prefix = 'Failed to deserialize the JSON body into the target type: ';
+  if (trimmed.startsWith(prefix)) {
+    const detail = trimmed.slice(prefix.length).replace(/\s+/g, ' ').trim();
+    return `请求参数格式不符：${detail.slice(0, 160)}`;
+  }
+  const parsePrefix = 'Failed to parse the request body as JSON: ';
+  if (trimmed.startsWith(parsePrefix)) {
+    const detail = trimmed.slice(parsePrefix.length).replace(/\s+/g, ' ').trim();
+    return `JSON 格式错误：${detail.slice(0, 160)}`;
+  }
+  return `请求失败 (${status})：${trimmed.replace(/\s+/g, ' ').slice(0, 160)}`;
+}
+
 export async function api<T>(
   path: string,
   init?: RequestInit,
@@ -89,7 +110,16 @@ export async function api<T>(
       credentials: "same-origin",
       signal: init?.signal ?? controller.signal,
     });
-    const body = await response.json().catch(() => ({}));
+    // Read a cloned text copy when available so non-JSON bodies (axum 422 plain text) still
+    // surface their specific reason instead of only showing `请求失败 (status)`. Old test
+    // mocks that only implement `.json()` remain fully supported.
+    const rawText = typeof response.text === 'function' && typeof response.clone === 'function'
+      ? await response.clone().text().catch(() => '')
+      : '';
+    const body = await response.json().catch(() => {
+      const fallback = friendlyHttpErrorText(rawText, response.status);
+      return fallback ? { error: fallback } : {};
+    });
     if (
       !options.suppressUnauthorizedPrompt &&
       (response.status === 401 || (response.status === 403 && !bearerToken && !csrfToken))

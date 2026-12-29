@@ -166,7 +166,10 @@ pub async fn guard_check_post(
 }
 
 // ── 免疫账本（immune_events）非阻塞异步落库 ────────────────────────────────
-// 热路径只做内存脱敏 + `try_send`（队列满即丢弃），绝不拿 service.write 或在 handler 线程碰 DB。
+// [修改内容→影响范围→验证方式] 默认只记 deny/ask/warn（`GSWIKI_IMMUNE_LOG_ALLOW=1/true` 时也记 allow），
+// 后台写线程按 rowid 滚动保留最近 20,000 行（启动满 5s 后首次触发，其后间隔 ≥300s，独立 BEGIN IMMEDIATE 提交）。
+// 影响范围：仅 `immune_events` 写入频率与后台清理；HTTP 热路径在未命中记账条件时零分配直接返回。
+// 热路径只做开关判定 + 内存脱敏 + `try_send`（队列满即丢弃），绝不拿 service.write 或在 handler 线程碰 DB。
 // 每个 root 一个后台单写者线程持有独立 rusqlite Connection，攒批 ≤64 条用 BEGIN IMMEDIATE 提交。
 
 const IMMUNE_QUEUE_CAPACITY: usize = 1024;
@@ -174,6 +177,9 @@ const IMMUNE_BATCH_MAX: usize = 64;
 const IMMUNE_WORKER_MAP_MAX: usize = 32;
 const IMMUNE_MAX_STRING_CHARS: usize = 200;
 const IMMUNE_MAX_ARGS_BYTES: usize = 4000;
+const IMMUNE_TABLE_PRUNE_KEEP: i64 = 20_000;
+const IMMUNE_TABLE_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+const IMMUNE_TABLE_PRUNE_INITIAL_DELAY: Duration = Duration::from_secs(5);
 
 const SENSITIVE_KEY_PARTS: &[&str] = &[
     "token",
@@ -203,6 +209,22 @@ struct ImmuneLedgerEvent {
 static IMMUNE_SENDERS: OnceLock<Mutex<HashMap<PathBuf, SyncSender<ImmuneLedgerEvent>>>> =
     OnceLock::new();
 static IMMUNE_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+// 进程级 `allow` 记账开关：首次调用时读 env 初始化，缓存至进程退出（无跨请求写副作用）。
+static IMMUNE_LOG_ALLOW: OnceLock<bool> = OnceLock::new();
+
+/// 免疫账本默认只记录异常裁定；`GuardAction::as_str` 与 serde 序列化均为小写 `allow/warn/ask/deny`。
+/// `deny`/`ask`/`warn` 恒记；`allow` 与未知动作仅在 `allow_logging_enabled` 为 true 时记录。
+fn should_log_immune_action(action: &str, allow_logging_enabled: bool) -> bool {
+    matches!(action, "deny" | "ask" | "warn") || allow_logging_enabled
+}
+
+fn immune_allow_logging_enabled() -> bool {
+    *IMMUNE_LOG_ALLOW.get_or_init(|| {
+        std::env::var("GSWIKI_IMMUNE_LOG_ALLOW")
+            .map(|value| matches!(value.trim(), "1" | "true"))
+            .unwrap_or(false)
+    })
+}
 
 fn is_sensitive_arg_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -295,10 +317,25 @@ fn enqueue_immune_event(
     req: &GuardRequest,
     decision: &gswiki_engine::guard::GuardDecision,
 ) {
+    enqueue_immune_event_with_allow_logging(root, req, decision, immune_allow_logging_enabled());
+}
+
+/// 队列入口（显式传入开关供测试注入，避免并行测试改全局 env）：
+/// 不需要记账时在脱敏、事件分配与 sender 查找/线程 spawn 之前直接返回。
+fn enqueue_immune_event_with_allow_logging(
+    root: &Path,
+    req: &GuardRequest,
+    decision: &gswiki_engine::guard::GuardDecision,
+    allow_logging_enabled: bool,
+) {
+    let action = decision.action.as_str();
+    if !should_log_immune_action(action, allow_logging_enabled) {
+        return;
+    }
     let event = ImmuneLedgerEvent {
         event_id: next_immune_event_id(),
         tool_name: req.tool_name.clone(),
-        action: decision.action.as_str().to_owned(),
+        action: action.to_owned(),
         rule_ids_json: serde_json::to_string(&decision.matched_rule_ids)
             .unwrap_or_else(|_| "[]".to_owned()),
         reason: decision.reason.clone(),
@@ -360,6 +397,52 @@ fn flush_immune_batch(conn: &rusqlite::Connection, batch: &[ImmuneLedgerEvent]) 
     }
 }
 
+/// 只保留 `rowid` 最大的最新 `max_keep` 条（按 `rowid` 而非字符串 `created_at` 排序，规避时区/格式差异）。
+/// `max_keep` 钳制在 `[100, 1_000_000]`；行数 ≤ 上限直接返回 0，不执行 DELETE。事务由调用方提供。
+fn prune_immune_events_table(
+    conn: &rusqlite::Connection,
+    max_keep: i64,
+) -> rusqlite::Result<usize> {
+    let keep = max_keep.clamp(100, 1_000_000);
+    let row_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM immune_events", [], |row| row.get(0))?;
+    if row_count <= keep {
+        return Ok(0);
+    }
+    conn.execute(
+        "DELETE FROM immune_events WHERE rowid NOT IN \
+         (SELECT rowid FROM immune_events ORDER BY rowid DESC LIMIT ?1)",
+        rusqlite::params![keep],
+    )
+}
+
+/// 仅在后台 immune writer 线程内调用的独立 `BEGIN IMMEDIATE` 短事务清理。
+fn run_immune_prune_short_tx(conn: &rusqlite::Connection) {
+    if let Err(error) = conn.execute_batch("BEGIN IMMEDIATE") {
+        eprintln!("immune ledger: prune BEGIN IMMEDIATE failed: {error}");
+        return;
+    }
+    match prune_immune_events_table(conn, IMMUNE_TABLE_PRUNE_KEEP) {
+        Ok(_) => {
+            if let Err(error) = conn.execute_batch("COMMIT") {
+                eprintln!("immune ledger: prune COMMIT failed: {error}");
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+        Err(error) => {
+            eprintln!("immune ledger: prune failed, rolling back: {error}");
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn immune_prune_due(worker_started: Instant, last_prune: Option<Instant>, now: Instant) -> bool {
+    match last_prune {
+        Some(previous) => now.saturating_duration_since(previous) >= IMMUNE_TABLE_PRUNE_INTERVAL,
+        None => now.saturating_duration_since(worker_started) >= IMMUNE_TABLE_PRUNE_INITIAL_DELAY,
+    }
+}
+
 fn immune_writer_loop(root: PathBuf, rx: Receiver<ImmuneLedgerEvent>) {
     let conn = match rusqlite::Connection::open(root.join("gswiki.db")) {
         Ok(conn) => conn,
@@ -376,10 +459,22 @@ fn immune_writer_loop(root: PathBuf, rx: Receiver<ImmuneLedgerEvent>) {
         return;
     }
 
+    // Instant 创建与循环退出对称声明：`worker_started` 与 `last_prune` 在进入写循环前于本线程栈创建，
+    // 循环退出（channel Disconnected 且残余批次排空后 break）时随函数栈帧一起析构；
+    // 不注册任何脱离本 worker 线程生命周期的定时器、订阅或跨线程回调。
+    let worker_started = Instant::now();
+    let mut last_prune: Option<Instant> = None;
+
     loop {
         let first = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if immune_prune_due(worker_started, last_prune, Instant::now()) {
+                    run_immune_prune_short_tx(&conn);
+                    last_prune = Some(Instant::now());
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut batch = Vec::with_capacity(IMMUNE_BATCH_MAX);
@@ -401,6 +496,10 @@ fn immune_writer_loop(root: PathBuf, rx: Receiver<ImmuneLedgerEvent>) {
             }
         }
         flush_immune_batch(&conn, &batch);
+        if immune_prune_due(worker_started, last_prune, Instant::now()) {
+            run_immune_prune_short_tx(&conn);
+            last_prune = Some(Instant::now());
+        }
         if disconnected {
             break;
         }
@@ -994,6 +1093,17 @@ mod tests {
         let client = reqwest::Client::new();
         let canary = "canarysecret987654321";
         let tool_name = "immune_canary_probe_tool";
+        {
+            let store = server.service.pool.writer();
+            let now = chrono::Utc::now().to_rfc3339();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO guard_rules (rule_id, source_kind, origin_trust, tool_pattern, enforcement, param_conditions_json, created_at, updated_at) VALUES ('immune_canary_deny','static_config','human_asserted',?1,'deny','[]',?2,?2)",
+                    rusqlite::params![tool_name, now],
+                )
+                .unwrap();
+        }
         let resp = client
             .post(server.url("/api/v1/guard/check"))
             .bearer_auth(&server.search_token)
@@ -1012,6 +1122,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body: Value = resp.json().await.unwrap();
         let expected_action = body["action"].as_str().unwrap().to_owned();
+        assert_eq!(
+            expected_action, "deny",
+            "canary probe must hit non-allow so it is logged by default"
+        );
 
         let mut found: Option<(String, String, String, String)> = None;
         for _ in 0..50 {
@@ -1067,5 +1181,215 @@ mod tests {
         assert_eq!(matched["args_redacted"]["token"], "[REDACTED]");
         assert!(matched["rule_ids"].is_array());
         assert!(!matched["args_redacted"].to_string().contains(canary));
+    }
+
+    #[test]
+    fn should_log_immune_action_covers_all_actions_and_switch_values() {
+        for enabled in [false, true] {
+            assert!(should_log_immune_action("deny", enabled));
+            assert!(should_log_immune_action("ask", enabled));
+            assert!(should_log_immune_action("warn", enabled));
+            assert_eq!(
+                should_log_immune_action("allow", enabled),
+                enabled,
+                "allow must follow allow_logging_enabled={enabled}"
+            );
+        }
+        assert!(!should_log_immune_action("unknown_action", false));
+        assert!(should_log_immune_action("unknown_action", true));
+    }
+
+    #[test]
+    fn prune_immune_events_table_keeps_highest_rowids_and_clamps_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("prune.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE immune_events (
+                event_id TEXT PRIMARY KEY,
+                tool_name TEXT NOT NULL,
+                action TEXT NOT NULL,
+                rule_ids_json TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL DEFAULT '',
+                fallback_hint TEXT,
+                session_id TEXT,
+                args_redacted_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                outcome_after TEXT
+            );",
+        )
+        .unwrap();
+
+        let insert_range = |conn: &rusqlite::Connection, range: std::ops::Range<i64>| {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO immune_events \
+                     (event_id, tool_name, action, rule_ids_json, reason, args_redacted_json, created_at) \
+                     VALUES (?1, 'prune_probe', 'deny', '[]', '', '{}', ?2)",
+                )
+                .unwrap();
+            for i in range {
+                let shuffled = (i * 137) % 500;
+                // 最新插入的 100 行（i>=400）故意给最旧的字符串时间 `1990-...`，
+                // 若误按 created_at 字符串排序会全部删错。
+                let year = if i < 400 { "2099" } else { "1990" };
+                let created_at = format!(
+                    "{year}-{:02}-{:02}T00:00:{:02}Z",
+                    (shuffled % 12) + 1,
+                    (shuffled % 28) + 1,
+                    shuffled % 60
+                );
+                stmt.execute(rusqlite::params![format!("ev_{i:04}"), created_at])
+                    .unwrap();
+            }
+        };
+
+        conn.execute_batch("BEGIN").unwrap();
+        insert_range(&conn, 0..500);
+        conn.execute_batch("COMMIT").unwrap();
+
+        let rowids_desc = |conn: &rusqlite::Connection, limit: i64| -> Vec<i64> {
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM immune_events ORDER BY rowid DESC LIMIT ?1")
+                .unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params![limit], |r| r.get::<_, i64>(0))
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let count_rows = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM immune_events", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let mut expected_top: Vec<i64> = rowids_desc(&conn, 100);
+        expected_top.sort_unstable();
+        assert_eq!(expected_top.first().copied(), Some(401));
+
+        assert_eq!(prune_immune_events_table(&conn, 100).unwrap(), 400);
+        assert_eq!(count_rows(&conn), 100);
+        let remaining: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM immune_events ORDER BY rowid ASC")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(&remaining[..], &expected_top[..]);
+        let newest_string_time_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM immune_events WHERE created_at LIKE '2099-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            newest_string_time_left, 0,
+            "must keep by rowid, not string created_at"
+        );
+
+        // 幂等：行数 ≤ 上限直接返回 0。
+        assert_eq!(prune_immune_events_table(&conn, 100).unwrap(), 0);
+        assert_eq!(count_rows(&conn), 100);
+
+        // 负数上限被钳制到下界 100，而不是报错或删光。
+        insert_range(&conn, 500..650);
+        assert_eq!(count_rows(&conn), 250);
+        assert_eq!(prune_immune_events_table(&conn, -50).unwrap(), 150);
+        assert_eq!(count_rows(&conn), 100);
+        let (min_rowid, max_rowid): (i64, i64) = conn
+            .query_row(
+                "SELECT MIN(rowid), MAX(rowid) FROM immune_events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((min_rowid, max_rowid), (551, 650));
+        assert_eq!(prune_immune_events_table(&conn, 1).unwrap(), 0);
+        assert_eq!(prune_immune_events_table(&conn, 1_000_000).unwrap(), 0);
+    }
+
+    #[test]
+    fn immune_queue_entry_allow_filtering_without_env_mutation() {
+        use gswiki_engine::guard::{GuardAction, GuardDecision};
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = HttpService::new(dir.path()).unwrap();
+        let root = service.root();
+        let decision_for = |action| GuardDecision {
+            action,
+            reason: "queue filter probe".to_owned(),
+            matched_rule_ids: Vec::new(),
+            downgraded_untrusted_rules: Vec::new(),
+            fallback_hint: None,
+            latency_us: 0,
+        };
+        let req_for = |tool: &str| GuardRequest {
+            tool_name: tool.to_owned(),
+            args: json!({"password": "queue-canary-secret", "command": "ls"}),
+            session_id: Some("queue_filter_session".to_owned()),
+            param_sources: HashMap::new(),
+            scope: None,
+        };
+        let count_tool = |tool: &str| -> i64 {
+            let store = service.pool.reader();
+            store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM immune_events WHERE tool_name = ?1",
+                    rusqlite::params![tool],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        let skip_tool = "queue_allow_skipped_probe";
+        enqueue_immune_event_with_allow_logging(
+            &root,
+            &req_for(skip_tool),
+            &decision_for(GuardAction::Allow),
+            false,
+        );
+        let sender_created = IMMUNE_SENDERS
+            .get()
+            .and_then(|map| map.lock().ok().map(|guard| guard.contains_key(&root)))
+            .unwrap_or(false);
+        assert!(
+            !sender_created,
+            "skipped allow must return before sender lookup/spawn"
+        );
+        assert_eq!(count_tool(skip_tool), 0);
+
+        let deny_tool = "queue_deny_persist_probe";
+        enqueue_immune_event_with_allow_logging(
+            &root,
+            &req_for(deny_tool),
+            &decision_for(GuardAction::Deny),
+            false,
+        );
+        let allow_on_tool = "queue_allow_enabled_probe";
+        enqueue_immune_event_with_allow_logging(
+            &root,
+            &req_for(allow_on_tool),
+            &decision_for(GuardAction::Allow),
+            true,
+        );
+
+        for _ in 0..50 {
+            if count_tool(deny_tool) == 1 && count_tool(allow_on_tool) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(count_tool(deny_tool), 1, "deny must persist when allow off");
+        assert_eq!(
+            count_tool(allow_on_tool),
+            1,
+            "allow must persist when allow_enabled=true"
+        );
+        assert_eq!(
+            count_tool(skip_tool),
+            0,
+            "allow with allow_enabled=false must never land in immune_events"
+        );
     }
 }

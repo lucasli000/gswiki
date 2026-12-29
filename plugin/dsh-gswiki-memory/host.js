@@ -69,7 +69,9 @@ const DEFAULTS = {
   },
   guard: {
     enabled: true,
-    timeoutMs: 60,
+    // 实测服务端 P95 <1ms；300ms 用于吸收宿主事件循环偶发抖动，减少误 failOpen 漏过红线；
+    // 服务真正宕机/超时时仍按 failOpenOnTimeout 处理，不卡死工具调用。
+    timeoutMs: 300,
     // 非本地红线在服务端超时/宕机时不卡死 Agent。
     failOpenOnTimeout: true,
     // 默认空数组保证零误伤（CI smoke / 良性命令绝不误拦）；
@@ -91,7 +93,8 @@ function mergeConfig(raw = {}) {
     config[section] = { ...DEFAULTS[section], ...(raw[section] ?? {}) };
   }
   if (typeof config.guard.enabled !== "boolean") config.guard.enabled = DEFAULTS.guard.enabled;
-  if (!Number.isFinite(config.guard.timeoutMs) || config.guard.timeoutMs <= 0) {
+  // 最小允许 20ms；用户显式传入 >=20ms 的值原样尊重，非法或过小值回退默认 300ms。
+  if (!Number.isFinite(config.guard.timeoutMs) || config.guard.timeoutMs < 20) {
     config.guard.timeoutMs = DEFAULTS.guard.timeoutMs;
   }
   if (typeof config.guard.failOpenOnTimeout !== "boolean") {
@@ -321,6 +324,200 @@ function sanitizeToolArgs(value, maxStringChars = 2000, depth = 0, seen = new We
   }
 }
 
+// [修改内容→影响范围→验证方式] 新增 Guard 参数分级裁剪与字节预算收敛；仅影响发往 /guard/check 的 args
+//（本地红线仍匹配原始 rawArgs、轨迹上报仍用 sanitizeToolArgs，HTTP 发送前仍剔除敏感键）；由 guard.test.mjs 验证。
+const GUARD_COMMAND_MAX_CHARS = 12000;
+const GUARD_OTHER_MAX_CHARS = 2000;
+const GUARD_TRUNCATED_MARK = "…[truncated]";
+const GUARD_DEPTH_LIMIT = 6;
+const GUARD_ARRAY_MAX_ITEMS = 100;
+// args 自身预算 48KB，给 tool_name/session_id/param_sources 留出余量，确保完整 body 严格 < 64KB。
+const GUARD_ARGS_BUDGET_BYTES = 48 * 1024;
+const GUARD_BODY_MAX_BYTES = 64 * 1024;
+const GUARD_OMIT = Symbol("guard-omit");
+const GUARD_ARGS_TIERS = [
+  { otherChars: GUARD_OTHER_MAX_CHARS, commandChars: GUARD_COMMAND_MAX_CHARS, withMarker: true },
+  { otherChars: 256, commandChars: GUARD_COMMAND_MAX_CHARS, withMarker: false },
+  { otherChars: 32, commandChars: GUARD_COMMAND_MAX_CHARS, withMarker: false },
+  { otherChars: 0, commandChars: GUARD_COMMAND_MAX_CHARS, withMarker: false },
+];
+
+function isGuardCommandKey(key) {
+  if (typeof key !== "string") return false;
+  const lower = key.toLowerCase();
+  return lower === "command" || lower === "sql";
+}
+
+// 用 defineProperty 写入 "__proto__" 等键时保持普通对象原型不被篡改，且保留所有顶层字段名。
+function defineEnumerableKey(target, key, value) {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+function sanitizeGuardValue(value, keyName, depth, ancestors, limits) {
+  if (value === null) return null;
+  if (typeof value === "string") {
+    const isCommand = isGuardCommandKey(keyName);
+    const maxChars = isCommand ? limits.commandChars : limits.otherChars;
+    if (value.length <= maxChars) return value;
+    if (maxChars <= 0) return "";
+    // command/sql 始终带固定截断标记；非 command/sql 仅在预算二次压缩档省略标记以省字节。
+    return isCommand || limits.withMarker
+      ? value.slice(0, maxChars) + GUARD_TRUNCATED_MARK
+      : value.slice(0, maxChars);
+  }
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "bigint") return String(value);
+  if (typeof value !== "object") return GUARD_OMIT; // undefined / function / symbol
+
+  if (ancestors.has(value)) return "[circular]";
+  if (depth > GUARD_DEPTH_LIMIT) return "[depth-limited]";
+
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out = [];
+      const count = Math.min(value.length, GUARD_ARRAY_MAX_ITEMS);
+      for (let i = 0; i < count; i += 1) {
+        let item;
+        try {
+          item = value[i];
+        } catch {
+          item = undefined;
+        }
+        const cleaned = sanitizeGuardValue(item, "", depth + 1, ancestors, limits);
+        out.push(cleaned === GUARD_OMIT ? null : cleaned);
+      }
+      if (value.length > GUARD_ARRAY_MAX_ITEMS) out.push("[truncated]");
+      return out;
+    }
+    const out = {};
+    for (const key of Object.keys(value)) {
+      let raw;
+      try {
+        raw = value[key];
+      } catch {
+        continue; // getter 抛错不影响 Guard 检查其余参数
+      }
+      const cleaned = sanitizeGuardValue(raw, key, depth + 1, ancestors, limits);
+      if (cleaned !== GUARD_OMIT) defineEnumerableKey(out, key, cleaned);
+    }
+    return out;
+  } finally {
+    // 只记录当前祖先链：分支结束后移除，允许共享子对象在不同分支重复出现。
+    ancestors.delete(value);
+  }
+}
+
+function compressNonCommandStrings(value, limit, keyName = "") {
+  if (typeof value === "string") return isGuardCommandKey(keyName) ? value : value.slice(0, limit);
+  if (Array.isArray(value)) return value.map((item) => compressNonCommandStrings(item, limit, ""));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      defineEnumerableKey(out, key, compressNonCommandStrings(val, limit, key));
+    }
+    return out;
+  }
+  return value;
+}
+
+/** 按字节预算收敛纯 JSON 值：优先保留 command/sql 与靠前的顶层键名，保证序列化后 <= budgetBytes。 */
+function fitJsonByteBudget(value, budgetBytes) {
+  const serialized = JSON.stringify(value) ?? "null";
+  if (Buffer.byteLength(serialized, "utf8") <= budgetBytes) return value;
+  if (typeof value === "string") {
+    let lo = 0;
+    let hi = value.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (Buffer.byteLength(JSON.stringify(value.slice(0, mid)), "utf8") <= budgetBytes) lo = mid;
+      else hi = mid - 1;
+    }
+    return value.slice(0, lo);
+  }
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) {
+      out.push(item);
+      if (Buffer.byteLength(JSON.stringify(out), "utf8") > budgetBytes) out.pop();
+    }
+    return out;
+  }
+  const entries = Object.entries(value);
+  entries.sort(([a], [b]) => Number(isGuardCommandKey(b)) - Number(isGuardCommandKey(a)));
+  const out = {};
+  for (const [key, val] of entries) {
+    defineEnumerableKey(out, key, val);
+    if (Buffer.byteLength(JSON.stringify(out), "utf8") > budgetBytes) delete out[key];
+  }
+  return out;
+}
+
+/**
+ * Guard 专用参数裁剪（纯函数，返回可安全 JSON.stringify 的新结构）：
+ * - 普通对象保留所有顶层字段名；键名 command/sql（不区分大小写）保留前 12,000 字符，其余字符串保留前 2,000 字符，
+ *   被截断时追加 `…[truncated]`（总长分别 <=12,012 / <=2,012，均低于 12,020 / 2,020 上限）；
+ * - 深度上限 6 层（超出返回 "[depth-limited]"），数组保留前 100 项（超出补 "[truncated]"）；
+ * - 祖先链循环引用返回 "[circular]"，bigint 转字符串，function/symbol/undefined 在对象中省略、数组中置 null；
+ * - args 非普通对象时同样返回安全 JSON 值；序列化字节预算超过 48KB 时逐级压缩非 command/sql 字符串收敛。
+ */
+function sanitizeGuardArgsForCheck(toolName, args) {
+  void toolName; // 保留工具名入参供后续按工具扩展；当前分级依据参数键名。
+  let last = null;
+  for (const tier of GUARD_ARGS_TIERS) {
+    const raw = sanitizeGuardValue(args, "", 0, new WeakSet(), tier);
+    const cleaned = raw === GUARD_OMIT ? null : raw;
+    last = cleaned;
+    if (Buffer.byteLength(JSON.stringify(cleaned), "utf8") < GUARD_ARGS_BUDGET_BYTES) {
+      return cleaned;
+    }
+  }
+  return fitJsonByteBudget(last, GUARD_ARGS_BUDGET_BYTES - 1);
+}
+
+/** 对已清洗的 JSON 树剔除敏感键（输入无环且深度有限）；与原有网络发送边界保持一致。 */
+function stripGuardSensitiveKeys(value) {
+  if (Array.isArray(value)) return value.map(stripGuardSensitiveKeys);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (PLUGIN_SENSITIVE_KEY_RE.test(key)) continue;
+      defineEnumerableKey(out, key, stripGuardSensitiveKeys(val));
+    }
+    return out;
+  }
+  return value;
+}
+
+/** 组装 /guard/check 请求体：正常路径一次序列化；超过 64KB 时逐级压缩并做字节硬预算兜底（严格 < 64KB）。 */
+function buildGuardBody(payload) {
+  const fits = (body) => Buffer.byteLength(body, "utf8") < GUARD_BODY_MAX_BYTES;
+  let body = JSON.stringify(payload);
+  if (fits(body)) return body;
+  for (const limit of [256, 32, 0]) {
+    body = JSON.stringify({ ...payload, args: compressNonCommandStrings(payload.args, limit) });
+    if (fits(body)) return body;
+  }
+  const envelopeBytes = Buffer.byteLength(
+    JSON.stringify({ ...payload, args: undefined, param_sources: undefined }),
+    "utf8",
+  );
+  const argsBudget = Math.max(256, GUARD_BODY_MAX_BYTES - envelopeBytes - 4096);
+  const compact = { ...payload, args: fitJsonByteBudget(payload.args, argsBudget) };
+  if (compact.param_sources !== undefined) {
+    compact.param_sources = fitJsonByteBudget(compressNonCommandStrings(payload.param_sources, 128), 2048);
+  }
+  body = JSON.stringify(compact);
+  if (fits(body)) return body;
+  return JSON.stringify({
+    tool_name: String(payload.tool_name ?? "").slice(0, 200),
+    args: fitJsonByteBudget(payload.args, GUARD_BODY_MAX_BYTES - 1024),
+    session_id: payload.session_id == null ? null : String(payload.session_id).slice(0, 200),
+  });
+}
+
 function wildcardPatternToRegExp(pattern) {
   const escaped = String(pattern)
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -403,7 +600,7 @@ async function sendGuardCheck(config, payload) {
   const token = readOwnerToken(config);
   const headers = { "content-type": "application/json" };
   if (token) headers.authorization = `Bearer ${token}`;
-  const timeoutMs = Math.max(1, Number(config.guard.timeoutMs) || 60);
+  const timeoutMs = Math.max(1, Number(config.guard.timeoutMs) || 300);
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort(new Error(`guard check timed out after ${timeoutMs}ms`));
@@ -413,7 +610,7 @@ async function sendGuardCheck(config, payload) {
     const response = await fetch(`${config.url.replace(/\/$/, "")}/api/v1/guard/check`, {
       method: "POST",
       headers,
-      body: JSON.stringify(payload),
+      body: buildGuardBody(payload),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -430,7 +627,7 @@ function apply(ctx, rawConfig = {}) {
   const config = mergeConfig(rawConfig);
   if (!config.enabled || config.mode === "off") return;
 
-  log(config, { ev: "loaded", mode: config.mode, url: config.url });
+  log(config, { ev: "loaded", mode: config.mode, url: config.url, guardTimeoutMs: config.guard.timeoutMs });
 
   const allowlist = loadAllowlist(config);
   log(config, {
@@ -790,7 +987,7 @@ function apply(ctx, rawConfig = {}) {
       }
       const payload = {
         tool_name: toolName,
-        args: sanitizeToolArgs(rawArgs, 2000) ?? {},
+        args: stripGuardSensitiveKeys(sanitizeGuardArgsForCheck(toolName, rawArgs) ?? {}),
         session_id: exec?.agent?.session?.header?.id ?? null,
       };
       if (
@@ -1073,4 +1270,6 @@ export const __testing = {
   hasStandaloneIdentifier,
   matchLocalHardRedline,
   sanitizeToolArgs,
+  sanitizeGuardArgsForCheck,
+  DEFAULTS,
 };
