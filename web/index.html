@@ -53,6 +53,7 @@
             <button type="button" role="tab" data-workbench-tab="governance" aria-selected="false">待审核</button>
             <button type="button" role="tab" data-workbench-tab="jobs" aria-selected="false">任务</button>
             <button type="button" role="tab" data-workbench-tab="harness" aria-selected="false">接入</button>
+            <button type="button" role="tab" data-workbench-tab="brain" aria-selected="false">第三大脑</button>
           </div>
 
           <section id="left-tab-search" class="left-tab-panel" role="tabpanel">
@@ -95,6 +96,104 @@
             <div class="panel-actions two-col"><button id="consolidate-dry-run-button" type="button" class="secondary-button">生成整理预演</button><button id="consolidate-run-button" type="button" class="secondary-button">确认结算</button></div>
             <p id="harness-status" class="panel-note" role="status"></p>
             <div id="captures-list" class="left-panel-scroll"></div>
+          </section>
+
+          <section id="left-tab-brain" class="left-tab-panel hidden" role="tabpanel">
+            <div class="brain-subtabs" role="tablist" aria-label="第三大脑子工作台">
+              <button type="button" role="tab" data-brain-subtab="shelves" aria-selected="true" class="active">书架盲区</button>
+              <button type="button" role="tab" data-brain-subtab="immune" aria-selected="false">免疫账本</button>
+              <button type="button" role="tab" data-brain-subtab="skills" aria-selected="false">技能锻造</button>
+              <button type="button" role="tab" data-brain-subtab="timeline" aria-selected="false">时间线</button>
+            </div>
+
+            <section id="brain-sub-shelves" data-brain-panel="shelves" class="brain-sub-panel" role="tabpanel">
+              <div class="panel-actions brain-actions">
+                <button id="brain-shelves-refresh" type="button" class="secondary-button">刷新书架</button>
+                <button id="brain-learning-run" type="button" class="secondary-button">运行互证学习</button>
+              </div>
+              <p id="brain-learning-summary" class="panel-note">学习摘要加载中…</p>
+              <div id="brain-shelves-box" class="brain-table-wrap"></div>
+              <p id="brain-learning-status" class="panel-note brain-status" role="status"></p>
+              <div class="brain-section-head">
+                <strong>求知盲区队列</strong><span id="brain-inquiry-counts" class="brain-muted-text"></span>
+              </div>
+              <div class="brain-inline-controls">
+                <label class="brain-filter-label">状态
+                  <select id="brain-inquiry-status-filter" aria-label="求知盲区状态过滤">
+                    <option value="">全部</option>
+                    <option value="open">open</option>
+                    <option value="researching">researching</option>
+                    <option value="resolved">resolved</option>
+                    <option value="unresolved_no_source">unresolved_no_source</option>
+                  </select>
+                </label>
+                <button id="brain-inquiries-refresh" type="button" class="secondary-button">刷新盲区</button>
+              </div>
+              <div class="brain-inline-controls">
+                <input id="brain-inquiry-query-input" type="text" placeholder="提交新的求知问题（2–500 字）…" aria-label="新求知问题" />
+                <button id="brain-inquiry-submit" type="button" class="secondary-button">提交问题</button>
+              </div>
+              <p id="brain-inquiry-status" class="panel-note brain-status" role="status"></p>
+              <div id="brain-inquiries-list" class="brain-list-box"></div>
+            </section>
+
+            <section id="brain-sub-immune" data-brain-panel="immune" class="brain-sub-panel hidden" role="tabpanel">
+              <div class="panel-actions brain-actions">
+                <button id="brain-immune-refresh" type="button" class="secondary-button">刷新免疫账本</button>
+              </div>
+              <div id="brain-immune-stats" class="brain-stats-cards"></div>
+              <p id="brain-immune-status" class="panel-note brain-status" role="status"></p>
+              <div id="brain-immune-events" class="brain-list-box"></div>
+            </section>
+
+            <section id="brain-sub-skills" data-brain-panel="skills" class="brain-sub-panel hidden" role="tabpanel">
+              <div class="panel-actions brain-actions">
+                <button id="brain-skills-refresh" type="button" class="secondary-button">刷新技能</button>
+              </div>
+              <div id="brain-skills-list" class="brain-list-box"></div>
+              <div class="brain-action-panel">
+                <p id="brain-skill-selected-note" class="panel-note">选择上方技能后可回放、晋升或调用。</p>
+                <div class="panel-actions brain-actions two-col">
+                  <button id="brain-skill-replay" type="button" class="secondary-button">Replay 回放</button>
+                  <button id="brain-skill-invoke" type="button" class="secondary-button">Invoke 调用</button>
+                </div>
+                <div class="brain-inline-controls">
+                  <input id="brain-skill-approved-by" type="text" placeholder="approved_by 审批人" aria-label="晋升审批人" />
+                  <button id="brain-skill-promote" type="button" class="secondary-button">Promote 晋升</button>
+                </div>
+                <label class="brain-field-label">Invoke 参数 JSON
+                  <textarea id="brain-skill-params" rows="3">{}</textarea>
+                </label>
+                <p id="brain-skill-action-status" class="panel-note brain-status" role="status"></p>
+                <div id="brain-skill-action-output" class="brain-output-box"></div>
+              </div>
+              <div class="brain-section-head"><strong>最近运行记录</strong></div>
+              <div id="brain-skill-runs-list" class="brain-list-box"></div>
+            </section>
+
+            <section id="brain-sub-timeline" data-brain-panel="timeline" class="brain-sub-panel hidden" role="tabpanel">
+              <div class="brain-inline-controls">
+                <input id="brain-timeline-knowledge-id" type="text" placeholder="输入 knowledge_id…" aria-label="时间线知识 ID" />
+              </div>
+              <div class="panel-actions brain-actions two-col">
+                <button id="brain-timeline-use-selected" type="button" class="secondary-button">填入当前选中</button>
+                <button id="brain-timeline-query" type="button" class="secondary-button">查询时间线</button>
+              </div>
+              <div class="panel-actions brain-actions">
+                <button id="brain-timeline-refresh" type="button" class="secondary-button">刷新时间线与依赖</button>
+              </div>
+              <p id="brain-timeline-status" class="panel-note brain-status" role="status"></p>
+              <div id="brain-timeline-revisions" class="brain-list-box"></div>
+              <div class="brain-section-head"><strong>认知依赖</strong></div>
+              <div id="brain-timeline-dependencies" class="brain-list-box"></div>
+              <div class="brain-section-head"><strong>影响面分析（Blast Radius）</strong></div>
+              <div class="brain-inline-controls">
+                <input id="brain-blast-locator" type="text" placeholder="依赖 locator（如文件路径）…" aria-label="影响面 locator" />
+                <button id="brain-blast-query" type="button" class="secondary-button">查询影响面</button>
+              </div>
+              <p id="brain-blast-status" class="panel-note brain-status" role="status"></p>
+              <div id="brain-blast-result" class="brain-list-box"></div>
+            </section>
           </section>
         </aside>
 

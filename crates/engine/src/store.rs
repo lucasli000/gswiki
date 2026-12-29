@@ -1043,6 +1043,75 @@ CREATE TABLE IF NOT EXISTS cognitive_trajectory_events (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS traj_created_at ON cognitive_trajectory_events(created_at);
+
+CREATE TABLE IF NOT EXISTS procedure_states (
+    procedure_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('draft','sandbox_passed','shadow','compiled','degraded','disabled')),
+    pass_count INTEGER NOT NULL DEFAULT 0,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    shadow_match INTEGER NOT NULL DEFAULT 0,
+    shadow_total INTEGER NOT NULL DEFAULT 0,
+    code_hash TEXT NOT NULL DEFAULT '',
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (procedure_id, revision_id)
+);
+CREATE INDEX IF NOT EXISTS procedure_states_state ON procedure_states(state, updated_at);
+
+CREATE TABLE IF NOT EXISTS procedure_cases (
+    case_id TEXT PRIMARY KEY,
+    procedure_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('train','holdout','edge')),
+    input_json TEXT NOT NULL,
+    expected_json TEXT,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS procedure_cases_lookup ON procedure_cases(procedure_id, kind, active);
+
+CREATE TABLE IF NOT EXISTS procedure_runs (
+    run_id TEXT PRIMARY KEY,
+    procedure_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL CHECK (stage IN ('sandbox_test','shadow_compare','invoke')),
+    passed INTEGER NOT NULL DEFAULT 0 CHECK (passed IN (0,1)),
+    input_json TEXT NOT NULL DEFAULT '{}',
+    output_json TEXT,
+    error TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS procedure_runs_proc_time ON procedure_runs(procedure_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS immune_events (
+    event_id TEXT PRIMARY KEY,
+    tool_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    rule_ids_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL DEFAULT '',
+    fallback_hint TEXT,
+    session_id TEXT,
+    args_redacted_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    outcome_after TEXT
+);
+CREATE INDEX IF NOT EXISTS immune_events_time ON immune_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS inquiry_queue (
+    query_hash TEXT PRIMARY KEY,
+    query_text TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    priority REAL NOT NULL DEFAULT 1.0,
+    status TEXT NOT NULL CHECK (status IN ('open','researching','resolved','unresolved_no_source')),
+    result_knowledge_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS inquiry_queue_status_pri ON inquiry_queue(status, priority DESC);
 "#;
 
 fn ensure_supported_schema_version(version: i64) -> Result<()> {
@@ -1058,7 +1127,7 @@ fn ensure_supported_schema_version(version: i64) -> Result<()> {
 /// Schema version written exactly once per upgrade. `PRAGMA user_version` used to live
 /// inside SCHEMA and was therefore executed on every open, which took a write lock for a
 /// read-only command and made the version a per-open side effect instead of a fact.
-const SCHEMA_VERSION: i64 = 37;
+const SCHEMA_VERSION: i64 = 38;
 
 /// Add access-tracking columns to databases created before the recall feedback
 /// loop existed. SQLite rejects `ADD COLUMN IF NOT EXISTS`, so probe first.

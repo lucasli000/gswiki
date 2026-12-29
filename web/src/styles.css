@@ -561,7 +561,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .workbench-grid { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(272px, 336px) minmax(0, 1fr) minmax(304px, 364px); gap: 10px; padding: 10px 10px 10px; background: var(--bg); }
 
 #workbench-left { display: flex; flex-direction: column; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; box-shadow: 0 4px 18px rgba(52, 62, 93, .05); }
-.workbench-tabs { flex: 0 0 auto; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 55%, transparent); }
+.workbench-tabs { flex: 0 0 auto; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; padding: 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 55%, transparent); }
 .workbench-tabs button { border: 0; background: transparent; color: var(--muted); font-size: 12px; padding: 7px 2px; border-radius: 9px; white-space: nowrap; }
 .workbench-tabs button:hover { color: var(--text); background: var(--surface-solid); }
 .workbench-tabs button.active, .workbench-tabs button[aria-selected="true"] { background: var(--surface-solid); color: var(--blue); font-weight: 580; box-shadow: 0 1px 5px rgba(52, 62, 93, .08); }
@@ -744,6 +744,8 @@ body.no-webgl #canvas, body.no-webgl .scene-tools, body.no-webgl .scene-vignette
   box-shadow: var(--shadow); transform: none; animation: drawer-in .2s ease-out;
 }
 #workbench-left.floating-panel.hidden { display: none !important; }
+/* [修改内容→影响范围→验证方式] 仅在「第三大脑」tab 可见时加宽左浮窗至 480px；其余 tab 保持 368px 原几何不变 */
+#app #workbench-left.floating-panel:has(#left-tab-brain:not(.hidden)) { width: min(480px, calc(100vw - 110px)); }
 .workbench-left-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 4px 16px; font-size: 13px; }
 
 #app .drawer.inspector-drawer {
@@ -855,3 +857,57 @@ body.no-webgl #canvas, body.no-webgl .scene-tools, body.no-webgl .scene-vignette
   #app > #help-drawer.drawer { left: 10px; right: 10px; top: 10px; bottom: 10px; width: auto; }
   #help-drawer .beginner-guide { padding: 12px 12px 22px; }
 }
+
+/* ── 第三大脑（bookshelves / immune ledger / skill forge / timeline） ── */
+.brain-subtabs { flex: 0 0 auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 6px 8px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 40%, transparent); }
+.brain-subtabs button { border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 11px; padding: 6px 2px; border-radius: 8px; white-space: nowrap; }
+.brain-subtabs button:hover { color: var(--text); background: var(--soft); }
+.brain-subtabs button.active, .brain-subtabs button[aria-selected="true"] { background: color-mix(in srgb, var(--blue) 10%, var(--surface-solid)); color: var(--blue); border-color: color-mix(in srgb, var(--blue) 22%, transparent); font-weight: 580; }
+.brain-sub-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding-bottom: 12px; }
+.brain-sub-panel.hidden, .brain-sub-panel[hidden] { display: none !important; }
+.brain-actions { flex-wrap: wrap; gap: 6px; }
+.brain-actions .secondary-button { width: auto; flex: 1 1 auto; padding: 7px 9px; font-size: 11.5px; }
+.brain-sub-panel input[type="text"], .brain-sub-panel select, .brain-sub-panel textarea {
+  min-width: 0; flex: 1 1 auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-solid); color: var(--text);
+  font-size: 11.5px; padding: 6px 8px; font-family: inherit;
+}
+.brain-sub-panel textarea { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.brain-inline-controls { display: flex; align-items: center; gap: 6px; padding: 4px 12px; flex-shrink: 0; }
+.brain-inline-controls .secondary-button { width: auto; flex: 0 0 auto; font-size: 11.5px; padding: 6px 10px; }
+.brain-filter-label { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); flex: 1 1 auto; min-width: 0; }
+.brain-field-label { display: flex; flex-direction: column; gap: 4px; padding: 4px 12px 6px; font-size: 11px; color: var(--muted); }
+.brain-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px 4px; font-size: 12px; color: var(--text); }
+.brain-muted-text { color: var(--muted); font-size: 11px; font-weight: 400; }
+.brain-status { min-height: 16px; overflow-wrap: anywhere; }
+.brain-status.error { color: #d56473; }
+.brain-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10px; line-height: 1.5; font-weight: 560; white-space: nowrap; vertical-align: middle; }
+.brain-badge.ok { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
+.brain-badge.warn { color: #b5833d; background: color-mix(in srgb, #b5833d 13%, transparent); }
+.brain-badge.danger { color: #d56473; background: color-mix(in srgb, #d56473 13%, transparent); }
+.brain-badge.muted { color: var(--muted); background: var(--soft); }
+.brain-table-wrap { padding: 4px 12px; overflow-x: auto; flex-shrink: 0; }
+.brain-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.brain-table th { text-align: right; color: var(--muted); font-weight: 520; padding: 4px 4px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.brain-table th:first-child, .brain-table td:first-child { text-align: left; }
+.brain-table td { text-align: right; padding: 5px 4px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); color: var(--text); }
+.brain-card { padding: 8px 10px; margin: 6px 12px 0; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--soft) 45%, transparent); font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.brain-card.clickable { cursor: pointer; display: block; width: calc(100% - 24px); text-align: left; color: var(--text); }
+.brain-card.clickable:hover { border-color: color-mix(in srgb, var(--blue) 30%, var(--line)); }
+.brain-card.clickable.selected { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 8%, var(--surface-solid)); }
+.brain-card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 3px; }
+.brain-card-title { font-weight: 580; color: var(--text); word-break: break-word; }
+.brain-card-meta { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
+.brain-card-line { margin-top: 3px; color: var(--text); }
+.brain-card-line.muted { color: var(--muted); }
+.brain-json-pre { margin: 6px 0 0; padding: 6px 8px; border-radius: 7px; background: var(--soft); font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; color: var(--text); }
+.brain-stats-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; padding: 4px 12px 2px; flex-shrink: 0; }
+.brain-stat-card { padding: 7px 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--soft); text-align: center; }
+.brain-stat-card span { display: block; font-size: 10px; color: var(--muted); }
+.brain-stat-card strong { display: block; font-size: 15px; margin-top: 2px; color: var(--text); font-weight: 620; }
+.brain-stat-card.danger strong { color: #d56473; }
+.brain-stat-card.warn strong { color: #b5833d; }
+.brain-stat-card.ok strong { color: var(--green); }
+.brain-action-panel { margin: 8px 0 4px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 25%, transparent); padding-bottom: 6px; }
+.brain-output-box { padding: 0 12px; }
+.brain-fallback-alert { margin: 4px 0 6px; padding: 8px 10px; border-radius: 9px; border: 1px solid color-mix(in srgb, #d56473 45%, var(--line)); background: color-mix(in srgb, #d56473 12%, var(--surface-solid)); color: #d56473; font-size: 11.5px; font-weight: 600; line-height: 1.5; }
+.brain-stale { color: #d56473; font-weight: 620; }

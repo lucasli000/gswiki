@@ -60,7 +60,7 @@ export const state = {
   activeDocument: null as DocumentDetail | null,
   documentSequence: 0,
   memoryScope: null as { scope_type: string; scope_id: string } | null,
-  leftTab: 'search' as 'search' | 'review' | 'governance' | 'jobs' | 'harness',
+  leftTab: 'search' as WorkbenchTab,
   reviewDrafts: {} as Record<string, string>,
   listView: false,
 };

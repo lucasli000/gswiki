@@ -45,6 +45,42 @@ pub const MUTATION_RULES: &[RouteRule] = &[
         capability: Capability::Search,
         expensive: false,
     },
+    // M5 工作台 POST 精确规则：代码登记/晋升/学习周期为 Admin，沙箱测试与技能调用需 WriteProposal。
+    RouteRule {
+        pattern: "/api/v1/workbench/inquiries",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/skills/register",
+        capability: Capability::Admin,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/skills/replay",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/skills/shadow",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/skills/promote",
+        capability: Capability::Admin,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/skills/invoke",
+        capability: Capability::WriteProposal,
+        expensive: false,
+    },
+    RouteRule {
+        pattern: "/api/v1/learning/run",
+        capability: Capability::Admin,
+        expensive: true,
+    },
     RouteRule {
         pattern: "/api/v1/search/*/exposed",
         capability: Capability::WriteProposal,
@@ -365,6 +401,41 @@ mod tests {
         ));
         assert!(!is_expensive_operation(&Method::POST, "/api/v1/search"));
         assert!(!is_expensive_operation(&Method::GET, "/api/v1/jobs"));
+    }
+
+    #[test]
+    fn workbench_post_routes_map_to_exact_capabilities() {
+        use axum::http::Method;
+        let expected = [
+            (
+                "/api/v1/workbench/inquiries",
+                Capability::WriteProposal,
+                false,
+            ),
+            ("/api/v1/skills/register", Capability::Admin, false),
+            ("/api/v1/skills/replay", Capability::WriteProposal, false),
+            ("/api/v1/skills/shadow", Capability::WriteProposal, false),
+            ("/api/v1/skills/promote", Capability::Admin, false),
+            ("/api/v1/skills/invoke", Capability::WriteProposal, false),
+            ("/api/v1/learning/run", Capability::Admin, true),
+        ];
+        for (path, capability, expensive) in expected {
+            let rule = mutation_rule(path).unwrap_or_else(|| panic!("missing rule for {path}"));
+            assert_eq!(
+                rule.capability, capability,
+                "capability mismatch for {path}"
+            );
+            assert_eq!(rule.expensive, expensive, "expensive mismatch for {path}");
+            assert_eq!(
+                crate::security::required_capability(&Method::POST, path),
+                Some(capability)
+            );
+            assert_eq!(
+                is_expensive_operation(&Method::POST, path),
+                expensive,
+                "is_expensive_operation mismatch for {path}"
+            );
+        }
     }
 
     #[test]

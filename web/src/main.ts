@@ -15,6 +15,7 @@ import { loadRenderer } from './lazy-renderer';
 import { switchLeftTab, applyListViewMode, memoryScopeForValue, WORKBENCH_TABS, type WorkbenchTab } from './workbench-layout';
 import { mountWorkbenchFeatures } from './workbench-features';
 import { dismissImportDialog } from './import-panel';
+import { mountBrainWorkbench, refreshBrainWorkbench } from './brain-workbench';
 
 // [修改内容→影响范围→验证方式] 绑定顶部查询/scope/导入入口、浮窗 tab、列表切换、移动端抽屉与
 // gswiki:select-knowledge 事件；Escape/rail 只收 overlay 与抽屉，不清 selectedId/query/drafts。
@@ -80,9 +81,13 @@ function bindEvents() {
   document.querySelectorAll<HTMLButtonElement>('[data-workbench-tab]').forEach((button) => {
     button.addEventListener('click', () => {
       const tab = button.dataset.workbenchTab as WorkbenchTab;
-      if (WORKBENCH_TABS.includes(tab)) showLeftPanel(tab);
+      if (WORKBENCH_TABS.includes(tab)) {
+        showLeftPanel(tab);
+        if (tab === 'brain') void refreshBrainWorkbench();
+      }
     });
   });
+  mountBrainWorkbench({ doc: document, getSelectedId: () => state.selectedId });
   document.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((button) => {
     button.addEventListener('click', () => {
       const target = button.dataset.nav;

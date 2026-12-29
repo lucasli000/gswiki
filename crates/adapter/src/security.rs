@@ -1160,4 +1160,46 @@ mod tests {
         assert_eq!(tool_capability("memory_batch_import"), Capability::Publish);
         assert_eq!(tool_capability("memory_capture"), Capability::WriteProposal);
     }
+
+    #[test]
+    fn workbench_endpoints_require_declared_capabilities() {
+        use Capability::*;
+        for path in [
+            "/api/v1/workbench/shelves",
+            "/api/v1/workbench/immune",
+            "/api/v1/workbench/inquiries",
+            "/api/v1/workbench/skills",
+            "/api/v1/workbench/skill-runs",
+            "/api/v1/workbench/timeline",
+            "/api/v1/workbench/blast-radius",
+        ] {
+            assert_eq!(
+                required_capability(&Method::GET, path),
+                Some(Read),
+                "GET {path} must require Read"
+            );
+        }
+        let posts = [
+            ("/api/v1/workbench/inquiries", WriteProposal),
+            ("/api/v1/skills/register", Admin),
+            ("/api/v1/skills/replay", WriteProposal),
+            ("/api/v1/skills/shadow", WriteProposal),
+            ("/api/v1/skills/promote", Admin),
+            ("/api/v1/skills/invoke", WriteProposal),
+            ("/api/v1/learning/run", Admin),
+        ];
+        for (path, expected) in posts {
+            assert_eq!(
+                required_capability(&Method::POST, path),
+                Some(expected),
+                "POST {path} capability mismatch"
+            );
+        }
+        // 权限断言：只读与匿名 loopback 主体不能触发求知写入、代码调用或 Admin 晋升/学习。
+        let readonly = Principal::local();
+        assert!(readonly.allows(Read));
+        for (path, required) in posts {
+            assert!(!readonly.allows(required), "local anon must lack {path}");
+        }
+    }
 }

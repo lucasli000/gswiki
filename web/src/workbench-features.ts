@@ -31,7 +31,7 @@ interface WorkbenchFeatureState {
   query?: string;
 }
 
-type TabKey = 'search' | 'review' | 'governance' | 'jobs' | 'harness' | 'unknown';
+type TabKey = 'search' | 'review' | 'governance' | 'jobs' | 'harness' | 'brain' | 'unknown';
 
 const JOBS_POLL_INTERVAL_MS = 25_000;
 let cleanupMounted: (() => void) | null = null;
@@ -45,6 +45,7 @@ function normalizedTab(raw: string | undefined, labelText = ''): TabKey {
   if (['jobs', 'job', 'tasks', 'task'].includes(value)) return 'jobs';
   if (['harness', 'connect', 'captures', 'access'].includes(value)) return 'harness';
   if (value === 'search') return 'search';
+  if (value === 'brain' || labelText.includes('第三大脑')) return 'brain';
   if (labelText.includes('复习')) return 'review';
   if (labelText.includes('审核') || labelText.includes('提案')) return 'governance';
   if (labelText.includes('任务')) return 'jobs';
@@ -88,6 +89,9 @@ export async function refreshWorkbenchFeatures(tab?: string): Promise<void> {
         refreshJobsPanel(deps, { quiet: true }),
         refreshHarnessPanel(deps),
       ]);
+      return;
+    case 'brain':
+      // 「第三大脑」子工作台由 brain-workbench.ts 按子 tab 自行加载，避免触发其他面板刷新。
       return;
     default:
       await Promise.allSettled([

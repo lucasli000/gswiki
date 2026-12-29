@@ -160,7 +160,39 @@ fn doc_for(path: &str) -> (&'static str, &'static str) {
         "/api/v1/fs/proposals/{proposal_id}/approve" => ("批准提案", "fs"),
         "/api/v1/fs/proposals/{proposal_id}/reject" => ("拒绝提案", "fs"),
         "/api/v1/mcp" => ("MCP JSON-RPC 入口", "mcp"),
+        "/api/v1/workbench/shelves" => ("第三大脑书架分组与互证统计", "workbench"),
+        "/api/v1/workbench/immune" => ("免疫账本统计与最近事件", "workbench"),
+        "/api/v1/workbench/inquiries" => ("求知盲区队列（查询/手动提交）", "workbench"),
+        "/api/v1/workbench/skills" => ("技能锻造程序列表", "workbench"),
+        "/api/v1/workbench/skill-runs" => ("技能沙箱/影子/调用运行记录", "workbench"),
+        "/api/v1/skills/register" => ("登记草稿程序技能（Admin）", "skills"),
+        "/api/v1/skills/replay" => ("运行技能沙箱回放测试", "skills"),
+        "/api/v1/skills/shadow" => ("运行技能影子对比", "skills"),
+        "/api/v1/skills/promote" => ("审批晋升编译技能（Admin）", "skills"),
+        "/api/v1/skills/invoke" => ("受控调用编译技能", "skills"),
+        "/api/v1/learning/run" => ("运行互证学习与求知周期（Admin）", "workbench"),
+        "/api/v1/workbench/timeline" => ("知识修订时间线与认知依赖", "workbench"),
+        "/api/v1/workbench/blast-radius" => ("依赖定位器影响面查询", "workbench"),
         _ => ("未归类端点", "misc"),
+    }
+}
+
+/// GET 查询参数说明（静态路径上的 query 参数不写进路径段）。
+fn query_params_for(path: &str) -> Vec<Value> {
+    match path {
+        "/api/v1/workbench/inquiries" => vec![serde_json::json!({
+            "name": "status", "in": "query", "required": false,
+            "schema": {"type": "string", "enum": ["open", "researching", "resolved", "unresolved_no_source"]}
+        })],
+        "/api/v1/workbench/timeline" => vec![serde_json::json!({
+            "name": "knowledge_id", "in": "query", "required": true,
+            "schema": {"type": "string"}
+        })],
+        "/api/v1/workbench/blast-radius" => vec![serde_json::json!({
+            "name": "locator", "in": "query", "required": true,
+            "schema": {"type": "string"}
+        })],
+        _ => Vec::new(),
     }
 }
 
@@ -313,6 +345,64 @@ fn request_schema(path: &str) -> Value {
                 "extra_rules": {"type": "array", "items": {"type": "object"}}
             }
         }),
+        "/api/v1/workbench/inquiries" => serde_json::json!({
+            "type": "object", "required": ["query"],
+            "properties": {"query": {"type": "string", "minLength": 2, "maxLength": 500}}
+        }),
+        "/api/v1/skills/register" => serde_json::json!({
+            "type": "object", "required": ["title", "code_python"],
+            "properties": {
+                "title": {"type": "string"},
+                "trigger_signals": {"type": "array", "items": {"type": "string"}},
+                "code_python": {"type": "string"},
+                "param_schema": {"type": "object"},
+                "cases": {
+                    "type": "array",
+                    "items": {
+                        "type": "object", "required": ["kind", "input"],
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["train", "holdout", "edge"]},
+                            "input": {},
+                            "expected": {}
+                        }
+                    }
+                }
+            }
+        }),
+        "/api/v1/skills/replay" => serde_json::json!({
+            "type": "object", "required": ["procedure_id"],
+            "properties": {"procedure_id": {"type": "string"}}
+        }),
+        "/api/v1/skills/shadow" => serde_json::json!({
+            "type": "object", "required": ["procedure_id", "params", "expected_output"],
+            "properties": {
+                "procedure_id": {"type": "string"},
+                "params": {"type": "object"},
+                "expected_output": {}
+            }
+        }),
+        "/api/v1/skills/promote" => serde_json::json!({
+            "type": "object", "required": ["procedure_id", "approved_by"],
+            "properties": {
+                "procedure_id": {"type": "string"},
+                "approved_by": {"type": "string"}
+            }
+        }),
+        "/api/v1/skills/invoke" => serde_json::json!({
+            "type": "object", "required": ["procedure_id", "params"],
+            "properties": {
+                "procedure_id": {"type": "string"},
+                "params": {"type": "object"}
+            }
+        }),
+        "/api/v1/learning/run" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "max_pairs": {"type": "integer", "minimum": 1},
+                "max_llm_calls": {"type": "integer", "minimum": 0},
+                "run_curiosity": {"type": "boolean", "default": true}
+            }
+        }),
         _ => serde_json::json!({"type": "object"}),
     }
 }
@@ -322,7 +412,8 @@ pub(crate) fn spec() -> Value {
     let mut paths = serde_json::Map::new();
     for (path, methods) in source_routes() {
         let (summary, tag) = doc_for(&path);
-        let params = path_params(&path);
+        let mut params = path_params(&path);
+        params.extend(query_params_for(&path));
         let mut item = serde_json::Map::new();
         for method in methods {
             let mut operation = serde_json::json!({
@@ -390,7 +481,7 @@ mod tests {
     #[test]
     fn spec_matches_router_source() {
         let routes = super::source_routes();
-        assert_eq!(routes.len(), 103, "route count drifted");
+        assert_eq!(routes.len(), 116, "route count drifted");
         let spec = super::spec();
         let paths = spec["paths"].as_object().unwrap();
         assert_eq!(paths.len(), routes.len());
@@ -409,6 +500,52 @@ mod tests {
                     methods.contains(declared),
                     "{path} has extra method {declared} in spec"
                 );
+            }
+        }
+    }
+
+    /// M5 工作台新增 13 条路径必须全部进入 spec，方法集合与真实 Router 声明严格一致。
+    #[test]
+    fn workbench_paths_are_present_with_exact_methods_and_schemas() {
+        let spec = super::spec();
+        let paths = spec["paths"].as_object().unwrap();
+        let expected = [
+            ("/api/v1/workbench/shelves", &["get"][..]),
+            ("/api/v1/workbench/immune", &["get"][..]),
+            ("/api/v1/workbench/inquiries", &["get", "post"][..]),
+            ("/api/v1/workbench/skills", &["get"][..]),
+            ("/api/v1/workbench/skill-runs", &["get"][..]),
+            ("/api/v1/skills/register", &["post"][..]),
+            ("/api/v1/skills/replay", &["post"][..]),
+            ("/api/v1/skills/shadow", &["post"][..]),
+            ("/api/v1/skills/promote", &["post"][..]),
+            ("/api/v1/skills/invoke", &["post"][..]),
+            ("/api/v1/learning/run", &["post"][..]),
+            ("/api/v1/workbench/timeline", &["get"][..]),
+            ("/api/v1/workbench/blast-radius", &["get"][..]),
+        ];
+        for (path, methods) in expected {
+            let item = paths
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} missing from openapi paths"));
+            let mut actual: Vec<&str> = item
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            let mut wanted = methods.to_vec();
+            wanted.sort_unstable();
+            assert_eq!(actual, wanted, "method set mismatch for {path}");
+            for method in methods {
+                let summary = item[*method]["summary"].as_str().unwrap_or("");
+                assert_ne!(summary, "未归类端点");
+            }
+            if methods.contains(&"post") {
+                let props = &item["post"]["requestBody"]["content"]["application/json"]["schema"]
+                    ["properties"];
+                assert!(props.is_object(), "{path} lacks explicit request schema");
             }
         }
     }

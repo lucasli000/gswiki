@@ -758,7 +758,7 @@ fn v32_upgrade_backfills_events_without_inventing_scoped_sm2() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("schema version");
-    assert_eq!(version, 37);
+    assert_eq!(version, 38);
 
     let (revision, occurred, recorded, scope_type, scope_id): (
         Option<String>,

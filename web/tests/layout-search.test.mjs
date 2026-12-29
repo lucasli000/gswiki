@@ -17,7 +17,7 @@ const REQUIRED_IDS = [
   'search-form', 'search-input', 'search-submit', 'import-open-button',
   'health-dot', 'health-text', 'scope-select',
   'workbench-left', 'results', 'load-more', 'search-retry-button',
-  'left-tab-search', 'left-tab-review', 'left-tab-governance', 'left-tab-jobs', 'left-tab-harness',
+  'left-tab-search', 'left-tab-review', 'left-tab-governance', 'left-tab-jobs', 'left-tab-harness', 'left-tab-brain',
   'review-scope-note', 'review-list', 'review-empty', 'refresh-due-button',
   'workbench-proposal-list',
   'jobs-list', 'jobs-status-note', 'refresh-jobs-button',
@@ -31,7 +31,7 @@ const REQUIRED_IDS = [
   'detail-read-source', 'detail-state', 'detail-validity', 'detail-recall-status',
 ];
 
-const WORKBENCH_TABS = ['search', 'review', 'governance', 'jobs', 'harness'];
+const WORKBENCH_TABS = ['search', 'review', 'governance', 'jobs', 'harness', 'brain'];
 
 function camelCase(name) {
   return name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -386,14 +386,14 @@ test('left tab switch only changes leftTab, hidden panels and aria-selected, pre
   const beforeSelected = state.selectedId;
 
   const doc = document;
-  for (const tab of ['review', 'governance', 'jobs', 'harness', 'search']) {
+  for (const tab of ['review', 'governance', 'jobs', 'harness', 'search', 'brain']) {
     workbenchLayout.switchLeftTab(state, tab, doc);
     assert.equal(state.leftTab, tab);
     for (const name of WORKBENCH_TABS) {
       assert.equal(doc.getElementById(`left-tab-${name}`).classList.contains('hidden'), name !== tab, `panel ${name}`);
     }
     const buttons = doc.querySelectorAll('[data-workbench-tab]');
-    assert.equal(buttons.length, 5, '应有 5 个左栏 tab 按钮');
+    assert.equal(buttons.length, 6, '应有 6 个左栏 tab 按钮');
     for (const btn of buttons) {
       assert.equal(btn.getAttribute('aria-selected'), String(btn.getAttribute('data-workbench-tab') === tab));
     }

@@ -5,7 +5,7 @@
  * 由 node --test web/tests/layout-search.test.mjs 在最小 DOM stub 下验证。
  */
 
-export const WORKBENCH_TABS = ['search', 'review', 'governance', 'jobs', 'harness'] as const;
+export const WORKBENCH_TABS = ['search', 'review', 'governance', 'jobs', 'harness', 'brain'] as const;
 export type WorkbenchTab = (typeof WORKBENCH_TABS)[number];
 
 export interface MemoryScopeValue {
@@ -26,7 +26,7 @@ export function memoryScopeForValue(value: string): MemoryScopeValue | null {
   }
 }
 
-/** 只切 leftTab、5 个面板 hidden 和 tab 按钮 aria-selected/active；不动查询、选中或草稿。 */
+/** 只切 leftTab、6 个面板 hidden 和 tab 按钮 aria-selected/active；不动查询、选中或草稿。 */
 export function switchLeftTab(
   target: { leftTab: WorkbenchTab },
   tab: WorkbenchTab,

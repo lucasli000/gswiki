@@ -59,6 +59,7 @@ mod relations;
 mod session;
 mod skills;
 mod system;
+mod workbench_api;
 mod workshop;
 
 use self::agent::*;
@@ -953,6 +954,35 @@ impl HttpService {
             )
             .route("/api/v1/recall", post(recall_post))
             .route("/api/v1/mcp", post(mcp_jsonrpc))
+            .route(
+                "/api/v1/workbench/inquiries",
+                get(workbench_api::workbench_inquiries_get)
+                    .post(workbench_api::workbench_inquiries_post),
+            )
+            .route(
+                "/api/v1/workbench/shelves",
+                get(workbench_api::workbench_shelves_get),
+            )
+            .route(
+                "/api/v1/workbench/immune",
+                get(workbench_api::workbench_immune_get),
+            )
+            .route(
+                "/api/v1/workbench/skills",
+                get(workbench_api::workbench_skills_get),
+            )
+            .route(
+                "/api/v1/workbench/skill-runs",
+                get(workbench_api::workbench_skill_runs_get),
+            )
+            .route(
+                "/api/v1/workbench/timeline",
+                get(workbench_api::workbench_timeline_get),
+            )
+            .route(
+                "/api/v1/workbench/blast-radius",
+                get(workbench_api::workbench_blast_radius_get),
+            )
             .with_state(self.clone())
             // Short budget first so the long router's own budget is not overridden.
             .layer(TimeoutLayer::with_status_code(
@@ -979,6 +1009,30 @@ impl HttpService {
             .route("/api/v1/agent/organize", post(agent_organize))
             .route("/api/v1/eval/seed", post(eval_seed))
             .route("/api/v1/eval/run", post(eval_run))
+            .route(
+                "/api/v1/skills/register",
+                post(workbench_api::workbench_skills_register_post),
+            )
+            .route(
+                "/api/v1/skills/replay",
+                post(workbench_api::workbench_skills_replay_post),
+            )
+            .route(
+                "/api/v1/skills/shadow",
+                post(workbench_api::workbench_skills_shadow_post),
+            )
+            .route(
+                "/api/v1/skills/promote",
+                post(workbench_api::workbench_skills_promote_post),
+            )
+            .route(
+                "/api/v1/skills/invoke",
+                post(workbench_api::workbench_skills_invoke_post),
+            )
+            .route(
+                "/api/v1/learning/run",
+                post(workbench_api::workbench_learning_run_post),
+            )
             .with_state(self.clone())
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
