@@ -1047,8 +1047,19 @@ mod tests {
         .unwrap()
     }
 
+    fn require_seatbelt() -> bool {
+        if !(cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").is_file()) {
+            eprintln!("skip skill_forge sandbox test: Seatbelt unavailable on this platform");
+            return false;
+        }
+        true
+    }
+
     #[test]
     fn gate_uses_holdout_and_edge_only_and_requires_holdout() {
+        if !require_seatbelt() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let code = "def solve(params):\n    return {\"out\": params[\"x\"] * 2}\n";
@@ -1142,6 +1153,9 @@ mod tests {
 
     #[test]
     fn promote_requires_replay_approver_and_shadow_ratio() {
+        if !require_seatbelt() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let code = "def solve(params):\n    return {\"out\": params[\"x\"] + 1}\n";
@@ -1214,6 +1228,9 @@ mod tests {
 
     #[test]
     fn full_lifecycle_invoke_roundtrip_and_param_schema_guard() {
+        if !require_seatbelt() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let code = "import math\nSCALE = 3\ndef area(r):\n    return math.pi * r * r\ndef solve(params):\n    return {\"area\": area(params[\"r\"]), \"scaled\": params[\"r\"] * SCALE}\n";
@@ -1336,6 +1353,9 @@ mod tests {
 
     #[test]
     fn canonical_new_revision_invalidates_previous_compiled() {
+        if !require_seatbelt() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let code_v1 = "def solve(params):\n    return {\"version\": 1, \"x\": params[\"x\"]}\n";
@@ -1412,6 +1432,9 @@ mod tests {
 
     #[test]
     fn runtime_failure_degrades_and_never_auto_retries() {
+        if !require_seatbelt() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let code = "def solve(params):\n    return {\"inv\": 10 / params[\"x\"]}\n";

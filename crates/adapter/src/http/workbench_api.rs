@@ -1327,8 +1327,7 @@ mod tests {
         assert_eq!(bad_kind.status(), reqwest::StatusCode::BAD_REQUEST);
     }
 
-    /// 依赖 M4 skill_forge 真实沙箱实现；若合并前引擎仍是桩体（unimplemented!），
-    /// 该测试会因 HTTP 500 失败，由 lead 在合并 M4 后全量重跑。
+    /// [修改内容→影响范围→验证方式] 有 Seatbelt（macOS）验证真实沙箱全流程；无 Seatbelt（如 Linux CI）验证失败关闭不执行代码。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn skills_forge_http_full_flow_register_replay_shadow_promote_invoke() {
         let server = start_workbench_server().await;
@@ -1383,16 +1382,79 @@ mod tests {
             "{early_promote:?}"
         );
 
-        let replay: Value = client
+        // promote 非 Admin 403（WriteProposal 不够），与沙箱是否可用无关。
+        let promote_403 = client
+            .post(format!("{}/api/v1/skills/promote", server.base))
+            .bearer_auth(&server.write_token)
+            .json(&json!({"procedure_id": procedure_id, "approved_by": "admin"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(promote_403.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let seatbelt_available =
+            cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").is_file();
+
+        let replay_resp = client
             .post(format!("{}/api/v1/skills/replay", server.base))
             .bearer_auth(&server.write_token)
             .json(&json!({"procedure_id": procedure_id}))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        assert_eq!(replay_resp.status(), reqwest::StatusCode::OK);
+        let replay: Value = replay_resp.json().await.unwrap();
+
+        if !seatbelt_available {
+            // Fail closed: without OS sandbox the untrusted code must never be executed or promoted.
+            assert_eq!(replay["state"], "draft", "{replay}");
+            assert_eq!(replay["passed_cases"], 0, "{replay}");
+
+            let promote_unsafe = client
+                .post(format!("{}/api/v1/skills/promote", server.base))
+                .bearer_auth(&server.owner_token)
+                .json(&json!({"procedure_id": procedure_id, "approved_by": "admin"}))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                !promote_unsafe.status().is_success(),
+                "promote without sandbox must fail closed: {promote_unsafe:?}"
+            );
+
+            let invoke_unsafe: Value = client
+                .post(format!("{}/api/v1/skills/invoke", server.base))
+                .bearer_auth(&server.write_token)
+                .json(&json!({"procedure_id": procedure_id, "params": {"a": 3, "b": 4}}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(invoke_unsafe["ok"], false, "{invoke_unsafe}");
+            assert_eq!(
+                invoke_unsafe["fallback_to_slow_path"], true,
+                "{invoke_unsafe}"
+            );
+
+            let listed: Value = client
+                .get(format!("{}/api/v1/workbench/skills", server.base))
+                .bearer_auth(&server.read_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["procedure_id"] != json!(procedure_id) || p["state"] != "compiled"));
+            return;
+        }
+
         assert_eq!(replay["state"], "sandbox_passed", "{replay}");
         assert_eq!(replay["passed_cases"], replay["total_cases"]);
         assert!(replay["total_cases"].as_u64().unwrap() >= 1);
@@ -1412,16 +1474,6 @@ mod tests {
         let shadow: Value = shadow_resp.json().await.unwrap();
         assert_eq!(shadow["matched"], true, "{shadow}");
         assert_eq!(shadow["shadow_total"], 1);
-
-        // promote 非 Admin 403（WriteProposal 不够）。
-        let promote_403 = client
-            .post(format!("{}/api/v1/skills/promote", server.base))
-            .bearer_auth(&server.write_token)
-            .json(&json!({"procedure_id": procedure_id, "approved_by": "admin"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(promote_403.status(), reqwest::StatusCode::FORBIDDEN);
 
         let promote: Value = client
             .post(format!("{}/api/v1/skills/promote", server.base))
@@ -1477,7 +1529,7 @@ mod tests {
         assert!(runs["items"].as_array().unwrap().len() >= 2);
     }
 
-    /// 依赖 M5ab learning::run_reconcile_cycle 真实实现；合并 M5ab 后由 lead 全量重跑。
+    /// [修改内容→影响范围→验证方式] 验证 learning/run 的 Admin 门控与 reconcile/curiosity 返回结构。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn learning_run_admin_returns_reconcile_and_curiosity_structure() {
         let server = start_workbench_server().await;

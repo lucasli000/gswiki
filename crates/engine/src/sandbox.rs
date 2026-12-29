@@ -698,29 +698,82 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn assert_no_zombie_children() {
-        let my_pid = std::process::id().to_string();
+    fn zombie_pids_now(my_pid: &str) -> std::collections::BTreeSet<u32> {
         let out = Command::new("/bin/ps")
-            .arg("-ax")
-            .arg("-o")
-            .arg("ppid=,stat=")
+            .args(["-ax", "-o", "pid=,ppid=,stat="])
             .env_clear()
             .output()
             .expect("ps must run");
         let text = String::from_utf8_lossy(&out.stdout);
+        let mut set = std::collections::BTreeSet::new();
         for line in text.lines() {
             let mut parts = line.split_whitespace();
+            let pid_s = parts.next().unwrap_or("");
             let ppid = parts.next().unwrap_or("");
             let stat = parts.next().unwrap_or("");
-            assert!(
-                !(ppid == my_pid && stat.starts_with('Z')),
-                "found unreaped zombie child: {line}"
+            if ppid == my_pid && stat.starts_with('Z') {
+                if let Ok(pid) = pid_s.parse::<u32>() {
+                    set.insert(pid);
+                }
+            }
+        }
+        set
+    }
+
+    /// 并行测试下邻居线程的子进程退出到被 wait 回收之间会短暂呈 Z 状态；
+    /// 只有跨多次采样（间隔 250ms）仍持续存在的僵尸 PID 才是真实未回收泄漏。
+    fn assert_no_zombie_children() {
+        let my_pid = std::process::id().to_string();
+        let mut persistent = zombie_pids_now(&my_pid);
+        for _ in 0..3 {
+            if persistent.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let now = zombie_pids_now(&my_pid);
+            persistent.retain(|pid| now.contains(pid));
+        }
+        assert!(
+            persistent.is_empty(),
+            "found persistent unreaped zombie child PIDs: {persistent:?}"
+        );
+    }
+
+    fn seatbelt_supported() -> bool {
+        cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").is_file()
+    }
+
+    /// Returns false (and skips Seatbelt execution tests) on platforms without sandbox-exec.
+    fn require_seatbelt() -> bool {
+        if !seatbelt_supported() {
+            eprintln!(
+                "skip Seatbelt execution test: /usr/bin/sandbox-exec unavailable on this platform"
             );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn sandbox_fails_closed_without_seatbelt_or_runs_when_available() {
+        let src = "def solve(params):\n    return {\"v\": 1}\n";
+        let res = run_python_sandbox(src, &serde_json::json!({}), &SandboxLimits::default());
+        if !seatbelt_supported() {
+            assert!(
+                !res.ok,
+                "sandbox must fail closed without Seatbelt: {res:?}"
+            );
+            assert!(!res.output.is_null() || res.error.is_some());
+        } else {
+            assert!(res.ok, "sandbox must succeed on macOS Seatbelt: {res:?}");
         }
     }
 
     #[test]
     fn sandbox_normal_addition_passes() {
+        if !require_seatbelt() {
+            return;
+        }
         let source = "def solve(params):\n    return {\"sum\": params[\"a\"] + params[\"b\"]}\n";
         let res = run_python_sandbox(source, &json!({"a": 7, "b": 5}), &SandboxLimits::default());
         assert!(res.ok, "expected ok, got {res:?}");
@@ -768,6 +821,9 @@ mod tests {
 
     #[test]
     fn seatbelt_blocks_writes_reads_outside_scratch_and_network() {
+        if !require_seatbelt() {
+            return;
+        }
         let runtime = python_runtime().expect("python runtime resolves");
         let dir = tempfile::tempdir().unwrap();
         let scratch = fs::canonicalize(dir.path()).unwrap();
@@ -869,6 +925,9 @@ mod tests {
 
     #[test]
     fn infinite_loop_times_out_and_reaps_process_group() {
+        if !require_seatbelt() {
+            return;
+        }
         let source = "def solve(params):\n    while True:\n        pass\n";
         assert!(
             audit_python_source(source).is_ok(),
@@ -895,6 +954,9 @@ mod tests {
 
     #[test]
     fn memory_bomb_fails_fast() {
+        if !require_seatbelt() {
+            return;
+        }
         let source =
             "def solve(params):\n    x = []\n    while True:\n        x.append([0] * 200000)\n";
         let limits = SandboxLimits {
@@ -914,6 +976,9 @@ mod tests {
 
     #[test]
     fn malicious_params_are_echoed_verbatim_and_not_executed() {
+        if !require_seatbelt() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("injected_marker_file");
         let marker_path = marker.to_string_lossy().to_string();
@@ -930,6 +995,9 @@ mod tests {
 
     #[test]
     fn sandbox_runtime_exception_and_oversized_output_fail_cleanly() {
+        if !require_seatbelt() {
+            return;
+        }
         let div_zero = "def solve(params):\n    return 1 / params[\"x\"]\n";
         let r1 = run_python_sandbox(div_zero, &json!({"x": 0}), &SandboxLimits::default());
         assert!(!r1.ok);
