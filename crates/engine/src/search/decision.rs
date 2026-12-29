@@ -469,11 +469,8 @@ pub(super) fn paginate(
         let item = KnowledgeItem {
             knowledge_id: candidate.knowledge_id.clone(),
             revision_id: candidate.revision_id.clone(),
-            kind: match document.kind.as_str() {
-                "concept" => gswiki_domain::KnowledgeKind::Concept,
-                "topic" => gswiki_domain::KnowledgeKind::Topic,
-                _ => gswiki_domain::KnowledgeKind::Assertion,
-            },
+            kind: gswiki_domain::KnowledgeKind::from_db_str(&document.kind)
+                .unwrap_or(gswiki_domain::KnowledgeKind::Assertion),
             title: document.title.clone(),
             summary: clip(&document.summary, 512),
             grounding: integrity

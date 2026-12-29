@@ -301,7 +301,7 @@ fn dormant_noop_and_replay_keep_epoch_generation_and_updated_at() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(schema_version, 36);
+    assert_eq!(schema_version, 37);
 }
 
 #[test]

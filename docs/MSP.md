@@ -16,8 +16,9 @@ LangGraph、自研框架）实现一个 thin connector 就能接入，共用同�
 | 记失败 | 任务出错后 | `request-error`、`debug-end` |
 | 记反馈 | 用户表态后 | 点赞点踩、评论 |
 
-不同 Harness 只有**触发时机**不同，语义完全一样。协议定义七个事件，
-不定义传输、不定义框架、不定义目录结构；旧客户端继续发送原有六个事件即可。
+不同 Harness 只有**触发时机**不同，语义完全一样。协议当前定义十一个事件
+（向后兼容原有七个记忆事件），不定义传输、不定义框架、不定义目录结构；
+`protocol` 保持 `"msp/1"`，旧客户端继续发送原有事件即可。
 
 ## 信封
 
@@ -54,15 +55,28 @@ LangGraph、自研框架）实现一个 thin connector 就能接入，共用同�
 | `signal.feedback` | 写 | `content`（必填）、`rating`、`feedback_type`（仅记意见信箱，不改变排序） | `feedback_id` |
 | `memory.access` | 写 | `action`（`exposed`/`opened`/`applied`）、`operation_id`、`decision_id`、`knowledge_ids`；可选 `rank_state_epoch`（非负整数）、`memory_scope`、`event_id`、`occurred_at`（后两者 `opened`/`applied` 必填） | `inserted`、`duplicate`、`ignored_unrendered` |
 | `lifecycle.end` | 写 | 空 | `flushed`、`promoted[]` |
+| `context.pull` | 读 | 同 `context.request`（`prompt` 必填及可选预算/过滤字段） | 同 `context.request`（`result.event` 为 `"context.pull"`） |
+| `guard.check` | 读 | `tool_name`（必填）、`args`（默认 `{}`）、`session_id`（缺省回落信封 `session_id`）、`param_sources`、`scope` | `GuardDecision`：`action`（`allow`/`warn`/`ask`/`deny`）、`reason`、`matched_rule_ids`、`downgraded_untrusted_rules`、`fallback_hint`、`latency_us`（顶层平铺并原样置于 `data`） |
+| `trajectory.report` | 写 | `{"events": [...]}`（每批 ≤500 条）或直接单个事件对象；每条含 `event_id`、`tool_name`、`outcome`（`success`/`failure`/`corrected`），可选 `session_id`/`agent_id`/`scope_type`/`scope_id`/`safe_params`/`error_class`/`external_verified`/`duration_ms` | `accepted`（本次新插入数）、`duplicates`（`event_id` 幂等忽略数；同步写入 `inserted`/`duplicate`） |
+| `brain.changes` | 读 | 可选 `since_generation`（u64，默认 0）、`limit`（默认 100，夹 1..=500） | `current_generation`、`vector_generation`、`user_version`、`rules_hash`、`high_trust_rule_ids`、`since_generation`、`limit`、`changed`（顶层平铺并原样置于 `data`） |
 
-`result` 统一带 `event` 与 `elapsed_ms`。
+`result` 统一带 `event` 与 `elapsed_ms`。新增扩展事件只往 `result` 增加字段（既有 7 类事件的 JSON 输出逐字节不变）。
+
+`brain.changes` 的 `rules_hash` 是对 `guard_rules` 全表按 `rule_id` 排序后各列拼接计算的 SHA-256 十六进制摘要；任何规则的增删或字段修改都会改变它。客户端本地缓存该哈希，比对不变即可跳过护栏规则刷新；`high_trust_rule_ids` 列出当前 `enabled=1` 且 `origin_trust` 具备硬策略授权能力（`human_asserted`/`system_verified`/`model_derived_reviewed`）的规则 ID。
 
 `memory_scope` 是可选的 `{ "scope_type": "global|harness|agent|session", "scope_id": "..." }`。缺省或 `null` 表示兼容检索（legacy unscoped），服务端不会从信封的 `harness/session_id` 自动推导 scope；`session` scope 必须与非空且相等的信封 `session_id` 一起使用。`memory.access` 只把最终写入上下文的 `rendered_ids` 记为曝光，同一 `operation_id` 重投幂等，只有同 operation 先曝光后才能提交 `opened`/`applied`。
 
 ### 权限规则
 
-`context.request` 是读，其余是写。路由层放行读权限，handler 层再按事件判定写权限：
-只有持有 `write-proposal` 以上能力的主体才能发送信号类事件。
+`context.request`、`context.pull`、`guard.check`、`brain.changes` 是读（`requires_write() == false`）；
+其余（含 `trajectory.report`、`memory.access`、`signal.*`、`lifecycle.end`）都是写。
+路由层 `/api/v1/msp` 放行读权限，handler 层再按 `requires_write()` 判定写权限：
+只有持有 `write-proposal` 以上能力的主体才能发送写事件。
+
+执行连接池分离：
+- `guard.check` 与 `brain.changes` 直接走只读连接池（`PRAGMA query_only=ON`），不拿全局 writer 锁、不重放 outbox、不写审计表；`guard.check` 的窗口计数完全在内存完成，零磁盘写。
+- `context.request` 与 `context.pull` 走 compute+persist 分离路径（reader 检索计算，writer 短锁持久化审计与 render manifest）。
+- `trajectory.report` 走 `service.write` 单事务批量 `INSERT OR IGNORE`（见下文脱敏兜底）。
 
 ### 凭据
 
@@ -150,6 +164,58 @@ DSH 记忆桥默认要求调用方提供私有的记忆白名单，公开源码�
 
 约束按 fail closed 执行：白名单加载不到就**不注入**，而不是退回全语料。
 需要放开时显式设 `inject.scope: "corpus"`。
+
+## Pre-Action Guard（M3 行动前确定性免疫）
+
+为保持 Agent 前缀 KV 缓存稳定，Guard **不新增任何 MCP `tools/list` 工具名**（工具表仍为 49 / agent-native 5）。
+只通过三个通道暴露：
+1. HTTP `POST /api/v1/guard/check`；
+2. MSP `guard.check`（进程内共享同一 `GuardEngine` 单例，窗口计数跨 MSP 请求连续累计）；
+3. Harness `tools/pre-execute` 钩子（如 `plugin/dsh-gswiki-memory` 桥插件）。
+
+### HTTP `POST /api/v1/guard/check`
+
+- 所需能力：`Capability::Search`（与 `/api/v1/search` 一致，`expensive=false`；非 `Admin`，未分类 mutation 默认 `Admin` 的红线规则不适用于它，已在 `capability::mutation_rule` 显式登记）。
+- 请求体（平铺 JSON）：
+  ```json
+  {
+    "tool_name": "sql_query",
+    "args": { "sql": "DELETE FROM users" },
+    "session_id": "s1",
+    "param_sources": { "target_id": "external_untrusted" },
+    "extra_rules": []
+  }
+  ```
+- 返回体：直接是 `GuardDecision` JSON（含 `action`、`reason`、`matched_rule_ids`、`downgraded_untrusted_rules`、`fallback_hint`、`latency_us`，其中 `latency_us` 为真实处理耗时微秒数）。
+- 热路径在 `service.read` 只读池执行：每次刷新一次 `guard_rules` 快照（单条简单 `SELECT`，10 条规则 <0.5ms）后在纯内存评估，不写审计表，实测 P99 远低于 5ms。
+
+### `extra_rules` 与防记忆投毒红线
+
+规则可来自三处：SQLite `guard_rules`（`enabled=1`，JSON 损坏行跳过并向 stderr 告警、绝不 panic）、数据根 `guard_rules.json` 本地静态配置文件（≤256KB，文件不存在返回空集，按 mtime+大小缓存）、调用方传入的 `extra_rules`（及引擎 `config_rules`/`set_extra_rules`），按 `rule_id` 去重。
+
+**来源信任硬规则**：`origin_trust` 为 `"external_untrusted"` 或任何未知/无法解析字符串时，`can_author_hard_policy` 为假，其 `enforcement` 即使是 `"deny"` 或 `"ask"` 也**一律强制降级为 `"warn"`**：规则正常记入 `matched_rule_ids`，同时记入 `downgraded_untrusted_rules` 并在 `reason` 注明降级原因。
+
+**HTTP `extra_rules` 防自封**：请求体里的临时 `extra_rules` 缺省 `origin_trust` 视为 `external_untrusted`；非 `Admin` 主体即使显式传 `origin_trust: "human_asserted"` 也会被强制改写为 `external_untrusted`，因此普通 `Search` 主体用 `extra_rules` 传 `deny` 最多只能产生 `warn`。只有 `Admin` 主体显式传入可信 `origin_trust` 的 `extra_rules` 才能产生 `deny`/`ask`；DB 内已由 owner 写入的 `origin_trust='human_asserted'` 规则不受此限，正常硬拦截。
+
+### 规则 DSL（纯 Rust std，零 regex）
+
+- `tool_pattern`：含 `*` 时按 glob（`*` 任意字符序列、`?` 单字符）匹配 `tool_name`；不含 `*` 时必须精确相等（不做前缀模糊匹配）。
+- `param_conditions`：条件对象数组，**全部 AND**；空数组表示工具名匹配即条件满足。
+  - `field`：`"$source:<key>"` 取 `param_sources[key]`（无则 None）；否则按 `.` 分段在 `args` 里逐层取值（`args.get(seg)`）。字符串/数值/布尔转字符串参与比较；`Null`/不存在视为 None。
+  - 算子：`eq`/`neq`（数值可归一则数值比较，否则字符串比较；None 恒 false）、`gt`/`gte`/`lt`/`lte`（两边转 f64，非数值 false）、`contains`/`not_contains`（区分大小写子串；None 时 `not_contains` 统一返回 false）、`icontains`/`not_icontains`（不区分大小写子串）、`any_icontains`（`values` 任一子串小写命中）、`any_glob`（`values` 任一 pattern 整串匹配，可选 `ignore_case` 默认 false）、`has_sql_keyword`（按非 ASCII 字母数字下划线切分 token 后大写精确匹配，`"somewhere"` 不含 `"where"`）、`has_arg_seq`（按空白切词并剥离成对引号与末尾 `;`，匹配连续子序列，`"rm -rf /"` 命中而 `"rm -rf /tmp/x"` 不命中；支持 `values` 数组或单 `value`）、`exists`/`missing`。
+- `window_limit`：可选窗口限额对象：
+  - 次数模式：`{"window_secs": 600, "scope": "session", "max_count": N}`；
+  - 累计模式：`{"window_secs": 600, "scope": "session", "field": "amount", "max_sum": 10000}`（`args[field]` 非数值不触发超限、按 0 计入并在注释说明；`window_secs <= 0` 忽略该限额）。
+  - `scope`：`"session"`（默认，按 `session_id` 隔离，缺失用 `"default"` 桶）或 `"global"`。
+  - 评估顺序：非窗口规则与窗口规则分别收集；窗口规则按「窗口内已记录且未过期条目 + 本次」判定是否超限，超限则以自身 `enforcement` 参与最终汇总；汇总优先级 `deny` > `ask` > `warn` > `allow`；**只有最终结果为 `allow` 或 `warn` 的请求才记入窗口历史**（`deny` 与 `ask` 不占额度，未批准请求不会永久毒化预算）。窗口历史只存内存（滑动清理过期条目并限制桶/条目上限），不写 SQLite。
+- `reason` 与 `fallback_hint`：所有 `deny`/`ask` 结果的 `reason` 与 `fallback_hint` 保证非空且含行动建议（规则自带 `fallback_hint` 为空时使用默认安全建议文本）。
+
+### `trajectory.report` 服务端脱敏兜底
+
+即使客户端漏脱敏，落库前引擎也会强制处理：
+- 递归扫描 `safe_params` 所有键名：小写包含 `token|secret|password|passwd|api_key|apikey|authorization|cookie|credential|private_key` 的值一律替换为 `"<redacted>"`。
+- 字符串值截断到 512 字符；整个 `safe_params_json` 序列化超过 8KB 时按字段大小移除最大字段直至 ≤8KB（极端结构替换为 `{"_size_capped":true}` 占位）。
+- `outcome` 仅允许 `success`/`failure`/`corrected`，`scope_type` 若非空必须是合法 `MemoryScopeType`；任一校验失败整批拒绝、零脏行入库。每批上限 500 条，单事务 `INSERT OR IGNORE` 按 `event_id` 幂等去重，返回 `{ "accepted", "duplicates" }`。
 
 ## 协议自描述
 

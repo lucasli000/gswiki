@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS knowledge_object (
     revision_no INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    CHECK (kind IN ('concept','topic','assertion')),
+    CHECK (kind IN ('concept','topic','assertion','procedure','policy','episode','failure_pattern','inquiry')),
     CHECK (state IN ('active','draining','merged','split','retracted','deprecated','navigation_hidden'))
 );
 CREATE TABLE IF NOT EXISTS knowledge_revision (
@@ -121,9 +121,14 @@ CREATE TABLE IF NOT EXISTS knowledge_revision (
     content_hash TEXT NOT NULL,
     recorded_from TEXT NOT NULL,
     recorded_to TEXT,
+    origin_trust TEXT NOT NULL DEFAULT 'model_derived_reviewed' CHECK (origin_trust IN ('human_asserted','system_verified','model_derived_reviewed','external_untrusted')),
     UNIQUE (knowledge_id, revision_no),
     FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
 );
+CREATE TRIGGER IF NOT EXISTS knowledge_revision_origin_trust_immutable
+BEFORE UPDATE OF origin_trust ON knowledge_revision
+WHEN NEW.origin_trust <> OLD.origin_trust
+BEGIN SELECT RAISE(ABORT, 'origin_trust is immutable'); END;
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_revision
 ON knowledge_revision(knowledge_id) WHERE recorded_to IS NULL;
 CREATE TRIGGER IF NOT EXISTS knowledge_revision_immutable_update
@@ -370,13 +375,14 @@ CREATE TABLE IF NOT EXISTS canonical_memory_event_log (
     capture_id TEXT,
     occurred_at TEXT,
     recorded_at TEXT NOT NULL,
-    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
     scope_id TEXT NOT NULL DEFAULT '',
     decision_id TEXT,
     payload_json TEXT NOT NULL DEFAULT '{}',
     request_hash TEXT NOT NULL,
     CHECK ((scope_type = 'global' AND scope_id = '')
-        OR (scope_type <> 'global' AND length(scope_id) > 0)),
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0)),
     CHECK (event_kind = 'observed' OR knowledge_id IS NOT NULL),
     CHECK (event_kind = 'observed' OR revision_id IS NOT NULL
         OR COALESCE(json_extract(payload_json,'$.legacy'),0) = 1)
@@ -392,7 +398,7 @@ ON canonical_memory_event_log(capture_id,event_kind) WHERE capture_id IS NOT NUL
 -- old table cannot tell which harness produced its aggregate counters.
 CREATE TABLE IF NOT EXISTS canonical_memory_review_state_v2 (
     knowledge_id TEXT NOT NULL,
-    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
     scope_id TEXT NOT NULL DEFAULT '',
     ease REAL NOT NULL DEFAULT 2.5,
     interval_days INTEGER NOT NULL DEFAULT 0,
@@ -412,7 +418,8 @@ CREATE TABLE IF NOT EXISTS canonical_memory_review_state_v2 (
     CHECK (last_quality IS NULL OR (last_quality >= 0 AND last_quality <= 5)),
     CHECK (importance >= 0 AND importance <= 1),
     CHECK ((scope_type = 'global' AND scope_id = '')
-        OR (scope_type <> 'global' AND length(scope_id) > 0)),
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0)),
     FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
 );
 CREATE INDEX IF NOT EXISTS memory_review_scoped_due
@@ -423,21 +430,22 @@ ON canonical_memory_review_state_v2(scope_type,scope_id,review_status,due_at);
 CREATE TABLE IF NOT EXISTS canonical_memory_review_watermark (
     projection TEXT NOT NULL CHECK (projection IN ('legacy','scoped')),
     knowledge_id TEXT NOT NULL,
-    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
     scope_id TEXT NOT NULL DEFAULT '',
     occurred_seconds INTEGER NOT NULL,
     occurred_nanos INTEGER NOT NULL,
     event_order INTEGER NOT NULL,
     PRIMARY KEY (projection,knowledge_id,scope_type,scope_id),
     CHECK ((scope_type = 'global' AND scope_id = '')
-        OR (scope_type <> 'global' AND length(scope_id) > 0))
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0))
 );
 
 -- Scoped access is independent of review state. Legacy record_access counters
 -- are never copied into this projection or treated as opened/applied evidence.
 CREATE TABLE IF NOT EXISTS canonical_memory_access_state (
     knowledge_id TEXT NOT NULL,
-    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session')),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
     scope_id TEXT NOT NULL DEFAULT '',
     recall_status TEXT NOT NULL DEFAULT 'active'
         CHECK (recall_status IN ('active','cooling','dormant','retired')),
@@ -452,7 +460,8 @@ CREATE TABLE IF NOT EXISTS canonical_memory_access_state (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (knowledge_id,scope_type,scope_id),
     CHECK ((scope_type = 'global' AND scope_id = '')
-        OR (scope_type <> 'global' AND length(scope_id) > 0)),
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0)),
     FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
 );
 CREATE TABLE IF NOT EXISTS canonical_workshop_proposal (
@@ -989,6 +998,51 @@ CREATE TABLE IF NOT EXISTS canonical_memory_render_item (
     revision_id TEXT NOT NULL,
     PRIMARY KEY(operation_id, knowledge_id)
 );
+
+CREATE TABLE IF NOT EXISTS guard_rules (
+    rule_id TEXT PRIMARY KEY,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('static_config','policy_object','failure_pattern')),
+    origin_trust TEXT NOT NULL CHECK (origin_trust IN ('human_asserted','system_verified','model_derived_reviewed','external_untrusted')),
+    tool_pattern TEXT NOT NULL,
+    enforcement TEXT NOT NULL CHECK (enforcement IN ('deny','ask','warn')),
+    param_conditions_json TEXT NOT NULL DEFAULT '[]',
+    window_limit_json TEXT,
+    fallback_hint TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS guard_rules_enabled_tool ON guard_rules(enabled, tool_pattern);
+
+CREATE TABLE IF NOT EXISTS cognitive_dependencies (
+    knowledge_id TEXT NOT NULL,
+    dependency_type TEXT NOT NULL CHECK (dependency_type IN ('file_sha256','tool_schema','api_version','config_key')),
+    locator TEXT NOT NULL,
+    expected_hash TEXT NOT NULL,
+    last_checked_hash TEXT,
+    is_stale INTEGER NOT NULL DEFAULT 0 CHECK (is_stale IN (0,1)),
+    last_checked_at TEXT,
+    PRIMARY KEY (knowledge_id, dependency_type, locator),
+    FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
+);
+CREATE INDEX IF NOT EXISTS cognitive_deps_stale ON cognitive_dependencies(is_stale);
+
+CREATE TABLE IF NOT EXISTS cognitive_trajectory_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT,
+    agent_id TEXT,
+    scope_type TEXT NOT NULL DEFAULT 'global',
+    scope_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    safe_params_json TEXT NOT NULL DEFAULT '{}',
+    outcome TEXT NOT NULL,
+    error_class TEXT,
+    external_verified INTEGER NOT NULL DEFAULT 0 CHECK (external_verified IN (0,1)),
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS traj_created_at ON cognitive_trajectory_events(created_at);
 "#;
 
 fn ensure_supported_schema_version(version: i64) -> Result<()> {
@@ -1004,7 +1058,7 @@ fn ensure_supported_schema_version(version: i64) -> Result<()> {
 /// Schema version written exactly once per upgrade. `PRAGMA user_version` used to live
 /// inside SCHEMA and was therefore executed on every open, which took a write lock for a
 /// read-only command and made the version a per-open side effect instead of a fact.
-const SCHEMA_VERSION: i64 = 36;
+const SCHEMA_VERSION: i64 = 37;
 
 /// Add access-tracking columns to databases created before the recall feedback
 /// loop existed. SQLite rejects `ADD COLUMN IF NOT EXISTS`, so probe first.
@@ -1116,6 +1170,328 @@ fn migrate_outbox_commit_seq(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS outbox_dead_seq
             ON outbox(commit_seq) WHERE dead_at IS NOT NULL;",
     )?;
+    Ok(())
+}
+
+/// SQLite cannot ALTER a CHECK constraint; rebuild a table following the official
+/// procedure (new table -> copy explicit columns -> count check -> drop -> rename ->
+/// restore explicit index/trigger DDL).
+///
+/// Precondition: called inside the `Store::open` migration transaction where
+/// `PRAGMA foreign_keys` was switched OFF before `BEGIN` (and `defer_foreign_keys` is ON),
+/// so dropping a parent table referenced by child FKs neither fails nor cascades deletes.
+fn rebuild_table_preserving(
+    db: &Connection,
+    table: &str,
+    new_table_ddl: &str,
+    columns: &[&str],
+) -> Result<()> {
+    let before: i64 = db.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+        row.get(0)
+    })?;
+
+    let saved_ddl: Vec<String> = {
+        let mut statement = db.prepare(
+            "SELECT sql FROM sqlite_master
+             WHERE tbl_name = ?1 AND type IN ('index','trigger') AND sql IS NOT NULL
+             ORDER BY CASE type WHEN 'index' THEN 0 ELSE 1 END, name",
+        )?;
+        let rows = statement.query_map([table], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    let new_table = format!("{table}_v37_new");
+    let col_list = columns
+        .iter()
+        .map(|column| format!("\"{column}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    db.execute_batch(&format!("DROP TABLE IF EXISTS \"{new_table}\";"))?;
+    db.execute_batch(new_table_ddl)?;
+    db.execute(
+        &format!("INSERT INTO \"{new_table}\" ({col_list}) SELECT {col_list} FROM \"{table}\""),
+        [],
+    )?;
+
+    let after: i64 = db.query_row(
+        &format!("SELECT COUNT(*) FROM \"{new_table}\""),
+        [],
+        |row| row.get(0),
+    )?;
+    if after != before {
+        return Err(EngineError::InvalidState(format!(
+            "table {table} rebuild row count mismatch: before={before}, after={after}"
+        )));
+    }
+
+    db.execute_batch(&format!("DROP TABLE \"{table}\";"))?;
+    db.execute_batch(&format!(
+        "ALTER TABLE \"{new_table}\" RENAME TO \"{table}\";"
+    ))?;
+    for ddl in saved_ddl {
+        db.execute_batch(&ddl)?;
+    }
+    Ok(())
+}
+
+fn migrate_origin_trust_column(db: &Connection) -> Result<()> {
+    let has_column: bool = db
+        .prepare(
+            "SELECT COUNT(*) FROM pragma_table_info('knowledge_revision') WHERE name='origin_trust'",
+        )?
+        .query_row([], |row| row.get::<_, i64>(0))
+        .map(|count| count > 0)?;
+    if !has_column {
+        db.execute_batch(
+            "ALTER TABLE knowledge_revision ADD COLUMN origin_trust TEXT NOT NULL DEFAULT 'model_derived_reviewed'
+             CHECK (origin_trust IN ('human_asserted','system_verified','model_derived_reviewed','external_untrusted'));",
+        )?;
+    }
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS knowledge_revision_origin_trust_immutable
+         BEFORE UPDATE OF origin_trust ON knowledge_revision
+         WHEN NEW.origin_trust <> OLD.origin_trust
+         BEGIN SELECT RAISE(ABORT, 'origin_trust is immutable'); END;",
+    )?;
+    Ok(())
+}
+
+/// v37: widen knowledge_object kind CHECK to 8 canonical kinds, allow `project` memory
+/// scope, and add immutable `knowledge_revision.origin_trust`. Runs after all legacy
+/// column-adding migrations so column lists below match both SCHEMA and upgraded tables.
+fn migrate_schema37(db: &Connection) -> Result<()> {
+    migrate_origin_trust_column(db)?;
+
+    rebuild_table_preserving(
+        db,
+        "knowledge_object",
+        r#"CREATE TABLE knowledge_object_v37_new (
+    knowledge_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    assertion_form TEXT,
+    state TEXT NOT NULL,
+    head_revision TEXT,
+    revision_no INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (kind IN ('concept','topic','assertion','procedure','policy','episode','failure_pattern','inquiry')),
+    CHECK (state IN ('active','draining','merged','split','retracted','deprecated','navigation_hidden'))
+);"#,
+        &[
+            "knowledge_id",
+            "kind",
+            "assertion_form",
+            "state",
+            "head_revision",
+            "revision_no",
+            "created_at",
+            "updated_at",
+        ],
+    )?;
+
+    rebuild_table_preserving(
+        db,
+        "canonical_memory_event_log",
+        r#"CREATE TABLE canonical_memory_event_log_v37_new (
+    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    event_kind TEXT NOT NULL CHECK (event_kind IN (
+        'observed','exposed','opened','applied','reviewed','consolidated',
+        'invalidated','retired','merged','restored'
+    )),
+    knowledge_id TEXT,
+    revision_id TEXT,
+    capture_id TEXT,
+    occurred_at TEXT,
+    recorded_at TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    decision_id TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    request_hash TEXT NOT NULL,
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0)),
+    CHECK (event_kind = 'observed' OR knowledge_id IS NOT NULL),
+    CHECK (event_kind = 'observed' OR revision_id IS NOT NULL
+        OR COALESCE(json_extract(payload_json,'$.legacy'),0) = 1)
+);"#,
+        &[
+            "event_seq",
+            "event_id",
+            "event_kind",
+            "knowledge_id",
+            "revision_id",
+            "capture_id",
+            "occurred_at",
+            "recorded_at",
+            "scope_type",
+            "scope_id",
+            "decision_id",
+            "payload_json",
+            "request_hash",
+        ],
+    )?;
+
+    rebuild_table_preserving(
+        db,
+        "canonical_memory_review_state_v2",
+        r#"CREATE TABLE canonical_memory_review_state_v2_v37_new (
+    knowledge_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    ease REAL NOT NULL DEFAULT 2.5,
+    interval_days INTEGER NOT NULL DEFAULT 0,
+    repetitions INTEGER NOT NULL DEFAULT 0,
+    due_at TEXT NOT NULL,
+    last_reviewed_at TEXT,
+    last_quality INTEGER,
+    importance REAL NOT NULL DEFAULT 0.5,
+    review_count INTEGER NOT NULL DEFAULT 0,
+    review_status TEXT NOT NULL DEFAULT 'scheduled'
+        CHECK (review_status IN ('scheduled','retired')),
+    last_event_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (knowledge_id,scope_type,scope_id),
+    CHECK (ease >= 1.3),
+    CHECK (last_quality IS NULL OR (last_quality >= 0 AND last_quality <= 5)),
+    CHECK (importance >= 0 AND importance <= 1),
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0)),
+    FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
+);"#,
+        &[
+            "knowledge_id",
+            "scope_type",
+            "scope_id",
+            "ease",
+            "interval_days",
+            "repetitions",
+            "due_at",
+            "last_reviewed_at",
+            "last_quality",
+            "importance",
+            "review_count",
+            "review_status",
+            "last_event_id",
+            "created_at",
+            "updated_at",
+        ],
+    )?;
+
+    rebuild_table_preserving(
+        db,
+        "canonical_memory_review_watermark",
+        r#"CREATE TABLE canonical_memory_review_watermark_v37_new (
+    projection TEXT NOT NULL CHECK (projection IN ('legacy','scoped')),
+    knowledge_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    occurred_seconds INTEGER NOT NULL,
+    occurred_nanos INTEGER NOT NULL,
+    event_order INTEGER NOT NULL,
+    PRIMARY KEY (projection,knowledge_id,scope_type,scope_id),
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0))
+);"#,
+        &[
+            "projection",
+            "knowledge_id",
+            "scope_type",
+            "scope_id",
+            "occurred_seconds",
+            "occurred_nanos",
+            "event_order",
+        ],
+    )?;
+
+    rebuild_table_preserving(
+        db,
+        "canonical_memory_access_state",
+        r#"CREATE TABLE canonical_memory_access_state_v37_new (
+    knowledge_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global','harness','agent','session','project')),
+    scope_id TEXT NOT NULL DEFAULT '',
+    recall_status TEXT NOT NULL DEFAULT 'active'
+        CHECK (recall_status IN ('active','cooling','dormant','retired')),
+    exposed_count INTEGER NOT NULL DEFAULT 0,
+    opened_count INTEGER NOT NULL DEFAULT 0,
+    applied_count INTEGER NOT NULL DEFAULT 0,
+    last_exposed_at TEXT,
+    last_opened_at TEXT,
+    last_applied_at TEXT,
+    last_event_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (knowledge_id,scope_type,scope_id),
+    CHECK ((scope_type = 'global' AND scope_id = '')
+        OR (scope_type = 'project' AND length(trim(scope_id)) > 0)
+        OR (scope_type IN ('harness','agent','session') AND length(scope_id) > 0)),
+    FOREIGN KEY (knowledge_id) REFERENCES knowledge_object(knowledge_id)
+);"#,
+        &[
+            "knowledge_id",
+            "scope_type",
+            "scope_id",
+            "recall_status",
+            "exposed_count",
+            "opened_count",
+            "applied_count",
+            "last_exposed_at",
+            "last_opened_at",
+            "last_applied_at",
+            "last_event_id",
+            "created_at",
+            "updated_at",
+        ],
+    )?;
+
+    Ok(())
+}
+
+type FkViolation = (String, Option<i64>, String, i64);
+type FkMultiset = std::collections::HashMap<FkViolation, usize>;
+
+fn foreign_key_violations(db: &Connection) -> Result<FkMultiset> {
+    let mut statement = db.prepare("PRAGMA foreign_key_check")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    let mut counts: FkMultiset = FkMultiset::new();
+    for row in rows {
+        *counts.entry(row?).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
+fn ensure_no_new_foreign_key_violations(db: &Connection, baseline: &FkMultiset) -> Result<()> {
+    let after = foreign_key_violations(db)?;
+    let pre_total: usize = baseline.values().sum();
+    let post_total: usize = after.values().sum();
+    let mut new_details: Vec<(FkViolation, usize)> = Vec::new();
+    for (key, post_count) in &after {
+        let pre_count = baseline.get(key).copied().unwrap_or(0);
+        if *post_count > pre_count {
+            new_details.push((key.clone(), post_count - pre_count));
+        }
+    }
+    new_details.sort_by(|a, b| a.0.cmp(&b.0));
+    let new_count: usize = new_details.iter().map(|(_, count)| *count).sum();
+    if post_total > pre_total || new_count > 0 {
+        return Err(EngineError::InvalidState(format!(
+            "schema migration foreign_key_check failed: pre_total={pre_total}, post_total={post_total}, new_violations={new_count}, new_details(table,rowid,parent,fkid)={new_details:?}"
+        )));
+    }
+    if post_total > 0 {
+        eprintln!(
+            "gswiki: warning: {post_total} pre-existing foreign key violation(s) remain unchanged after schema migration (metadata table,rowid,parent,fkid): {:?}",
+            after.keys().collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }
 
@@ -1509,17 +1885,10 @@ fn migrate_memory_review_watermark(db: &Connection) -> Result<()> {
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
     for (knowledge_id, scope_type, scope_id, occurred_at, event_order) in scoped {
-        let scope_type = match scope_type.as_str() {
-            "global" => crate::memory_event::MemoryScopeType::Global,
-            "harness" => crate::memory_event::MemoryScopeType::Harness,
-            "agent" => crate::memory_event::MemoryScopeType::Agent,
-            "session" => crate::memory_event::MemoryScopeType::Session,
-            other => {
-                return Err(EngineError::InvalidData(format!(
-                    "unknown review watermark scope {other}"
-                )))
-            }
-        };
+        let scope_type = crate::memory_event::MemoryScopeType::from_db_str(&scope_type)
+            .ok_or_else(|| {
+                EngineError::InvalidData(format!("unknown review watermark scope {scope_type}"))
+            })?;
         let scope = crate::memory_event::MemoryScope::new(scope_type, &scope_id)?;
         crate::memory_event::advance_review_watermark_on_connection(
             db,
@@ -1663,11 +2032,19 @@ impl Store {
         // work runs. A database already at SCHEMA_VERSION is opened without any DDL, so a
         // read-only command cannot take a write lock just by opening the store.
         if version < SCHEMA_VERSION {
+            // v37 rebuilds knowledge_object which 11 child tables reference. SQLite ignores
+            // PRAGMA foreign_keys inside a transaction, so switch it off before BEGIN IMMEDIATE.
             // SCHEMA is idempotent (CREATE IF NOT EXISTS) and no longer writes a version
             // itself. Keep DDL, data backfill, and the version marker in one transaction
             // so a failed upgrade leaves the old library both readable and version-stable.
+            // Baseline pre-existing violations (legacy imports ran with FK off) so we can
+            // reject any violation introduced by the rebuild while not blocking upgrades
+            // of a database that already carried unrelated historical orphans.
+            let pre_fk_violations = foreign_key_violations(&db)?;
+            db.execute_batch("PRAGMA foreign_keys = OFF;")?;
             db.execute_batch("BEGIN IMMEDIATE;")?;
             let migrated = (|| {
+                db.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
                 db.execute_batch(SCHEMA)?;
                 migrate_workshop_kind(&db)?;
                 migrate_memory_access(&db)?;
@@ -1691,13 +2068,23 @@ impl Store {
                 migrate_eval_run_manifest(&db)?;
                 migrate_job(&db)?;
                 migrate_outbox_commit_seq(&db)?;
+                migrate_schema37(&db)?;
                 db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 Ok::<(), crate::EngineError>(())
             })();
             match migrated {
-                Ok(()) => db.execute_batch("COMMIT;")?,
+                Ok(()) => {
+                    if let Err(error) = db.execute_batch("COMMIT;") {
+                        let _ = db.execute_batch("ROLLBACK;");
+                        let _ = db.execute_batch("PRAGMA foreign_keys = ON;");
+                        return Err(error.into());
+                    }
+                    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+                    ensure_no_new_foreign_key_violations(&db, &pre_fk_violations)?;
+                }
                 Err(error) => {
                     let _ = db.execute_batch("ROLLBACK;");
+                    let _ = db.execute_batch("PRAGMA foreign_keys = ON;");
                     return Err(error);
                 }
             }

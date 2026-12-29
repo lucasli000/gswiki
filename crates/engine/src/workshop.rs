@@ -679,6 +679,11 @@ fn canonical_summary(payload: &CanonicalPayload) -> &str {
                     .map(|relation| relation.predicate_id.as_str())
             })
             .unwrap_or(""),
+        CanonicalPayload::Procedure(payload) => payload.title.as_str(),
+        CanonicalPayload::Policy(payload) => payload.statement.as_str(),
+        CanonicalPayload::Episode(payload) => payload.task_signature.as_str(),
+        CanonicalPayload::FailurePattern(payload) => payload.bad_outcome.as_str(),
+        CanonicalPayload::Inquiry(payload) => payload.question.as_str(),
     }
 }
 

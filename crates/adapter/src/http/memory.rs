@@ -54,10 +54,31 @@ pub(super) async fn msp_event(
             "EPERM: this principal may read memory but not record it",
         ));
     }
-    // R68：inject 已拆 compute+persist（与 R49 search 同构），context.request
+    // 纯只读护栏/代际查询：`guard.check` 与 `brain.changes` 只 SELECT + 纯内存计算，
+    // 直接走 `service.read`（query_only=ON 读连接池），不重放 outbox、不写审计、不拿全局 writer 锁。
+    if matches!(
+        kind,
+        gswiki_engine::msp::EventKind::GuardCheck | gswiki_engine::msp::EventKind::BrainChanges
+    ) {
+        let result = service
+            .read(move |store| {
+                gswiki_engine::msp::handle_with_embedder(store, &envelope, None)
+                    .map_err(search_error)
+            })
+            .await?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "protocol": gswiki_engine::msp::PROTOCOL_VERSION,
+            "result": result,
+        })));
+    }
+    // R68：inject 已拆 compute+persist（与 R49 search 同构），context.request / context.pull
     // 的检索计算走 reader（多会话并发注入不再被 writer 串行阻塞），
     // 审计写回 writer 短锁。R50 的「嵌套审计写」问题由拆分根治。
-    let read_only = matches!(kind, gswiki_engine::msp::EventKind::ContextRequest);
+    let read_only = matches!(
+        kind,
+        gswiki_engine::msp::EventKind::ContextRequest | gswiki_engine::msp::EventKind::ContextPull
+    );
     let result = if read_only {
         // Prelude（writer 短锁）：先重放 outbox，新沉淀/新 publish 对检索可见——
         // 与 R49 search 三段式一致，漏了它 reader 会读到陈旧投影。

@@ -846,6 +846,98 @@ pub(super) fn document_from_payload(
                 ));
             }
         }
+        CanonicalPayload::Procedure(payload) => {
+            let mut lines = Vec::new();
+            if !payload.preconditions.is_empty() {
+                lines.push(format!("前置条件：{}", payload.preconditions.join("；")));
+            }
+            for (index, step) in payload.steps.iter().enumerate() {
+                let expected = step
+                    .expected_state
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| format!("（预期：{value}）"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "{}. {}：{}{}",
+                    index + 1,
+                    step.name,
+                    step.instruction,
+                    expected
+                ));
+            }
+            if lines.is_empty() {
+                lines.push(payload.title.clone());
+            }
+            let summary = lines.join("\n");
+            let steps_text = payload
+                .steps
+                .iter()
+                .map(|step| {
+                    format!(
+                        "{} {} {}",
+                        step.name,
+                        step.instruction,
+                        step.expected_state.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let search_text = format!(
+                "{} {} {} {} {} {}",
+                payload.title,
+                payload.trigger_signals.join(" "),
+                payload.preconditions.join(" "),
+                steps_text,
+                payload.divergence_rules.join(" "),
+                payload.verifier_ref.as_deref().unwrap_or("")
+            );
+            (payload.title, summary, search_text)
+        }
+        CanonicalPayload::Policy(payload) => {
+            let search_text = format!(
+                "{} {} {}",
+                payload.title, payload.condition, payload.statement
+            );
+            (payload.title, payload.statement, search_text)
+        }
+        CanonicalPayload::Episode(payload) => {
+            let outcome = match payload.outcome {
+                gswiki_domain::EpisodeOutcome::Success => "success",
+                gswiki_domain::EpisodeOutcome::Failure => "failure",
+                gswiki_domain::EpisodeOutcome::Corrected => "corrected",
+            };
+            let summary = if payload.key_actions_summary.is_empty() {
+                payload.task_signature.clone()
+            } else {
+                payload.key_actions_summary.join("\n")
+            };
+            let search_text = format!(
+                "{} {} {} {}",
+                payload.task_signature,
+                outcome,
+                payload.key_actions_summary.join(" "),
+                payload.root_cause_class.as_deref().unwrap_or("")
+            );
+            (payload.task_signature, summary, search_text)
+        }
+        CanonicalPayload::FailurePattern(payload) => {
+            let summary = format!("{}\n纠正：{}", payload.bad_outcome, payload.correction);
+            let search_text = format!(
+                "{} {} {} {} {} {}",
+                payload.title,
+                payload.match_signature,
+                payload.precondition,
+                payload.bad_outcome,
+                payload.correction,
+                payload.root_cause_class.as_deref().unwrap_or("")
+            );
+            (payload.title, summary, search_text)
+        }
+        CanonicalPayload::Inquiry(payload) => {
+            let search_text = format!("{} {}", payload.question, payload.trigger_signals.join(" "));
+            (payload.question.clone(), payload.question, search_text)
+        }
     };
     Ok(SearchDocument {
         knowledge_id,

@@ -476,6 +476,34 @@ impl<'a> McpService<'a> {
                 let title = summary.chars().take(80).collect::<String>();
                 (title, summary)
             }
+            CanonicalPayload::Procedure(p) => {
+                let summary = p
+                    .steps
+                    .iter()
+                    .map(|step| format!("{}: {}", step.name, step.instruction))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let summary = if summary.is_empty() {
+                    p.title.clone()
+                } else {
+                    summary
+                };
+                (p.title.clone(), summary)
+            }
+            CanonicalPayload::Policy(p) => (p.title.clone(), p.statement.clone()),
+            CanonicalPayload::Episode(p) => {
+                let summary = if p.key_actions_summary.is_empty() {
+                    p.task_signature.clone()
+                } else {
+                    p.key_actions_summary.join("；")
+                };
+                (p.task_signature.clone(), summary)
+            }
+            CanonicalPayload::FailurePattern(p) => (
+                p.title.clone(),
+                format!("{}\n纠正：{}", p.bad_outcome, p.correction),
+            ),
+            CanonicalPayload::Inquiry(p) => (p.question.clone(), p.question.clone()),
         })
     }
 

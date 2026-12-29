@@ -481,11 +481,5 @@ fn feedback_event_id(base_event_id: &str, knowledge_id: &str) -> String {
 }
 
 fn parse_scope_type(value: &str) -> Result<MemoryScopeType> {
-    match value {
-        "global" => Ok(MemoryScopeType::Global),
-        "harness" => Ok(MemoryScopeType::Harness),
-        "agent" => Ok(MemoryScopeType::Agent),
-        "session" => Ok(MemoryScopeType::Session),
-        _ => Err(crate::search::decision_attribution_error()),
-    }
+    MemoryScopeType::from_db_str(value).ok_or_else(crate::search::decision_attribution_error)
 }

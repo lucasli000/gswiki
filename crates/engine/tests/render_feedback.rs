@@ -218,7 +218,7 @@ fn schema_36_upgrade_preserves_existing_access_rows_and_epoch() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 36);
+    assert_eq!(version, 37);
     assert_eq!(manifest_count(&store), 0);
     assert!(exposed_count(&store, &store.connection().query_row(
         "SELECT knowledge_id FROM canonical_memory_event_log WHERE event_kind='exposed' LIMIT 1",
@@ -856,7 +856,7 @@ fn msp_memory_access_event_contract_and_handle() {
         Some(EventKind::MemoryAccess)
     );
     assert!(EventKind::MemoryAccess.requires_write());
-    assert_eq!(msp::ALL_EVENTS.len(), 7);
+    assert_eq!(msp::ALL_EVENTS.len(), 11);
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();

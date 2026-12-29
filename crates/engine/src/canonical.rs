@@ -2,7 +2,7 @@ use crate::{EngineError, Result, Store};
 use chrono::{DateTime, Utc};
 use gswiki_domain::{
     AssertionForm, CanonicalPayload, ChangeSetId, ContentHash, KnowledgeId, KnowledgeKind,
-    ObjectLifecycle, ParticipantTarget, RevisionEnvelope, RevisionId,
+    ObjectLifecycle, OriginTrust, ParticipantTarget, RevisionEnvelope, RevisionId,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,27 @@ impl<'a> CanonicalEngine<'a> {
         expected_revision: Option<RevisionId>,
         control: CommandControl,
     ) -> Result<CommandReceipt> {
+        self.publish_with_trust(
+            knowledge_id,
+            payload,
+            expected_revision,
+            control,
+            OriginTrust::ModelDerivedReviewed,
+        )
+    }
+
+    /// Publish a canonical revision with an explicit immutable `origin_trust` label.
+    ///
+    /// `publish` delegates here with `ModelDerivedReviewed`. On an update, closing the
+    /// previous revision only touches `recorded_to`, never its `origin_trust`.
+    pub fn publish_with_trust(
+        &mut self,
+        knowledge_id: KnowledgeId,
+        payload: CanonicalPayload,
+        expected_revision: Option<RevisionId>,
+        control: CommandControl,
+        origin_trust: OriginTrust,
+    ) -> Result<CommandReceipt> {
         payload.validate().map_err(EngineError::InvalidData)?;
         control.validate()?;
         let request = json!({
@@ -176,7 +197,13 @@ impl<'a> CanonicalEngine<'a> {
                         "new objects cannot require an existing revision".into(),
                     ));
                 }
-                insert_new_object(&transaction, &knowledge_id, &payload, now)?
+                insert_new_object_with_trust(
+                    &transaction,
+                    &knowledge_id,
+                    &payload,
+                    now,
+                    origin_trust,
+                )?
             }
             Some(current) => {
                 if current.state != ObjectLifecycle::Active {
@@ -217,6 +244,7 @@ impl<'a> CanonicalEngine<'a> {
                     &payload,
                     current.revision_no + 1,
                     now,
+                    origin_trust,
                 )?
             }
         };
@@ -551,6 +579,22 @@ pub(crate) fn insert_new_object(
     payload: &CanonicalPayload,
     now: DateTime<Utc>,
 ) -> Result<RevisionEnvelope> {
+    insert_new_object_with_trust(
+        transaction,
+        knowledge_id,
+        payload,
+        now,
+        OriginTrust::ModelDerivedReviewed,
+    )
+}
+
+fn insert_new_object_with_trust(
+    transaction: &Transaction<'_>,
+    knowledge_id: &KnowledgeId,
+    payload: &CanonicalPayload,
+    now: DateTime<Utc>,
+    origin_trust: OriginTrust,
+) -> Result<RevisionEnvelope> {
     transaction.execute(
         "INSERT INTO knowledge_object(
             knowledge_id,kind,assertion_form,state,head_revision,revision_no,created_at,updated_at
@@ -562,7 +606,24 @@ pub(crate) fn insert_new_object(
             now.to_rfc3339()
         ],
     )?;
-    insert_revision(transaction, knowledge_id, payload, 1, now)
+    insert_revision(transaction, knowledge_id, payload, 1, now, origin_trust)
+}
+
+/// Read the immutable `origin_trust` recorded for one revision.
+pub fn origin_trust_for_revision(conn: &Connection, revision_id: &str) -> Result<OriginTrust> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT origin_trust FROM knowledge_revision WHERE revision_id = ?1",
+            [revision_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let raw = raw.ok_or_else(|| EngineError::NotFound(format!("revision {revision_id}")))?;
+    OriginTrust::from_db_str(&raw).ok_or_else(|| {
+        EngineError::InvalidData(format!(
+            "unknown origin_trust value {raw} on revision {revision_id}"
+        ))
+    })
 }
 
 pub(crate) fn finalize(
@@ -650,21 +711,23 @@ fn insert_revision(
     payload: &CanonicalPayload,
     revision_no: u64,
     now: DateTime<Utc>,
+    origin_trust: OriginTrust,
 ) -> Result<RevisionEnvelope> {
     let payload_json = serde_json::to_string(payload)?;
     let content_hash = ContentHash::from_bytes(payload_json.as_bytes());
     let revision_id = RevisionId::new();
     transaction.execute(
         "INSERT INTO knowledge_revision(
-            revision_id,knowledge_id,revision_no,payload_json,content_hash,recorded_from,recorded_to
-         ) VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+            revision_id,knowledge_id,revision_no,payload_json,content_hash,recorded_from,recorded_to,origin_trust
+         ) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7)",
         params![
             revision_id.as_str(),
             knowledge_id.as_str(),
             revision_no as i64,
             payload_json,
             content_hash.as_str(),
-            now.to_rfc3339()
+            now.to_rfc3339(),
+            origin_trust.as_str()
         ],
     )?;
     Ok(RevisionEnvelope {
@@ -769,23 +832,12 @@ pub(crate) fn insert_participants(
 }
 
 pub(crate) fn kind_str(kind: KnowledgeKind) -> &'static str {
-    match kind {
-        KnowledgeKind::Concept => "concept",
-        KnowledgeKind::Topic => "topic",
-        KnowledgeKind::Assertion => "assertion",
-        _ => "unsupported",
-    }
+    kind.as_str()
 }
 
 fn parse_kind(value: &str) -> Result<KnowledgeKind> {
-    match value {
-        "concept" => Ok(KnowledgeKind::Concept),
-        "topic" => Ok(KnowledgeKind::Topic),
-        "assertion" => Ok(KnowledgeKind::Assertion),
-        _ => Err(EngineError::InvalidData(format!(
-            "unknown knowledge kind {value}"
-        ))),
-    }
+    KnowledgeKind::from_db_str(value)
+        .ok_or_else(|| EngineError::InvalidData(format!("unknown knowledge kind {value}")))
 }
 
 fn form_str(form: AssertionForm) -> &'static str {

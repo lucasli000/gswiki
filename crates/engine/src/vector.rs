@@ -23,7 +23,7 @@ use crate::{EngineError, Result, Store};
 use gswiki_domain::{ContentHash, KnowledgeId, RevisionId};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Maximum objects embedded per `backfill` call. The provider batches
@@ -125,15 +125,22 @@ impl<'a> VectorIndex<'a> {
 
     /// Collect the text that should represent each knowledge object.
     pub fn collect_units(&self) -> Result<Vec<VectorUnit>> {
-        let mut units = Vec::new();
-        self.collect_assertion_units(&mut units)?;
-        self.collect_named_units(&mut units)?;
-        Ok(units)
+        collect_units_on(self.store.connection())
     }
+}
 
-    fn collect_assertion_units(&self, units: &mut Vec<VectorUnit>) -> Result<()> {
-        let mut statement = self.store.connection().prepare(
-            "SELECT ko.knowledge_id, ko.head_revision,
+/// Connection-level `VectorIndex::collect_units` so read-only callers holding only
+/// `&Connection` reuse the exact same admission rules (including shell exclusion).
+pub fn collect_units_on(connection: &Connection) -> Result<Vec<VectorUnit>> {
+    let mut units = Vec::new();
+    collect_assertion_units(connection, &mut units)?;
+    collect_named_units(connection, &mut units)?;
+    Ok(units)
+}
+
+fn collect_assertion_units(connection: &Connection, units: &mut Vec<VectorUnit>) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT ko.knowledge_id, ko.head_revision,
                     COALESCE(
                         (SELECT d.title || char(10) || s.content
                          FROM canonical_document_section s
@@ -145,38 +152,37 @@ impl<'a> VectorIndex<'a> {
              FROM knowledge_object ko
              JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
              WHERE ko.state='active' AND ko.kind='assertion'",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (knowledge_id, revision_id, text) = row?;
-            let (Some(revision_id), Some(text)) = (revision_id, text) else {
-                continue;
-            };
-            let text = text.trim();
-            if text.chars().count() < 20 {
-                continue;
-            }
-            units.push(VectorUnit {
-                knowledge_id: KnowledgeId::from_value(knowledge_id)
-                    .map_err(EngineError::InvalidData)?,
-                revision_id: RevisionId::from_value(revision_id)
-                    .map_err(EngineError::InvalidData)?,
-                unit_kind: "assertion".into(),
-                text: text.to_owned(),
-            });
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (knowledge_id, revision_id, text) = row?;
+        let (Some(revision_id), Some(text)) = (revision_id, text) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.chars().count() < 20 {
+            continue;
         }
-        Ok(())
+        units.push(VectorUnit {
+            knowledge_id: KnowledgeId::from_value(knowledge_id)
+                .map_err(EngineError::InvalidData)?,
+            revision_id: RevisionId::from_value(revision_id).map_err(EngineError::InvalidData)?,
+            unit_kind: "assertion".into(),
+            text: text.to_owned(),
+        });
     }
+    Ok(())
+}
 
-    fn collect_named_units(&self, units: &mut Vec<VectorUnit>) -> Result<()> {
-        let mut statement = self.store.connection().prepare(
-            "SELECT ko.knowledge_id, ko.head_revision, ko.kind,
+fn collect_named_units(connection: &Connection, units: &mut Vec<VectorUnit>) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT ko.knowledge_id, ko.head_revision, ko.kind,
                     json_extract(kr.payload_json,'$.value.name'),
                     json_extract(kr.payload_json,'$.value.summary'),
                     json_extract(kr.payload_json,'$.value.description'),
@@ -184,70 +190,70 @@ impl<'a> VectorIndex<'a> {
              FROM knowledge_object ko
              JOIN knowledge_revision kr ON kr.revision_id = ko.head_revision
              WHERE ko.state='active' AND ko.kind IN ('concept','topic')",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })?;
-        for row in rows {
-            let (knowledge_id, revision_id, kind, name, summary, description, aliases) = row?;
-            let Some(revision_id) = revision_id else {
-                continue;
-            };
-            let name = name.unwrap_or_default();
-            if name.trim().is_empty() {
-                continue;
-            }
-            // 空壳 concept（只有名字与别名、无 summary/description 正文）不进向量单元：
-            // 一个名词短语的嵌入几乎没有语义信息，与查询的相似度基本是噪声。
-            // 线上实测它们占向量池 68%（17,014/25,135），稀释正文召回。
-            // 这些 concept 的文档导航角色由 layout 关系与词法检索承担，不受影响；
-            // 图扩展入口（graph_expand_fast）也不依赖向量。
-            if kind == "concept" {
-                let body_len = [summary.as_deref(), description.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .map(|s| s.trim().chars().count())
-                    .sum::<usize>();
-                if body_len < 20 {
-                    continue;
-                }
-            }
-            let mut parts: Vec<String> = vec![name.trim().to_owned()];
-            if let Some(aliases) = aliases {
-                if let Ok(list) = serde_json::from_str::<Vec<String>>(&aliases) {
-                    parts.extend(
-                        list.into_iter()
-                            .filter(|alias| !alias.trim().is_empty())
-                            .take(8),
-                    );
-                }
-            }
-            for text in [summary, description].into_iter().flatten() {
-                let text = text.trim();
-                if !text.is_empty() {
-                    parts.push(text.to_owned());
-                }
-            }
-            units.push(VectorUnit {
-                knowledge_id: KnowledgeId::from_value(knowledge_id)
-                    .map_err(EngineError::InvalidData)?,
-                revision_id: RevisionId::from_value(revision_id)
-                    .map_err(EngineError::InvalidData)?,
-                unit_kind: kind,
-                text: parts.join(" · "),
-            });
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for row in rows {
+        let (knowledge_id, revision_id, kind, name, summary, description, aliases) = row?;
+        let Some(revision_id) = revision_id else {
+            continue;
+        };
+        let name = name.unwrap_or_default();
+        if name.trim().is_empty() {
+            continue;
         }
-        Ok(())
+        // 空壳 concept（只有名字与别名、无 summary/description 正文）不进向量单元：
+        // 一个名词短语的嵌入几乎没有语义信息，与查询的相似度基本是噪声。
+        // 线上实测它们占向量池 68%（17,014/25,135），稀释正文召回。
+        // 这些 concept 的文档导航角色由 layout 关系与词法检索承担，不受影响；
+        // 图扩展入口（graph_expand_fast）也不依赖向量。
+        if kind == "concept" {
+            let body_len = [summary.as_deref(), description.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(|s| s.trim().chars().count())
+                .sum::<usize>();
+            if body_len < 20 {
+                continue;
+            }
+        }
+        let mut parts: Vec<String> = vec![name.trim().to_owned()];
+        if let Some(aliases) = aliases {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&aliases) {
+                parts.extend(
+                    list.into_iter()
+                        .filter(|alias| !alias.trim().is_empty())
+                        .take(8),
+                );
+            }
+        }
+        for text in [summary, description].into_iter().flatten() {
+            let text = text.trim();
+            if !text.is_empty() {
+                parts.push(text.to_owned());
+            }
+        }
+        units.push(VectorUnit {
+            knowledge_id: KnowledgeId::from_value(knowledge_id)
+                .map_err(EngineError::InvalidData)?,
+            revision_id: RevisionId::from_value(revision_id).map_err(EngineError::InvalidData)?,
+            unit_kind: kind,
+            text: parts.join(" · "),
+        });
     }
+    Ok(())
+}
 
+impl<'a> VectorIndex<'a> {
     /// Persist the embedding text for every object.
     pub fn rebuild_units(&self) -> Result<u64> {
         let units = self.collect_units()?;
@@ -731,11 +737,12 @@ impl<'a> VectorIndex<'a> {
     ) -> Result<Vec<VectorCandidate>> {
         validate_vector_values(query, provider_dim, "query")?;
         let connection = self.store.connection();
-        let key = matrix_cache_key(connection, provider_model, provider_dim)?;
+        let key = matrix_cache_key(connection, provider_model, provider_dim, "default")?;
         let slot = (
             key.db_path.clone(),
             key.provider_model.clone(),
             key.provider_dim,
+            key.pool.clone(),
         );
         // Cheap row cap before pulling BLOBs: oversized corpora stay on the uncached SQL path.
         let total_vectors: i64 =
@@ -772,7 +779,12 @@ impl<'a> VectorIndex<'a> {
         };
         let built = cell.get_or_init(|| {
             let r = VectorMatrix::load(connection, provider_model, provider_dim).map(Arc::new);
-            MATRIX_CACHE_BUILDS.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                let counts = matrix_cache_builds_by_model();
+                let mut map = counts.lock().unwrap_or_else(PoisonError::into_inner);
+                *map.entry(provider_model.to_owned()).or_insert(0) += 1;
+            }
             r.map_err(|error| format!("{error}"))
         });
         let matrix = match built {
@@ -1199,6 +1211,7 @@ fn cosine_row_with_norms(
 #[derive(Clone, PartialEq, Eq)]
 struct MatrixCacheKey {
     db_path: String,
+    pool: String,
     provider_model: String,
     provider_dim: usize,
     generation: u64,
@@ -1214,7 +1227,7 @@ struct MatrixCacheEntry {
     matrix: Arc<MatrixInit>,
 }
 
-type MatrixCacheSlot = (String, String, usize);
+type MatrixCacheSlot = (String, String, usize, String);
 type MatrixMetaRow = (
     Option<String>,
     Option<String>,
@@ -1228,12 +1241,11 @@ fn matrix_cache() -> &'static Mutex<HashMap<MatrixCacheSlot, MatrixCacheEntry>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-static MATRIX_CACHE_BUILDS: AtomicUsize = AtomicUsize::new(0);
-
 fn matrix_cache_key(
     connection: &Connection,
     provider_model: &str,
     provider_dim: usize,
+    pool: &str,
 ) -> Result<MatrixCacheKey> {
     let (db_file, generation_str, vector_model, vector_dim, vector_state): MatrixMetaRow =
         connection.query_row(
@@ -1271,6 +1283,7 @@ fn matrix_cache_key(
     };
     Ok(MatrixCacheKey {
         db_path,
+        pool: pool.to_owned(),
         provider_model: provider_model.to_owned(),
         provider_dim,
         generation,
@@ -1281,8 +1294,19 @@ fn matrix_cache_key(
 }
 
 #[cfg(test)]
-fn matrix_cache_build_count() -> usize {
-    MATRIX_CACHE_BUILDS.load(Ordering::Relaxed)
+fn matrix_cache_builds_by_model() -> &'static Mutex<HashMap<String, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn matrix_cache_build_count_for(model: &str) -> usize {
+    matrix_cache_builds_by_model()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(model)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1784,7 +1808,7 @@ mod tests {
 
     /// Publish `vectors.len()` readable concepts, rebuild units, attach `vectors` as active
     /// embeddings for `model`/`dim`, and leave `vector_state='ready'`.
-    fn seed_active_vectors(
+    pub(super) fn seed_active_vectors(
         store: &mut Store,
         model: &str,
         dim: usize,
@@ -1877,11 +1901,11 @@ mod tests {
                     .search_for_provider_uncached(query, 64, &model, dim)
                     .unwrap();
                 for limit in [0_usize, 1, 7, 50, 200] {
-                    let before = matrix_cache_build_count();
+                    let before = matrix_cache_build_count_for(&model);
                     let cold = index
                         .search_for_provider(query, limit, &model, dim)
                         .unwrap();
-                    let after_first = matrix_cache_build_count();
+                    let after_first = matrix_cache_build_count_for(&model);
                     let expected_after_first = if first_search {
                         first_search = false;
                         before + 1
@@ -1898,7 +1922,7 @@ mod tests {
                         .search_for_provider(query, limit, &model, dim)
                         .unwrap();
                     assert_bit_identical(&warm, expected);
-                    assert_eq!(matrix_cache_build_count(), expected_after_first);
+                    assert_eq!(matrix_cache_build_count_for(&model), expected_after_first);
                 }
             }
             assert_eq!(
@@ -2410,7 +2434,7 @@ mod tests {
         let path = directory.path().to_path_buf();
         drop(setup);
 
-        let builds_before = matrix_cache_build_count();
+        let builds_before = matrix_cache_build_count_for(model);
         let barrier = Arc::new(Barrier::new(8));
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -2431,7 +2455,7 @@ mod tests {
                 assert!(!out.is_empty());
             }
         });
-        let builds_after = matrix_cache_build_count();
+        let builds_after = matrix_cache_build_count_for(model);
         assert_eq!(
             builds_after - builds_before,
             1,
@@ -2534,5 +2558,643 @@ mod tests {
             c3["pending"], 1,
             "genuine missing vector on active head must count as pending: {c3}"
         );
+    }
+}
+
+/// Metadata for one row of a pooled vector matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolEntry {
+    pub knowledge_id: String,
+    pub revision_id: String,
+    pub title: String,
+    pub kind: String,
+}
+
+/// Candidate input used to assemble a pool matrix.
+pub struct PoolVectorInput<'a> {
+    pub knowledge_id: &'a str,
+    pub revision_id: &'a str,
+    pub title: &'a str,
+    pub kind: &'a str,
+    pub text: &'a str,
+}
+
+/// Contiguous exact-cosine matrix for one recall pool snapshot.
+pub struct PoolVectorMatrix {
+    pub pool: String,
+    pub model: String,
+    pub dim: usize,
+    pub generation: u64,
+    pub rows: usize,
+    pub data: Vec<f32>,
+    pub norms: Vec<f64>,
+    pub has_vector: Vec<bool>,
+    pub entries: Vec<PoolEntry>,
+}
+
+impl PoolVectorMatrix {
+    /// Exact cosine scores keyed by `knowledge_id` (0.0 for rows without a vector).
+    pub fn scores_for_query(&self, query: &[f32]) -> Result<HashMap<String, f64>> {
+        validate_vector_values(query, self.dim, "query")?;
+        let mut norm_a = 0.0_f64;
+        for value in query {
+            let left = f64::from(*value);
+            norm_a += left * left;
+        }
+        let norm_a_sqrt = norm_a.sqrt();
+        let mut scores = HashMap::with_capacity(self.rows);
+        for row in 0..self.rows {
+            let start = row * self.dim;
+            let score = if self.has_vector[row] {
+                cosine_row_with_norms(
+                    query,
+                    &self.data[start..start + self.dim],
+                    norm_a,
+                    norm_a_sqrt,
+                    self.norms[row],
+                    self.norms[row] == 0.0,
+                )
+            } else {
+                0.0
+            };
+            if !score.is_finite() {
+                return Err(EngineError::InvalidData(
+                    "pool vector produced a non-finite cosine score".into(),
+                ));
+            }
+            scores.insert(self.entries[row].knowledge_id.clone(), score);
+        }
+        Ok(scores)
+    }
+}
+
+type PoolMatrixSlot = (String, String, String, usize);
+type PoolMatrixInit = std::sync::OnceLock<std::result::Result<Arc<PoolVectorMatrix>, String>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PoolMatrixCacheKey {
+    db_path: String,
+    pool: String,
+    provider_model: String,
+    provider_dim: usize,
+    generation: u64,
+    vector_model: Option<String>,
+    vector_dim: Option<String>,
+    vector_state: Option<String>,
+    candidate_fingerprint: u64,
+}
+
+struct PoolMatrixCacheEntry {
+    key: PoolMatrixCacheKey,
+    matrix: Arc<PoolMatrixInit>,
+}
+
+/// Max distinct `(db_path, pool, model, dim)` pool matrix slots held process-wide.
+const MAX_POOL_MATRIX_SLOTS: usize = 64;
+
+fn pool_matrix_cache() -> &'static Mutex<HashMap<PoolMatrixSlot, PoolMatrixCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PoolMatrixSlot, PoolMatrixCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn pool_matrix_test_builds() -> &'static Mutex<HashMap<String, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_pool_matrix_build(pool: &str, model: &str) {
+    let _ = (pool, model);
+    #[cfg(test)]
+    {
+        let map = pool_matrix_test_builds();
+        let mut counts = map.lock().unwrap_or_else(PoisonError::into_inner);
+        *counts.entry(format!("{pool}|{model}")).or_insert(0) += 1;
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn pool_candidate_fingerprint(inputs: &[PoolVectorInput<'_>]) -> u64 {
+    // Order-independent fold (commutative addition mod 2^64) of per-row hashes.
+    let mut acc = (inputs.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64);
+    for input in inputs {
+        let h_id = fnv1a64(input.knowledge_id.as_bytes());
+        let h_rev = fnv1a64(input.revision_id.as_bytes()).rotate_left(17);
+        let h_txt = fnv1a64(input.text.as_bytes()).rotate_left(37);
+        let mixed = (h_id ^ h_rev ^ h_txt).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64);
+        acc = acc.wrapping_add(mixed.rotate_left(11));
+    }
+    acc
+}
+
+fn pool_matrix_cache_key(
+    connection: &Connection,
+    pool_label: &str,
+    provider_model: &str,
+    provider_dim: usize,
+    inputs: &[PoolVectorInput<'_>],
+) -> Result<PoolMatrixCacheKey> {
+    let base = matrix_cache_key(connection, provider_model, provider_dim, pool_label)?;
+    Ok(PoolMatrixCacheKey {
+        db_path: base.db_path,
+        pool: base.pool,
+        provider_model: base.provider_model,
+        provider_dim: base.provider_dim,
+        generation: base.generation,
+        vector_model: base.vector_model,
+        vector_dim: base.vector_dim,
+        vector_state: base.vector_state,
+        candidate_fingerprint: pool_candidate_fingerprint(inputs),
+    })
+}
+
+#[inline]
+fn vector_norm_sqrt(embedding: &[f32]) -> f64 {
+    let mut norm = 0.0_f64;
+    for value in embedding {
+        let right = f64::from(*value);
+        norm += right * right;
+    }
+    norm.sqrt()
+}
+
+fn build_pool_matrix(
+    connection: &Connection,
+    key: &PoolMatrixCacheKey,
+    inputs: &[PoolVectorInput<'_>],
+    embed_missing: Option<&dyn crate::model::Embedder>,
+) -> Result<PoolVectorMatrix> {
+    let mut ordered: Vec<&PoolVectorInput<'_>> = inputs.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.knowledge_id
+            .cmp(b.knowledge_id)
+            .then_with(|| a.revision_id.cmp(b.revision_id))
+    });
+    ordered.dedup_by(|a, b| a.knowledge_id == b.knowledge_id);
+    let candidate_ids: std::collections::HashSet<&str> =
+        ordered.iter().map(|input| input.knowledge_id).collect();
+
+    // Reuse active-head stored vectors when present and consistent with unit hashes.
+    let mut stored: HashMap<(String, String), Vec<f32>> = HashMap::new();
+    if !candidate_ids.is_empty() {
+        let mut statement = connection.prepare(
+            "SELECT v.knowledge_id,v.revision_id,v.embedding
+             FROM canonical_search_vector v
+             JOIN knowledge_object ko ON ko.knowledge_id=v.knowledge_id
+               AND ko.head_revision=v.revision_id AND ko.state='active'
+             LEFT JOIN canonical_vector_unit u ON u.knowledge_id=v.knowledge_id
+               AND u.revision_id=v.revision_id
+             WHERE v.model=?1 AND v.dim=?2
+               AND (u.knowledge_id IS NULL OR u.content_hash=v.content_hash)",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![key.provider_model, key.provider_dim as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (knowledge_id, revision_id, blob) = row?;
+            if !candidate_ids.contains(knowledge_id.as_str()) || blob.len() != key.provider_dim * 4
+            {
+                continue;
+            }
+            stored.insert((knowledge_id, revision_id), unpack_f32(&blob));
+        }
+    }
+
+    let rows = ordered.len();
+    let dim = key.provider_dim;
+    let mut data = vec![0.0_f32; rows * dim];
+    let mut norms = vec![0.0_f64; rows];
+    let mut has_vector = vec![false; rows];
+    let mut entries = Vec::with_capacity(rows);
+    let mut missing: Vec<(usize, &str)> = Vec::new();
+
+    for (idx, input) in ordered.iter().enumerate() {
+        entries.push(PoolEntry {
+            knowledge_id: input.knowledge_id.to_owned(),
+            revision_id: input.revision_id.to_owned(),
+            title: input.title.to_owned(),
+            kind: input.kind.to_owned(),
+        });
+        let lookup_key = (input.knowledge_id.to_owned(), input.revision_id.to_owned());
+        if let Some(embedding) = stored.get(&lookup_key) {
+            if validate_vector_values(embedding, dim, "pool active embedding").is_ok() {
+                let norm_sqrt = vector_norm_sqrt(embedding);
+                data[idx * dim..(idx + 1) * dim].copy_from_slice(embedding);
+                norms[idx] = norm_sqrt;
+                has_vector[idx] = true;
+                continue;
+            }
+        }
+        missing.push((idx, input.text));
+    }
+
+    if !missing.is_empty() {
+        if let Some(embedder) = embed_missing {
+            for chunk in missing.chunks(64) {
+                let texts: Vec<String> = chunk.iter().map(|(_, text)| (*text).to_owned()).collect();
+                let vectors = embedder.embed(&texts)?;
+                if vectors.len() != texts.len() {
+                    return Err(EngineError::InvalidData(format!(
+                        "pool embedder returned {} vectors for {} texts",
+                        vectors.len(),
+                        texts.len()
+                    )));
+                }
+                for ((row_idx, _), embedding) in chunk.iter().zip(vectors.iter()) {
+                    validate_vector_values(embedding, dim, "pool missing-text embedding")?;
+                    let norm_sqrt = vector_norm_sqrt(embedding);
+                    data[*row_idx * dim..(*row_idx + 1) * dim].copy_from_slice(embedding);
+                    norms[*row_idx] = norm_sqrt;
+                    has_vector[*row_idx] = true;
+                }
+            }
+        }
+    }
+
+    Ok(PoolVectorMatrix {
+        pool: key.pool.clone(),
+        model: key.provider_model.clone(),
+        dim,
+        generation: key.generation,
+        rows,
+        data,
+        norms,
+        has_vector,
+        entries,
+    })
+}
+
+/// Score `inputs` against `query` for one pool using cached `(db_path, pool, model, dim)` matrix.
+pub fn pooled_semantic_scores(
+    connection: &Connection,
+    pool_label: &str,
+    inputs: &[PoolVectorInput<'_>],
+    query: &[f32],
+    provider_model: &str,
+    provider_dim: usize,
+    embed_missing: Option<&dyn crate::model::Embedder>,
+) -> Result<HashMap<String, f64>> {
+    validate_vector_values(query, provider_dim, "query")?;
+    let key = pool_matrix_cache_key(connection, pool_label, provider_model, provider_dim, inputs)?;
+    let slot: PoolMatrixSlot = (
+        key.db_path.clone(),
+        key.pool.clone(),
+        key.provider_model.clone(),
+        key.provider_dim,
+    );
+    if inputs.len() > MAX_CACHED_VECTOR_ROWS {
+        // Oversized corpora never enter the global cache; score an ephemeral matrix.
+        let matrix = build_pool_matrix(connection, &key, inputs, embed_missing)?;
+        return matrix.scores_for_query(query);
+    }
+
+    let cell: Arc<PoolMatrixInit> = {
+        let mut cache = pool_matrix_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = cache.get(&slot).filter(|entry| entry.key == key) {
+            Arc::clone(&existing.matrix)
+        } else {
+            if cache.len() >= MAX_POOL_MATRIX_SLOTS && !cache.contains_key(&slot) {
+                if let Some(victim) = cache.keys().next().cloned() {
+                    cache.remove(&victim);
+                }
+            }
+            let fresh = Arc::new(PoolMatrixInit::new());
+            cache.insert(
+                slot.clone(),
+                PoolMatrixCacheEntry {
+                    key: key.clone(),
+                    matrix: Arc::clone(&fresh),
+                },
+            );
+            fresh
+        }
+    };
+    let built = cell.get_or_init(|| {
+        let r = build_pool_matrix(connection, &key, inputs, embed_missing).map(Arc::new);
+        record_pool_matrix_build(pool_label, provider_model);
+        r.map_err(|error| format!("{error}"))
+    });
+    let matrix = match built {
+        Ok(matrix) => Arc::clone(matrix),
+        Err(message) => {
+            let mut cache = pool_matrix_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache
+                .get(&slot)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.matrix, &cell))
+            {
+                cache.remove(&slot);
+            }
+            return Err(EngineError::InvalidData(message.clone()));
+        }
+    };
+    // `pool` is a slot label, never part of the G consistency comparison.
+    if crate::retrieval::retrieval_generation(connection)? != key.generation {
+        let mut cache = pool_matrix_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache
+            .get(&slot)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.matrix, &cell))
+        {
+            cache.remove(&slot);
+        }
+    }
+    matrix.scores_for_query(query)
+}
+
+#[cfg(test)]
+fn pool_matrix_cache_build_count_for(pool: &str, model: &str) -> usize {
+    pool_matrix_test_builds()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&format!("{pool}|{model}"))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn pool_matrix_cache_slot_count_for_model(model: &str, dim: usize) -> usize {
+    pool_matrix_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter(|entry| entry.key.provider_model == model && entry.key.provider_dim == dim)
+        .count()
+}
+
+#[cfg(test)]
+mod pool_matrix_tests {
+    use super::*;
+    use crate::{CanonicalEngine, CommandControl};
+    use gswiki_domain::CanonicalPayload;
+
+    struct MockBigramEmbedder {
+        dim: usize,
+        fail: bool,
+    }
+
+    impl MockBigramEmbedder {
+        fn vec_for(&self, text: &str) -> Vec<f32> {
+            use std::hash::{Hash, Hasher};
+            let mut v = vec![0.0_f32; self.dim];
+            let chars: Vec<char> = text.to_lowercase().chars().collect();
+            for window in chars.windows(2) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                window.hash(&mut h);
+                let idx = (h.finish() % self.dim as u64) as usize;
+                v[idx] += 1.0;
+            }
+            v
+        }
+    }
+
+    impl crate::model::Embedder for MockBigramEmbedder {
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            if self.fail {
+                return Err(EngineError::InvalidData("mock embedder outage".into()));
+            }
+            Ok(texts.iter().map(|t| self.vec_for(t)).collect())
+        }
+
+        fn model(&self) -> &str {
+            "mock-bigram"
+        }
+
+        fn dim(&self) -> usize {
+            self.dim
+        }
+    }
+
+    #[test]
+    fn pooled_matrix_reuses_active_vectors_bit_identically() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(directory.path()).unwrap();
+        let model = "pool-fact-bit";
+        let dim = 4_usize;
+        let vectors = vec![
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![4.0, 0.5, -1.0, 2.0],
+            vec![-1.0, -2.0, 1.5, 0.25],
+        ];
+        let seeded =
+            super::tests::seed_active_vectors(&mut store, model, dim, &vectors, "fact-bit");
+        let units = VectorIndex::new(&store).collect_units().unwrap();
+        assert_eq!(units.len(), seeded.len());
+        let inputs: Vec<PoolVectorInput<'_>> = units
+            .iter()
+            .map(|u| PoolVectorInput {
+                knowledge_id: u.knowledge_id.as_str(),
+                revision_id: u.revision_id.as_str(),
+                title: u.text.as_str(),
+                kind: u.unit_kind.as_str(),
+                text: u.text.as_str(),
+            })
+            .collect();
+        let query = [0.7, -0.3, 1.1, 2.2];
+        let scores = pooled_semantic_scores(
+            store.connection(),
+            "fact",
+            &inputs,
+            &query,
+            model,
+            dim,
+            None,
+        )
+        .unwrap();
+        assert_eq!(scores.len(), seeded.len());
+        for (idx, (kid, _)) in seeded.iter().enumerate() {
+            let got = scores[kid.as_str()];
+            let expected = cosine_similarity(&query, &vectors[idx]);
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "score for {kid} not bit-identical: {got} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_matrix_embeds_missing_pool_items_and_caches_per_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(directory.path()).unwrap();
+        let model = "pool-nonfact-embed";
+        let dim = 256_usize;
+        let mock = MockBigramEmbedder { dim, fail: false };
+
+        let mut proc_inputs = Vec::new();
+        for (idx, (title, trigger)) in [
+            ("数据库回滚流程", "数据库回滚失败时需要恢复备份并校验连接"),
+            ("蛋糕烘焙步骤", "烤箱预热到一百八十度后烘烤面包甜点"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let receipt = CanonicalEngine::new(&mut store)
+                .publish(
+                    KnowledgeId::new(),
+                    CanonicalPayload::Procedure(gswiki_domain::ProcedurePayload {
+                        title: title.into(),
+                        trigger_signals: vec![trigger.into()],
+                        preconditions: vec![],
+                        mode: gswiki_domain::ProcedureMode::WorkflowHint,
+                        steps: vec![],
+                        param_schema: serde_json::json!({}),
+                        divergence_rules: vec![],
+                        verifier_ref: None,
+                        valid_env_hash: None,
+                    }),
+                    None,
+                    CommandControl::new("pool-test", "publish", &format!("proc-{idx}")),
+                )
+                .unwrap();
+            proc_inputs.push((
+                receipt.affected_objects[0].as_str().to_owned(),
+                receipt.head_revisions[0].revision_id.as_str().to_owned(),
+                title.to_owned(),
+                format!("{title} {trigger}"),
+            ));
+        }
+
+        let q_text = "数据库回滚失败恢复连接";
+        let q_vec = mock.vec_for(q_text);
+        let build_inputs: Vec<PoolVectorInput<'_>> = proc_inputs
+            .iter()
+            .map(|(kid, rid, title, body)| PoolVectorInput {
+                knowledge_id: kid,
+                revision_id: rid,
+                title: title.as_str(),
+                kind: "procedure",
+                text: body.as_str(),
+            })
+            .collect();
+        let before_builds = pool_matrix_cache_build_count_for("procedure", model);
+        let scores1 = pooled_semantic_scores(
+            store.connection(),
+            "procedure",
+            &build_inputs,
+            &q_vec,
+            model,
+            dim,
+            Some(&mock),
+        )
+        .unwrap();
+        assert_eq!(
+            pool_matrix_cache_build_count_for("procedure", model) - before_builds,
+            1
+        );
+        assert_eq!(scores1.len(), 2);
+        let s_match = scores1[&proc_inputs[0].0];
+        let s_unrelated = scores1[&proc_inputs[1].0];
+        assert!(
+            s_match > s_unrelated,
+            "related procedure must score higher: {s_match} vs {s_unrelated}"
+        );
+
+        let scores2 = pooled_semantic_scores(
+            store.connection(),
+            "procedure",
+            &build_inputs,
+            &q_vec,
+            model,
+            dim,
+            Some(&mock),
+        )
+        .unwrap();
+        assert_eq!(
+            pool_matrix_cache_build_count_for("procedure", model) - before_builds,
+            1,
+            "must cache hit"
+        );
+        assert_eq!(scores2[&proc_inputs[0].0].to_bits(), s_match.to_bits());
+
+        // Another pool label on same model/dim occupies a distinct slot.
+        let policy_body = "未经确认不得修改生产数据库配置";
+        let policy_inputs = [PoolVectorInput {
+            knowledge_id: "kno_policy_pool_test",
+            revision_id: "rev_policy_pool_test",
+            title: "生产变更红线",
+            kind: "policy",
+            text: policy_body,
+        }];
+        pooled_semantic_scores(
+            store.connection(),
+            "policy_pref",
+            &policy_inputs,
+            &q_vec,
+            model,
+            dim,
+            Some(&mock),
+        )
+        .unwrap();
+        assert_eq!(pool_matrix_cache_slot_count_for_model(model, dim), 2);
+    }
+
+    #[test]
+    fn pooled_matrix_failure_does_not_poison_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(directory.path()).unwrap();
+        let dim = 64_usize;
+        let failing = MockBigramEmbedder { dim, fail: true };
+        let good = MockBigramEmbedder { dim, fail: false };
+        let inputs = [PoolVectorInput {
+            knowledge_id: "kno_pool_retry",
+            revision_id: "rev_pool_retry",
+            title: "回滚步骤",
+            kind: "procedure",
+            text: "执行数据库回滚步骤",
+        }];
+        let q_vec = good.vec_for("数据库回滚");
+        let first = pooled_semantic_scores(
+            store.connection(),
+            "procedure",
+            &inputs,
+            &q_vec,
+            "pool-retry-model",
+            dim,
+            Some(&failing),
+        );
+        assert!(
+            first.is_err(),
+            "embedder outage must surface error to caller"
+        );
+        assert_eq!(
+            pool_matrix_cache_slot_count_for_model("pool-retry-model", dim),
+            0,
+            "failed build must be evicted from pool matrix cache"
+        );
+
+        let retry = pooled_semantic_scores(
+            store.connection(),
+            "procedure",
+            &inputs,
+            &q_vec,
+            "pool-retry-model",
+            dim,
+            Some(&good),
+        );
+        assert!(
+            retry.is_ok(),
+            "failed cache cell must be evicted so retry succeeds"
+        );
+        assert!(retry.unwrap()["kno_pool_retry"] > 0.0);
     }
 }

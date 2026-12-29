@@ -318,6 +318,30 @@ impl OpenAiEmbedder {
     }
 
     fn embed_batch(&self, texts: &[String]) -> EngineResult<Vec<Vec<f32>>> {
+        self.embed_batch_with_qos(texts, crate::qos::global_embed_qos())
+    }
+
+    fn embed_batch_with_qos(
+        &self,
+        texts: &[String],
+        qos: &crate::qos::EmbedQos,
+    ) -> EngineResult<Vec<Vec<f32>>> {
+        // Offline multi-text batches hold one offline slot for the batch lifetime.
+        // Online single-text requests (texts.len() == 1, including embed_one and
+        // adaptive-bisected len=1 retries) never touch the offline semaphore.
+        // Permit acquisition times out after 60s and degrades to direct execution
+        // (counted in qos::offline_qos_timeout_degradations) instead of hanging.
+        let _offline_permit = if texts.len() > 1 {
+            match qos.acquire_offline(Duration::from_secs(60)) {
+                Some(permit) => Some(permit),
+                None => {
+                    crate::qos::record_offline_timeout_degradation();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let payload: Vec<String> = texts.iter().map(|text| self.truncate_input(text)).collect();
         let body = EmbedRequest {
             model: &self.model,
@@ -812,6 +836,8 @@ mod embed_tests {
     }
 
     fn handle_conn(stream: TcpStream, state: Arc<MockState>) {
+        // Accepted sockets inherit O_NONBLOCK from nonblocking listeners on macOS/BSD.
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut reader = BufReader::new(&stream);
         let mut content_length = 0usize;
@@ -892,7 +918,10 @@ mod embed_tests {
     fn multi_chunk_parallel_embed_overlaps_and_preserves_order() {
         let server = MockServer::start(30);
         // Loopback URL defaults to 4 workers without touching process env.
-        let (embedder, _dir) = make_embedder(&server.url, 2);
+        // Offline multi-text chunks are now globally gated by EmbedQos (default 1 slot),
+        // so parallel chunk overlap is exercised with online-sized single-text chunks
+        // (which bypass the offline semaphore); multi-text slots are tested in qos_tests.
+        let (embedder, _dir) = make_embedder(&server.url, 1);
         let texts: Vec<String> = (0..10)
             .map(|i| format!("第 {i} 条测试文本 alpha-{i}"))
             .collect();
@@ -1043,6 +1072,7 @@ mod context_overflow_retry_tests {
                     Ok((mut stream, _)) => {
                         let sizes_c = Arc::clone(&sizes_thread);
                         std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
                             let mut content_len = 0usize;
                             loop {
@@ -1195,6 +1225,7 @@ mod slot_aware_parallel_tests {
                         let (ph, ac, pk) =
                             (Arc::clone(&ph_t), Arc::clone(&ac_t), Arc::clone(&pk_t));
                         std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
                             let mut first_line = String::new();
                             if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
@@ -1276,5 +1307,317 @@ mod slot_aware_parallel_tests {
         drop(embedder);
         stop.store(true, Ordering::Relaxed);
         handle.join().ok();
+    }
+}
+
+#[cfg(test)]
+mod qos_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    const DIM: usize = 4;
+
+    struct QosMockState {
+        active_multi: AtomicUsize,
+        peak_multi: AtomicUsize,
+        hold_offline: AtomicBool,
+        release_held: AtomicBool,
+        held_done: AtomicBool,
+        held_signal: (Mutex<usize>, Condvar),
+        delay_ms: u64,
+    }
+
+    struct QosMockServer {
+        url: String,
+        state: Arc<QosMockState>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl QosMockServer {
+        fn start(delay_ms: u64) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::new(QosMockState {
+                active_multi: AtomicUsize::new(0),
+                peak_multi: AtomicUsize::new(0),
+                hold_offline: AtomicBool::new(false),
+                release_held: AtomicBool::new(false),
+                held_done: AtomicBool::new(false),
+                held_signal: (Mutex::new(0), Condvar::new()),
+                delay_ms,
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            let accept_state = Arc::clone(&state);
+            let accept_stop = Arc::clone(&stop);
+            let join = std::thread::spawn(move || {
+                while !accept_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let st = Arc::clone(&accept_state);
+                            std::thread::spawn(move || handle_qos_conn(stream, st));
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            Self {
+                url: format!("http://{addr}/v1"),
+                state,
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for QosMockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn handle_qos_conn(stream: TcpStream, state: Arc<QosMockState>) {
+        // Accepted sockets inherit O_NONBLOCK on BSD/macOS from a nonblocking listener.
+        // Restore blocking mode so set_read_timeout works and reads block for the body.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(&stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return;
+        };
+        let n = parsed["input"].as_array().map(|arr| arr.len()).unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+
+        let multi = n > 1;
+        if multi {
+            let cur = state.active_multi.fetch_add(1, Ordering::SeqCst) + 1;
+            state.peak_multi.fetch_max(cur, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(state.delay_ms));
+        if multi && state.hold_offline.load(Ordering::SeqCst) {
+            {
+                let mut count = state.held_signal.0.lock().unwrap();
+                *count += 1;
+                state.held_signal.1.notify_all();
+            }
+            // Hold the response open until the test explicitly releases it (2s guard
+            // only prevents server hang if the test fails early).
+            for _ in 0..400 {
+                if state.release_held.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let data: Vec<serde_json::Value> = (0..n)
+            .map(|i| serde_json::json!({ "index": i, "embedding": vec![0.1_f32; DIM] }))
+            .collect();
+        let response = serde_json::to_string(&serde_json::json!({ "data": data })).unwrap();
+        let mut writer = stream;
+        let _ = writer.set_nodelay(true);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        );
+        let _ = writer.write_all(header.as_bytes());
+        let _ = writer.write_all(response.as_bytes());
+        let _ = writer.flush();
+        if multi {
+            state.active_multi.fetch_sub(1, Ordering::SeqCst);
+            state.held_done.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn make_qos_embedder(url: &str) -> (OpenAiEmbedder, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".into(),
+            base_url: url.to_owned(),
+            model: "qos-mock".into(),
+            dim: DIM,
+            batch_size: 16,
+            max_input_chars: 1024,
+            max_batch_chars: 24_000,
+            timeout_ms: 5_000,
+            allow_remote: true,
+        };
+        let embedder = OpenAiEmbedder::new(&config, dir.path()).unwrap();
+        (embedder, dir)
+    }
+
+    #[test]
+    fn single_slot_qos_serializes_offline_batches_and_online_bypasses() {
+        let server = QosMockServer::start(40);
+        let (embedder, _dir) = make_qos_embedder(&server.url);
+        let qos = crate::qos::EmbedQos::new(1);
+        let offline_batch: Vec<String> =
+            (0..4).map(|i| format!("offline chunk item {i}")).collect();
+        let embedder_ref = &embedder;
+        let qos_ref = &qos;
+        let offline_batch_ref = &offline_batch;
+
+        // 1. Four concurrent multi-text batches with slots=1 -> at most 1 in flight.
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                handles.push(
+                    scope.spawn(move || {
+                        embedder_ref.embed_batch_with_qos(offline_batch_ref, qos_ref)
+                    }),
+                );
+            }
+            for h in handles {
+                let vectors = h.join().unwrap().expect("offline batch ok");
+                assert_eq!(vectors.len(), offline_batch.len());
+            }
+        });
+        assert_eq!(
+            server.state.peak_multi.load(Ordering::SeqCst),
+            1,
+            "offline multi-text concurrency must be capped at 1 when slots=1"
+        );
+        assert_eq!(
+            qos.offline_in_use(),
+            0,
+            "all offline permits released by RAII drop"
+        );
+
+        // 2. Park one offline batch on the server (holding the only offline slot of
+        // `qos`) while other offline batches compete for it. All 3 online queries
+        // must return to their callers BEFORE the server finishes that held batch.
+        server.state.hold_offline.store(true, Ordering::SeqCst);
+        server.state.release_held.store(false, Ordering::SeqCst);
+        server.state.held_done.store(false, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let batch = offline_batch.clone();
+                scope.spawn(move || embedder_ref.embed_batch_with_qos(&batch, qos_ref).unwrap());
+            }
+            // Deterministic barrier: one offline batch is now parked on the server.
+            wait_for_held_count(&server, 1);
+            assert_eq!(qos.offline_in_use(), 1);
+
+            // Online queries report over mpsc with a generous 2s deadlock guard;
+            // pass/fail is decided by causal completion order, never wall-clock ms.
+            let (tx, rx) = std::sync::mpsc::channel();
+            for i in 0..3 {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let res = embedder_ref.embed_one(&format!("distinct online query {i}"));
+                    let _ = tx.send(res);
+                });
+            }
+            drop(tx);
+            for _ in 0..3 {
+                let got = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("online query must not block behind offline batches")
+                    .expect("online query ok");
+                assert_eq!(got.len(), DIM);
+            }
+            assert!(
+                !server.state.held_done.load(Ordering::SeqCst)
+                    && server.state.active_multi.load(Ordering::SeqCst) >= 1,
+                "all 3 online queries must finish while the held offline batch is still unfinished on the server"
+            );
+
+            // Release offline gate and let all queued offline batches finish.
+            server.state.release_held.store(true, Ordering::SeqCst);
+            server.state.hold_offline.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(qos.offline_in_use(), 0);
+        assert_eq!(
+            server.state.peak_multi.load(Ordering::SeqCst),
+            1,
+            "offline multi-text peak must stay at 1 across the whole test"
+        );
+    }
+
+    fn wait_for_held_count(server: &QosMockServer, target: usize) {
+        let mut count = server.state.held_signal.0.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while *count < target {
+            let now = std::time::Instant::now();
+            assert!(
+                now < deadline,
+                "expected {target} held offline batches on server, got {count}"
+            );
+            let (guard, _) = server
+                .state
+                .held_signal
+                .1
+                .wait_timeout(count, deadline - now)
+                .unwrap();
+            count = guard;
+        }
+    }
+
+    #[test]
+    fn two_slot_qos_allows_exactly_two_concurrent_offline_batches() {
+        let server = QosMockServer::start(40);
+        let (embedder, _dir) = make_qos_embedder(&server.url);
+        let qos = crate::qos::EmbedQos::new(2);
+        let offline_batch: Vec<String> = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        server.state.hold_offline.store(true, Ordering::SeqCst);
+        let embedder_ref = &embedder;
+        let qos_ref = &qos;
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let batch = offline_batch.clone();
+                scope.spawn(move || embedder_ref.embed_batch_with_qos(&batch, qos_ref).unwrap());
+            }
+            // Two batches hold the 2 permits and both park on the server gate;
+            // the remaining 2 batches stay blocked on `qos`.
+            wait_for_held_count(&server, 2);
+            assert_eq!(qos.offline_in_use(), 2);
+            assert_eq!(
+                server.state.active_multi.load(Ordering::SeqCst),
+                2,
+                "exactly 2 offline batches must be concurrently active on server"
+            );
+            assert_eq!(server.state.peak_multi.load(Ordering::SeqCst), 2);
+
+            server.state.release_held.store(true, Ordering::SeqCst);
+            server.state.hold_offline.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(qos.offline_in_use(), 0);
+        assert_eq!(
+            server.state.peak_multi.load(Ordering::SeqCst),
+            2,
+            "peak must stay at slots=2 after remaining batches run"
+        );
     }
 }

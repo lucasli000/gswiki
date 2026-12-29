@@ -94,6 +94,8 @@ fn doc_for(path: &str) -> (&'static str, &'static str) {
         "/api/v1/memory/{knowledge_id}/recall" => ("记忆召回退休/恢复", "memory"),
         "/api/v1/msp" => ("MSP 事件入口", "msp"),
         "/api/v1/msp/protocol" => ("MSP 协议声明", "msp"),
+        "/api/v1/guard/check" => ("Pre-Action Guard 行动前护栏检查", "guard"),
+        "/api/v1/recall/pooled" => ("四池联想召回与校准弃权", "memory"),
         "/api/v1/agent/context" => ("Agent 记忆上下文（多 Agent 协作）", "agent"),
         "/api/v1/agent/learn" => ("Agent 学习（记录执行结果）", "agent"),
         "/api/v1/agent/autonomy" => ("自主度统计", "agent"),
@@ -172,7 +174,7 @@ fn request_schema(path: &str) -> Value {
                 "memory_scope": {
                     "type": "object",
                     "properties": {
-                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                         "scope_id": {"type": "string"}
                     },
                     "required": ["scope_type", "scope_id"]
@@ -197,7 +199,7 @@ fn request_schema(path: &str) -> Value {
                 "memory_scope": {
                     "type": "object",
                     "properties": {
-                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                         "scope_id": {"type": "string"}
                     },
                     "required": ["scope_type", "scope_id"]
@@ -211,7 +213,7 @@ fn request_schema(path: &str) -> Value {
                 "scope": {
                     "type": "object",
                     "properties": {
-                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                         "scope_id": {"type": "string"}
                     },
                     "required": ["scope_type", "scope_id"]
@@ -226,7 +228,7 @@ fn request_schema(path: &str) -> Value {
                 "scope": {
                     "type": "object",
                     "properties": {
-                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                         "scope_id": {"type": "string"}
                     },
                     "required": ["scope_type", "scope_id"]
@@ -257,7 +259,7 @@ fn request_schema(path: &str) -> Value {
                 "memory_scope": {
                     "type": "object",
                     "properties": {
-                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                         "scope_id": {"type": "string"}
                     },
                     "required": ["scope_type", "scope_id"]
@@ -283,6 +285,32 @@ fn request_schema(path: &str) -> Value {
                 "outcome": {"type": "string", "enum": ["success", "failure", "corrected", "neutral"]},
                 "action": {"type": "string"}, "result": {"type": "string"},
                 "user_correction": {"type": "string"}
+            }
+        }),
+        "/api/v1/recall/pooled" => serde_json::json!({
+            "type": "object", "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "pools": {"type": "array", "items": {"type": "string", "enum": ["fact", "procedure", "policy_pref", "failure"]}},
+                "limit": {"type": "integer"}
+            }
+        }),
+        "/api/v1/guard/check" => serde_json::json!({
+            "type": "object", "required": ["tool_name"],
+            "properties": {
+                "tool_name": {"type": "string"},
+                "args": {"type": "object"},
+                "session_id": {"type": "string"},
+                "param_sources": {"type": "object", "additionalProperties": {"type": "string"}},
+                "scope": {
+                    "type": "object",
+                    "properties": {
+                        "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
+                        "scope_id": {"type": "string"}
+                    },
+                    "required": ["scope_type", "scope_id"]
+                },
+                "extra_rules": {"type": "array", "items": {"type": "object"}}
             }
         }),
         _ => serde_json::json!({"type": "object"}),
@@ -362,7 +390,7 @@ mod tests {
     #[test]
     fn spec_matches_router_source() {
         let routes = super::source_routes();
-        assert_eq!(routes.len(), 101, "route count drifted");
+        assert_eq!(routes.len(), 103, "route count drifted");
         let spec = super::spec();
         let paths = spec["paths"].as_object().unwrap();
         assert_eq!(paths.len(), routes.len());

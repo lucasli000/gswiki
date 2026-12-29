@@ -9,6 +9,8 @@
  *  3. agent/turn-stopping → lifecycle.end     结算暂存区，让沉淀真正可被检索
  *     session/disposed    → lifecycle.end
  *  4. agent/turn-stopping → steer（可选）      本轮有沉淀价值时提醒一次
+ *  5. tools/pre-execute   → /api/v1/guard/check 行动前确定性免疫（deny/ask/warn）
+ *     tools/post-execute  → trajectory.report   脱敏工具轨迹批量上报（M5 学习数据）
  *
  * 为什么成功不自动记录：一次 assistant 回复不等于"做对了"。判成功需要用户
  * 确认或工具结果，那属于"记反馈"（signal.feedback），由用户或宿主判定。
@@ -65,12 +67,49 @@ const DEFAULTS = {
     enabled: true,
     maxTextChars: 300,
   },
+  guard: {
+    enabled: true,
+    timeoutMs: 60,
+    // 非本地红线在服务端超时/宕机时不卡死 Agent。
+    failOpenOnTimeout: true,
+    // 默认空数组保证零误伤（CI smoke / 良性命令绝不误拦）；
+    // 操作员可显式配置极窄红线，例如：
+    // { toolPattern: "bash", commandIncludes: ["rm -rf / --no-preserve-root"], action: "deny", reason: "root wipe blocked" }
+    hardRedlines: [],
+  },
+  trajectory: {
+    enabled: true,
+    batchSize: 20,
+    flushIntervalMs: 30000,
+    maxQueue: 500,
+  },
 };
 
 function mergeConfig(raw = {}) {
   const config = { ...DEFAULTS, ...raw };
-  for (const section of ["inject", "review", "deposit", "signal"]) {
+  for (const section of ["inject", "review", "deposit", "signal", "guard", "trajectory"]) {
     config[section] = { ...DEFAULTS[section], ...(raw[section] ?? {}) };
+  }
+  if (typeof config.guard.enabled !== "boolean") config.guard.enabled = DEFAULTS.guard.enabled;
+  if (!Number.isFinite(config.guard.timeoutMs) || config.guard.timeoutMs <= 0) {
+    config.guard.timeoutMs = DEFAULTS.guard.timeoutMs;
+  }
+  if (typeof config.guard.failOpenOnTimeout !== "boolean") {
+    config.guard.failOpenOnTimeout = DEFAULTS.guard.failOpenOnTimeout;
+  }
+  config.guard.hardRedlines = Array.isArray(config.guard.hardRedlines)
+    ? config.guard.hardRedlines.filter((rule) => rule && typeof rule === "object" && !Array.isArray(rule))
+    : [];
+
+  if (typeof config.trajectory.enabled !== "boolean") config.trajectory.enabled = DEFAULTS.trajectory.enabled;
+  if (!Number.isInteger(config.trajectory.batchSize) || config.trajectory.batchSize < 1) {
+    config.trajectory.batchSize = DEFAULTS.trajectory.batchSize;
+  }
+  if (!Number.isFinite(config.trajectory.flushIntervalMs) || config.trajectory.flushIntervalMs < 0) {
+    config.trajectory.flushIntervalMs = DEFAULTS.trajectory.flushIntervalMs;
+  }
+  if (!Number.isInteger(config.trajectory.maxQueue) || config.trajectory.maxQueue < 1) {
+    config.trajectory.maxQueue = DEFAULTS.trajectory.maxQueue;
   }
   for (const key of ["sessionMaxChars", "cooldownTurns"]) {
     const value = config.inject[key];
@@ -251,6 +290,141 @@ function describeError(error) {
 
 const CAPTURE_TOOLS =
   /^mcp__(abacus_memory|abacus_kb|kb-hybrid|gswiki)__(memory_write|memory_batch_import|memory_capture|write|batch_import|capture)$/;
+
+// 发送给 Guard 与轨迹管线的参数先剔除敏感键，绝不把凭据带上网络或写进日志。
+const PLUGIN_SENSITIVE_KEY_RE = /token|secret|password|authorization|cookie|key/i;
+
+function sanitizeToolArgs(value, maxStringChars = 2000, depth = 0, seen = new WeakSet()) {
+  if (value == null) return value ?? {};
+  if (typeof value === "string") return value.slice(0, maxStringChars);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value !== "object") return undefined;
+  if (depth >= 6) return "[truncated-depth]";
+  if (seen.has(value)) return "[circular]";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value
+        .slice(0, 50)
+        .map((item) => sanitizeToolArgs(item, maxStringChars, depth + 1, seen))
+        .filter((item) => item !== undefined);
+    }
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (PLUGIN_SENSITIVE_KEY_RE.test(key)) continue;
+      const cleaned = sanitizeToolArgs(val, maxStringChars, depth + 1, seen);
+      if (cleaned !== undefined) out[key] = cleaned;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function wildcardPatternToRegExp(pattern) {
+  const escaped = String(pattern)
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, "[\\s\\S]*")
+    .replace(/\?/g, "[\\s\\S]");
+  return new RegExp(`^${escaped}$`);
+}
+
+function matchToolPatternLocal(pattern, toolName) {
+  const pat = String(pattern ?? "*");
+  if (!pat.includes("*") && !pat.includes("?")) return pat === toolName;
+  return wildcardPatternToRegExp(pat).test(toolName);
+}
+
+function getPathValue(obj, path) {
+  let cur = obj;
+  for (const seg of String(path).split(".")) {
+    if (!cur || typeof cur !== "object") return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+/** 本地同步硬红线匹配：toolPattern（精确或 glob）+ commandIncludes（AND）+ paramEquals（AND）。 */
+function matchLocalHardRedline(hardRedlines, toolName, args) {
+  if (!Array.isArray(hardRedlines) || hardRedlines.length === 0) return null;
+  for (const rule of hardRedlines) {
+    const pattern = rule.toolPattern ?? "*";
+    if (!matchToolPatternLocal(pattern, toolName)) continue;
+    if (Array.isArray(rule.commandIncludes) && rule.commandIncludes.length > 0) {
+      const command =
+        typeof args?.command === "string"
+          ? args.command
+          : typeof args?.cmd === "string"
+            ? args.cmd
+            : "";
+      const allIncluded = rule.commandIncludes.every(
+        (needle) => typeof needle === "string" && command.includes(needle),
+      );
+      if (!allIncluded) continue;
+    }
+    if (rule.paramEquals && typeof rule.paramEquals === "object" && !Array.isArray(rule.paramEquals)) {
+      const entries = Object.entries(rule.paramEquals);
+      const allEqual = entries.every(([key, expected]) => getPathValue(args, key) === expected);
+      if (!allEqual) continue;
+    }
+    const action = ["deny", "ask", "warn"].includes(rule.action) ? rule.action : "deny";
+    const reason =
+      typeof rule.reason === "string" && rule.reason.trim()
+        ? rule.reason
+        : `Local hard redline matched (${pattern})`;
+    return { action, reason };
+  }
+  return null;
+}
+
+function formatGuardReason(decision) {
+  const base =
+    typeof decision?.reason === "string" && decision.reason.trim()
+      ? decision.reason
+      : "Guard decision";
+  const hint =
+    typeof decision?.fallback_hint === "string" && decision.fallback_hint.trim()
+      ? ` 建议: ${decision.fallback_hint}`
+      : "";
+  return `${base}${hint}`;
+}
+
+function buildGuardNoticeMessage(text) {
+  return {
+    id: randomUUID(),
+    role: "user",
+    content: [{ type: "text", text: String(text ?? "").slice(0, 500) }],
+    source: { kind: "gswiki-memory-guard" },
+  };
+}
+
+/** 调用 HTTP `/api/v1/guard/check`：AbortController + 兜底定时器（unref + finally 清理），超时必触发。 */
+async function sendGuardCheck(config, payload) {
+  const token = readOwnerToken(config);
+  const headers = { "content-type": "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const timeoutMs = Math.max(1, Number(config.guard.timeoutMs) || 60);
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`guard check timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    const response = await fetch(`${config.url.replace(/\/$/, "")}/api/v1/guard/check`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      // 不回读响应正文进错误消息，避免对端回显参数进入日志。
+      throw new Error(`gswiki guard check HTTP ${response.status}`);
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function apply(ctx, rawConfig = {}) {
   const config = mergeConfig(rawConfig);
@@ -602,6 +776,64 @@ function apply(ctx, rawConfig = {}) {
     }
   });
 
+  // ── 1b. Pre-Action Guard（行动前免疫，子代理同样受保护） ──────────────
+  ctx.on("tools/pre-execute", async (exec, next) => {
+    if (!config.guard.enabled) return next();
+    let localHit = null;
+    let decision = null;
+    try {
+      const toolName = String(exec?.name ?? "");
+      const rawArgs = exec?.args ?? exec?.arguments ?? exec?.input ?? exec?.params ?? {};
+      localHit = matchLocalHardRedline(config.guard.hardRedlines, toolName, rawArgs);
+      if (localHit && (localHit.action === "deny" || localHit.action === "ask")) {
+        return { kind: localHit.action, reason: localHit.reason };
+      }
+      const payload = {
+        tool_name: toolName,
+        args: sanitizeToolArgs(rawArgs, 2000) ?? {},
+        session_id: exec?.agent?.session?.header?.id ?? null,
+      };
+      if (
+        exec?.param_sources &&
+        typeof exec.param_sources === "object" &&
+        !Array.isArray(exec.param_sources)
+      ) {
+        payload.param_sources = { ...exec.param_sources };
+      }
+      decision = await sendGuardCheck(config, payload);
+    } catch (error) {
+      // 只记录工具名与错误类型，绝不落敏感参数。
+      log(config, {
+        ev: "guard-error",
+        tool: String(exec?.name ?? "").slice(0, 120),
+        errorName: typeof error?.name === "string" ? error.name : "Error",
+        detail: typeof error?.message === "string" ? error.message.slice(0, 120) : "guard error",
+      });
+      if (config.guard.failOpenOnTimeout !== false) return next();
+      return { kind: "deny", reason: "Guard service unavailable" };
+    }
+
+    // next() 统一放在 try/catch 之外调用，杜绝下游异常被误判为 Guard 故障后重放 next()。
+    const action = decision?.action;
+    if (action === "deny") {
+      return { kind: "deny", reason: formatGuardReason(decision) };
+    }
+    if (action === "ask") {
+      return { kind: "ask", reason: formatGuardReason(decision) };
+    }
+    if (localHit?.action === "warn" || action === "warn") {
+      if (typeof exec?.agent?.inject === "function") {
+        try {
+          const text = decision?.action === "warn" ? formatGuardReason(decision) : localHit.reason;
+          exec.agent.inject(buildGuardNoticeMessage(text));
+        } catch {
+          // 注入告警失败不影响工具放行。
+        }
+      }
+    }
+    return next();
+  });
+
   // ── 2. 失败信号 ────────────────────────────────────────────────────
   const recordFailure = async (agent, error, kind) => {
     try {
@@ -636,10 +868,91 @@ function apply(ctx, rawConfig = {}) {
     return next();
   });
 
+  // ── 2b. 工具后脱敏轨迹队列（为 M5 学习管线供数据） ────────────────────
+  const trajectoryQueue = [];
+  const inflightTrajectory = new Set();
+  let trajectoryDropped = 0;
+  let trajectoryTimer = null;
+
+  const sendTrajectoryBatch = (events) => {
+    const task = (async () => {
+      try {
+        await sendEvent(
+          config,
+          "trajectory.report",
+          { events },
+          { sessionId: events[0]?.session_id ?? undefined, agentId: null },
+          Math.min(config.requestTimeoutMs, 2000),
+        );
+      } catch (error) {
+        log(config, {
+          ev: "trajectory-error",
+          count: events.length,
+          errorName: typeof error?.name === "string" ? error.name : "Error",
+        });
+      }
+    })();
+    inflightTrajectory.add(task);
+    void task.finally(() => inflightTrajectory.delete(task));
+    return task;
+  };
+
+  const flushTrajectories = async ({ drainAll = false } = {}) => {
+    const sent = [];
+    if (drainAll) {
+      const chunkSize = Math.max(1, Math.min(500, config.trajectory.batchSize));
+      while (trajectoryQueue.length > 0) {
+        const batch = trajectoryQueue.splice(0, chunkSize);
+        sent.push(sendTrajectoryBatch(batch));
+      }
+      if (trajectoryDropped > 0 || sent.length > 0) {
+        log(config, { ev: "trajectory-flush", count: sent.length, dropped: trajectoryDropped });
+      }
+      await Promise.allSettled([...inflightTrajectory, ...sent]);
+      return;
+    }
+    while (trajectoryQueue.length >= config.trajectory.batchSize) {
+      const batch = trajectoryQueue.splice(0, config.trajectory.batchSize);
+      sent.push(sendTrajectoryBatch(batch));
+    }
+  };
+
+  const enqueueTrajectory = (item) => {
+    trajectoryQueue.push(item);
+    while (trajectoryQueue.length > config.trajectory.maxQueue) {
+      trajectoryQueue.shift();
+      trajectoryDropped += 1;
+    }
+    if (trajectoryQueue.length >= config.trajectory.batchSize) {
+      void flushTrajectories().catch(() => {});
+    }
+  };
+
+  if (config.trajectory.enabled && config.trajectory.flushIntervalMs > 0) {
+    trajectoryTimer = setInterval(() => {
+      void flushTrajectories().catch(() => {});
+    }, config.trajectory.flushIntervalMs);
+    // unref 保证长跑桥定时器绝不阻塞 Node 进程自然退出；dispose 时再显式 clearInterval。
+    trajectoryTimer.unref?.();
+  }
+
+  ctx.on("dispose", () => {
+    if (trajectoryTimer) {
+      clearInterval(trajectoryTimer);
+      trajectoryTimer = null;
+    }
+    if (config.trajectory.enabled) {
+      void flushTrajectories({ drainAll: true }).catch(() => {});
+    }
+  });
+
   // ── 3. 结算 ────────────────────────────────────────────────────────
   // 观察只有被结算成知识对象才会进入检索。没有这一步，记忆永远停在暂存区。
   const settle = async (agent, reason) => {
     try {
+      if (config.trajectory.enabled && (trajectoryQueue.length > 0 || inflightTrajectory.size > 0)) {
+        await flushTrajectories({ drainAll: true });
+      }
       const result = await sendEvent(
         config,
         "lifecycle.end",
@@ -660,6 +973,7 @@ function apply(ctx, rawConfig = {}) {
   };
 
   ctx.on("tools/post-execute", async (exec, result, next) => {
+    const startedAt = Date.now();
     const downstream = await next();
     try {
       const agentId = exec?.agent?.id ?? "global";
@@ -668,6 +982,23 @@ function apply(ctx, rawConfig = {}) {
       if (CAPTURE_TOOLS.test(exec?.name ?? "")) stat.captured = true;
     } catch {
       // Ignore telemetry failures.
+    }
+    try {
+      if (config.trajectory.enabled) {
+        const rawArgs = exec?.args ?? exec?.arguments ?? exec?.input ?? exec?.params ?? {};
+        enqueueTrajectory({
+          event_id: randomUUID(),
+          tool_name: String(exec?.name ?? "").slice(0, 200),
+          safe_params: sanitizeToolArgs(rawArgs, 512) ?? {},
+          // 未经外部独立核实的成功一律标 external_verified: false，绝不冒充已验证。
+          outcome: downstream?.isError || downstream?.kind === "block" ? "failure" : "success",
+          external_verified: false,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+          session_id: exec?.agent?.session?.header?.id ?? null,
+        });
+      }
+    } catch {
+      // 轨迹采集失败绝不影响工具返回。
     }
     return downstream;
   });
@@ -733,4 +1064,13 @@ function apply(ctx, rawConfig = {}) {
 }
 
 export { apply, inject, name };
-export const __testing = { textOf, mergeConfig, isSubagent, describeError, loadAllowlist, hasStandaloneIdentifier };
+export const __testing = {
+  textOf,
+  mergeConfig,
+  isSubagent,
+  describeError,
+  loadAllowlist,
+  hasStandaloneIdentifier,
+  matchLocalHardRedline,
+  sanitizeToolArgs,
+};

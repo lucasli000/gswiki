@@ -803,14 +803,12 @@ fn derived_id(proposal_id: &str) -> String {
 }
 
 fn parse_kind(value: &str) -> Result<KnowledgeKind> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "concept" => Ok(KnowledgeKind::Concept),
-        "topic" => Ok(KnowledgeKind::Topic),
-        "assertion" => Ok(KnowledgeKind::Assertion),
-        other => Err(EngineError::InvalidData(format!(
-            "unsupported proposal kind {other}; expected concept|topic|assertion"
-        ))),
-    }
+    let normalized = value.trim().to_ascii_lowercase();
+    KnowledgeKind::from_db_str(&normalized).ok_or_else(|| {
+        EngineError::InvalidData(format!(
+            "unsupported proposal kind {normalized}; expected a canonical knowledge kind"
+        ))
+    })
 }
 
 fn required_title(title: Option<String>, kind: &str) -> Result<String> {
@@ -829,7 +827,7 @@ fn existing_name(view: &crate::canonical::CanonicalObjectView) -> Option<String>
         CanonicalPayload::Concept { name, .. } | CanonicalPayload::Topic { name, .. } => {
             Some(name.clone())
         }
-        CanonicalPayload::Assertion(_) => None,
+        _ => None,
     }
 }
 

@@ -122,7 +122,12 @@ impl<'a> WorkshopService<'a> {
                 name,
                 description: proposal.summary.trim().to_owned(),
             },
-            CanonicalPayload::Assertion(_) => {
+            CanonicalPayload::Assertion(_)
+            | CanonicalPayload::Procedure(_)
+            | CanonicalPayload::Policy(_)
+            | CanonicalPayload::Episode(_)
+            | CanonicalPayload::FailurePattern(_)
+            | CanonicalPayload::Inquiry(_) => {
                 return Err(EngineError::InvalidData(
                     "summary proposals require a concept or topic".into(),
                 ))

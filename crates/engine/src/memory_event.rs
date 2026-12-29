@@ -17,6 +17,7 @@ pub enum MemoryScopeType {
     Harness,
     Agent,
     Session,
+    Project,
 }
 
 impl MemoryScopeType {
@@ -26,6 +27,18 @@ impl MemoryScopeType {
             Self::Harness => "harness",
             Self::Agent => "agent",
             Self::Session => "session",
+            Self::Project => "project",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "global" => Some(Self::Global),
+            "harness" => Some(Self::Harness),
+            "agent" => Some(Self::Agent),
+            "session" => Some(Self::Session),
+            "project" => Some(Self::Project),
+            _ => None,
         }
     }
 }
@@ -54,7 +67,10 @@ impl MemoryScope {
                 scope_id,
             });
         }
-        if scope_id.is_empty() || scope_id.chars().count() > 80 {
+        // Project scope_id（如仓库路径）只要求 trim 后非空、保留大小写，不设 80 字符上限。
+        if scope_id.is_empty()
+            || (scope_type != MemoryScopeType::Project && scope_id.chars().count() > 80)
+        {
             return Err(EngineError::InvalidData(
                 "memory scope_id must contain 1..=80 characters".into(),
             ));
@@ -82,6 +98,10 @@ impl MemoryScope {
 
     pub fn session(session_id: &str) -> Result<Self> {
         Self::new(MemoryScopeType::Session, session_id)
+    }
+
+    pub fn project(project_id: &str) -> Result<Self> {
+        Self::new(MemoryScopeType::Project, project_id)
     }
 }
 

@@ -224,7 +224,7 @@ pub(crate) fn agent_native_tools() -> Value {
                     "memory_scope": {
                         "type": "object",
                         "properties": {
-                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                             "scope_id": {"type": "string"}
                         },
                         "required": ["scope_type", "scope_id"]
@@ -291,7 +291,7 @@ pub(crate) fn agent_native_tools() -> Value {
                     "memory_scope": {
                         "type": "object",
                         "properties": {
-                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                             "scope_id": {"type": "string"}
                         },
                         "required": ["scope_type", "scope_id"]
@@ -337,7 +337,7 @@ pub(crate) fn legacy_tools() -> Value {
                     "memory_scope": {
                         "type": "object",
                         "properties": {
-                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                             "scope_id": {"type": "string"}
                         }
                     }
@@ -359,7 +359,7 @@ pub(crate) fn legacy_tools() -> Value {
                     "memory_scope": {
                         "type": "object",
                         "properties": {
-                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                             "scope_id": {"type": "string"}
                         },
                         "required": ["scope_type", "scope_id"]
@@ -525,7 +525,7 @@ pub(crate) fn legacy_tools() -> Value {
                     "memory_scope": {
                         "type": "object",
                         "properties": {
-                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session"]},
+                            "scope_type": {"type": "string", "enum": ["global", "harness", "agent", "session", "project"]},
                             "scope_id": {"type": "string"}
                         }
                     }

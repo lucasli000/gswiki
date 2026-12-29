@@ -9,8 +9,6 @@ serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
 
 [lints]

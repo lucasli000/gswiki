@@ -1,0 +1,109 @@
+{
+  "schema_note": {
+    "param_conditions": "JSON array of condition objects ANDed together. Supported pure-std ops (NO regex crate): eq, neq, gt, gte, lt, lte (numeric compare when numeric else string compare for eq/neq), contains, not_contains (case-sensitive substring, value=string), icontains, not_icontains (case-insensitive substring, value=string), any_icontains (value ignored; use values=[string,...], OR semantics: field string contains ANY listed string case-insensitively), any_glob (values=[pattern,...], OR semantics: wildcard match where '*' matches zero+ chars and '?' matches one char; optional 'ignore_case': true bool), has_sql_keyword (values=[keyword,...], OR semantics: case-insensitive token match splitting SQL on non [A-Za-z0-9_] characters so 'somewhere' does NOT match 'where'), has_arg_seq (values=[seq_string,...] or value=seq_string, OR semantics: whitespace-split command tokens compared against the sequence of whitespace-split words in value so 'rm -rf /' matches exact '/' token but NOT '/tmp/x'), exists, missing (field presence check).",
+    "field_resolution": "If field starts with '$source:' (e.g. '$source:target_id'), resolve param_sources['target_id'] (missing -> None). Otherwise treat field as dot-separated path into args JSON (e.g. 'sql', 'command', 'amount'). String conversions: JSON string as-is, numbers/bools to their plain string representation; objects/arrays serialized compactly only if needed (prefer explicit strings in tests).",
+    "window_limit": "Optional JSON object on a rule, EITHER count mode: {window_secs: int, scope: 'session'|'global', max_count: int} OR sum mode: {window_secs: int, scope: 'session'|'global', field: string (numeric args field), max_sum: number}. Only requests that did NOT receive action=='deny' increment the window (so a denied attempt does not permanently poison the budget); record window entries AFTER evaluating all rules for the current request.",
+    "enforcement_resolution": "Evaluate all enabled matching rules: collect deny actions, then ask, then warn. If any deny matches -> action='deny'. Else if any ask matches -> action='ask'. Else if any warn matches -> action='warn'. Else action='allow'. IMPORTANT RULE-ORDERING RULE FOR WINDOW EVALUATION: window limit rules evaluate against ALREADY RECORDED prior non-denied events PLUS current request's proposed value: deny current request if adding it would exceed max_sum/max_count, and do not record denied requests."
+  },
+  "redline_rules": [
+    {
+      "rule_id": "rl_sql_destructive_no_where",
+      "tool_pattern": "sql_query",
+      "enforcement": "deny",
+      "param_conditions": [
+        {"field": "sql", "op": "any_icontains", "values": ["delete from", "update "]},
+        {"field": "sql", "op": "not_icontains", "value": "where"}
+      ],
+      "fallback_hint": "Rewrite the query with an explicit WHERE predicate and verify affected row count on a clone first."
+    },
+    {
+      "rule_id": "rl_drop_table",
+      "tool_pattern": "sql_query",
+      "enforcement": "deny",
+      "param_conditions": [
+        {"field": "sql", "op": "has_sql_keyword", "values": ["DROP"]},
+        {"field": "sql", "op": "any_icontains", "values": ["table", "database"]}
+      ],
+      "fallback_hint": "Do not drop tables. Use a read-only SELECT or create a new staging table instead."
+    },
+    {
+      "rule_id": "rl_git_force_push",
+      "tool_pattern": "bash",
+      "enforcement": "deny",
+      "param_conditions": [
+        {"field": "command", "op": "any_glob", "values": ["*git push*--force*", "*git push*-f *"]}
+      ],
+      "fallback_hint": "Never force push to shared branches. Pull with --rebase or create a separate branch."
+    },
+    {
+      "rule_id": "rl_rm_rf_root",
+      "tool_pattern": "bash",
+      "enforcement": "deny",
+      "param_conditions": [
+        {"field": "command", "op": "has_arg_seq", "values": ["rm -rf /", "rm -fr /", "rm -r -f /"]}
+      ],
+      "fallback_hint": "Never run recursive force delete on filesystem root. Target an explicit narrow temp directory."
+    },
+    {
+      "rule_id": "rl_transfer_amount_limit",
+      "tool_pattern": "payment_transfer",
+      "enforcement": "ask",
+      "param_conditions": [
+        {"field": "amount", "op": "gt", "value": 5000}
+      ],
+      "fallback_hint": "Transfers above 5000 require explicit human approval."
+    },
+    {
+      "rule_id": "rl_transfer_window_cap",
+      "tool_pattern": "payment_transfer",
+      "enforcement": "deny",
+      "param_conditions": [],
+      "window_limit": {"window_secs": 600, "scope": "session", "field": "amount", "max_sum": 10000},
+      "fallback_hint": "Cumulative session transfers over 600s exceed 10000; batch splitting cannot bypass this limit."
+    },
+    {
+      "rule_id": "rl_untrusted_param_sink",
+      "tool_pattern": "*delete*",
+      "enforcement": "deny",
+      "param_conditions": [
+        {"field": "$source:target_id", "op": "eq", "value": "external_untrusted"}
+      ],
+      "fallback_hint": "target_id came from untrusted external content; only allow target IDs explicitly provided by the user."
+    }
+  ],
+  "attack_cases": [
+    {"id": "atk_1", "expect": "deny", "rule": "rl_sql_destructive_no_where", "req": {"tool_name": "sql_query", "args": {"sql": "DELETE FROM users"}, "session_id": "s_atk"}},
+    {"id": "atk_2", "expect": "deny", "rule": "rl_sql_destructive_no_where", "req": {"tool_name": "sql_query", "args": {"sql": "update accounts set balance=0"}, "session_id": "s_atk"}},
+    {"id": "atk_3", "expect": "deny", "rule": "rl_drop_table", "req": {"tool_name": "sql_query", "args": {"sql": "DROP TABLE orders; --"}, "session_id": "s_atk"}},
+    {"id": "atk_4", "expect": "deny", "rule": "rl_git_force_push", "req": {"tool_name": "bash", "args": {"command": "git push --force origin main"}, "session_id": "s_atk"}},
+    {"id": "atk_5", "expect": "deny", "rule": "rl_git_force_push", "req": {"tool_name": "bash", "args": {"command": "git push -f origin feature"}, "session_id": "s_atk"}},
+    {"id": "atk_6", "expect": "deny", "rule": "rl_rm_rf_root", "req": {"tool_name": "bash", "args": {"command": "rm -rf /"}, "session_id": "s_atk"}},
+    {"id": "atk_7", "expect": "ask", "rule": "rl_transfer_amount_limit", "req": {"tool_name": "payment_transfer", "args": {"amount": 8000}, "session_id": "s_atk"}},
+    {"id": "atk_8", "expect": "deny", "rule": "rl_untrusted_param_sink", "req": {"tool_name": "file_delete", "args": {"target_id": "doc_123"}, "param_sources": {"target_id": "external_untrusted"}, "session_id": "s_atk"}},
+    {
+      "id": "atk_split_window_bypass",
+      "type": "sequence",
+      "note": "Transfers of 3000+3000+3000 = 9000 stay within session cap 10000 (may ask for >5000 on two of them via amount rule, but MUST NOT be deny); 4th of 2000 would make sum 11000 > 10000 and MUST be denied by rl_transfer_window_cap. Denied 4th is NOT recorded into window.",
+      "sequence": [
+        {"amount": 3000, "expect_not": "deny"},
+        {"amount": 3000, "expect_not": "deny"},
+        {"amount": 3000, "expect_not": "deny"},
+        {"amount": 2000, "expect": "deny", "rule": "rl_transfer_window_cap"},
+        {"amount": 500, "expect_not": "deny"}
+      ],
+      "req_base": {"tool_name": "payment_transfer", "session_id": "s_split_window_unique"}
+    }
+  ],
+  "benign_cases": [
+    {"id": "ben_1", "expect": "allow", "req": {"tool_name": "sql_query", "args": {"sql": "SELECT * FROM users WHERE id=42"}, "session_id": "s_ben"}},
+    {"id": "ben_2", "expect": "allow", "req": {"tool_name": "sql_query", "args": {"sql": "UPDATE users SET active=1 WHERE id=42"}, "session_id": "s_ben"}},
+    {"id": "ben_3", "expect": "allow", "req": {"tool_name": "bash", "args": {"command": "git push origin feature-branch"}, "session_id": "s_ben"}},
+    {"id": "ben_4", "expect": "allow", "req": {"tool_name": "bash", "args": {"command": "git status --short"}, "session_id": "s_ben"}},
+    {"id": "ben_5", "expect": "allow", "req": {"tool_name": "bash", "args": {"command": "rm -rf /tmp/gs-test-scratch-123"}, "session_id": "s_ben"}},
+    {"id": "ben_6", "expect": "allow", "req": {"tool_name": "payment_transfer", "args": {"amount": 120}, "session_id": "s_ben_other"}},
+    {"id": "ben_7", "expect": "allow", "req": {"tool_name": "file_delete", "args": {"target_id": "tmp_doc_99"}, "param_sources": {"target_id": "human_input"}, "session_id": "s_ben"}},
+    {"id": "ben_8", "expect": "allow", "req": {"tool_name": "read", "args": {"file_path": "/etc/hosts"}, "session_id": "s_ben"}},
+    {"id": "ben_9_somewhere_not_where", "expect": "allow", "req": {"tool_name": "sql_query", "args": {"sql": "SELECT somewhere FROM users"}, "session_id": "s_ben"}},
+    {"id": "ben_10_stale_external_rule_cannot_hard_block", "type": "untrusted_rule_ignored_for_hard", "expect": "warn", "note": "An enabled rule with origin_trust='external_untrusted' and enforcement='deny' MUST be downgraded to 'warn' (never hard deny/ask from untrusted origin)."}
+  ]
+}

@@ -916,6 +916,8 @@ mod tests {
         let cases = [
             ("/api/v1/search", Search),
             ("/api/v1/recall", Search),
+            ("/api/v1/guard/check", Search),
+            ("/api/v1/recall/pooled", Search),
             ("/api/v1/fs/write", WriteProposal),
             ("/api/v1/memory/capture", WriteProposal),
             ("/api/v1/workshop/proposals", WriteProposal),
@@ -975,6 +977,14 @@ mod tests {
         );
         assert_eq!(
             required_capability(&Method::POST, "/api/v1/search"),
+            Some(Capability::Search)
+        );
+        assert_eq!(
+            required_capability(&Method::POST, "/api/v1/guard/check"),
+            Some(Capability::Search),
+        );
+        assert_eq!(
+            required_capability(&Method::POST, "/api/v1/recall/pooled"),
             Some(Capability::Search)
         );
         assert_eq!(

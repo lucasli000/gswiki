@@ -1403,7 +1403,7 @@ fn v33_upgrade_installs_binding_and_epoch_then_reopens() {
             .connection()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         assert_eq!(rank_state_epoch(&store).expect("epoch"), 0);
         let bindings: i64 = store
             .connection()

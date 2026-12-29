@@ -34,6 +34,18 @@ pub const MUTATION_RULES: &[RouteRule] = &[
         expensive: false,
     },
     RouteRule {
+        // Pre-action Guard is a pure read check over guard_rules; never write, never Admin-only.
+        pattern: "/api/v1/guard/check",
+        capability: Capability::Search,
+        expensive: false,
+    },
+    RouteRule {
+        // Pooled associative recall runs on the read pool; Search capability, non-expensive.
+        pattern: "/api/v1/recall/pooled",
+        capability: Capability::Search,
+        expensive: false,
+    },
+    RouteRule {
         pattern: "/api/v1/search/*/exposed",
         capability: Capability::WriteProposal,
         expensive: false,
@@ -314,6 +326,11 @@ mod tests {
             Some(Capability::WriteProposal)
         );
         assert!(mutation_rule("/api/v1/memory/consolidate").is_some_and(|rule| rule.expensive));
+        assert_eq!(
+            mutation_rule("/api/v1/guard/check").map(|rule| rule.capability),
+            Some(Capability::Search),
+            "/api/v1/guard/check must be classified as Search"
+        );
         for path in ["/api/v1/memory/context", "/api/v1/memory/inject"] {
             assert_eq!(
                 mutation_rule(path).map(|rule| rule.capability),

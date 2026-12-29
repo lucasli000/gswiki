@@ -47,12 +47,14 @@ mod capture;
 mod documents;
 mod evals;
 mod fsapi;
+mod guard_api;
 mod import;
 mod jobs;
 mod memory;
 mod metrics;
 mod openapi;
 mod recall_api;
+mod recall_pooled_api;
 mod relations;
 mod session;
 mod skills;
@@ -840,6 +842,11 @@ impl HttpService {
             .route("/api/v1/memory/inject", post(memory_inject_post))
             .route("/api/v1/msp", post(msp_event))
             .route("/api/v1/msp/protocol", get(msp_protocol))
+            .route("/api/v1/guard/check", post(guard_api::guard_check_post))
+            .route(
+                "/api/v1/recall/pooled",
+                post(recall_pooled_api::recall_pooled_post),
+            )
             .route("/api/v1/memory/context", post(memory_context_post))
             .route("/api/v1/agent/context", post(agent_context_post))
             .route("/api/v1/agent/learn", post(agent_learn_post))
