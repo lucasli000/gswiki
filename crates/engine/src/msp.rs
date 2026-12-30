@@ -553,20 +553,55 @@ pub fn handle_context_compute_with_embedder(
         });
     let memory_scope = parse_memory_scope_value(envelope.payload.get("memory_scope"))?;
 
-    let (injected, audit) = crate::memory_inject::inject_compute_with_embedder(
-        store,
-        crate::memory_inject::InjectRequest {
-            prompt,
-            max_chars,
-            memory_limit,
-            due_limit,
-            allowlist,
-            exclude,
-            memory_scope,
-            session_id: envelope.session_id.clone(),
-        },
-        embedder,
-    )?;
+    let scene_mode = envelope
+        .payload
+        .get("scene_recall")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (injected, audit, scene_diag) = if scene_mode {
+        let out = crate::scene_recall::compute_scene_recall(
+            store,
+            embedder,
+            crate::scene_recall::SceneRecallOptions {
+                prompt: prompt.clone(),
+                max_chars: max_chars.unwrap_or(crate::memory_inject::DEFAULT_MAX_CHARS),
+                memory_limit: memory_limit.unwrap_or(crate::memory_inject::DEFAULT_MEMORY_LIMIT),
+                due_limit: due_limit.unwrap_or(crate::memory_inject::DEFAULT_DUE_LIMIT),
+                allowlist,
+                exclude,
+                memory_scope,
+                session_id: envelope.session_id.clone(),
+                include_stale: false,
+            },
+        )?;
+        let diag = serde_json::json!({
+            "route": out.route,
+            "calibrated": out.calibrated,
+            "scene": out.scene.as_str(),
+            "top_score": out.top_score,
+            "candidate_count": out.candidate_count,
+            "mode": out.mode,
+            "reason": out.decision_reason,
+        });
+        (out.result, None, Some(diag))
+    } else {
+        let (injected, audit) = crate::memory_inject::inject_compute_with_embedder(
+            store,
+            crate::memory_inject::InjectRequest {
+                prompt,
+                max_chars,
+                memory_limit,
+                due_limit,
+                allowlist,
+                exclude,
+                memory_scope,
+                session_id: envelope.session_id.clone(),
+            },
+            embedder,
+        )?;
+        (injected, audit, None)
+    };
 
     let mut result = EventResult::new(EventKind::ContextRequest);
     if !envelope.event.trim().is_empty() {
@@ -583,6 +618,9 @@ pub fn handle_context_compute_with_embedder(
     result.injection = injected.injection;
     result.hits = injected.hits;
     result.due = injected.due;
+    if let Some(diag) = scene_diag {
+        result.data = Some(serde_json::json!({ "scene_recall": diag }));
+    }
     Ok((result, audit))
 }
 
@@ -1320,6 +1358,133 @@ mod tests {
             !returned.iter().any(|id| id == &blocked),
             "an object outside the allowlist must not leak into the injection: {returned:?}"
         );
+    }
+
+    #[test]
+    fn scene_recall_allowlist_is_not_truncated_by_global_top_twelve() {
+        // Regression: legacy memory_inject fetched global top 12 then filtered allowlist,
+        // so 30 generic matching cards could crowd out the sole allowlisted rule.
+        let (_d, mut store) = store();
+        use crate::{CanonicalEngine, CommandControl};
+        use gswiki_domain::{
+            AssertionForm, AssertionPayload, CanonicalPayload, KnowledgeId, ValidInterval,
+        };
+
+        for i in 0..30 {
+            let id = format!("kno_scene_noise_{i}");
+            CanonicalEngine::new(&mut store)
+                .publish(
+                    KnowledgeId::from_value(id.clone()).unwrap(),
+                    CanonicalPayload::Assertion(AssertionPayload {
+                        form: AssertionForm::Claim,
+                        claim_text: Some(format!("修改 文件 规则 配置 注意 第 {i} 条通用模板说明")),
+                        relation: None,
+                        valid: ValidInterval::unknown(),
+                    }),
+                    None,
+                    CommandControl::new("test", "publish", &id),
+                )
+                .unwrap();
+        }
+        let target = "kno_scene_target_rule".to_string();
+        CanonicalEngine::new(&mut store)
+            .publish(
+                KnowledgeId::from_value(target.clone()).unwrap(),
+                CanonicalPayload::Assertion(AssertionPayload {
+                    form: AssertionForm::Claim,
+                    claim_text: Some(
+                        "【规则】修改 skill 或配置脚本文件前必须先 read 再 edit/write，禁止凭记忆覆盖"
+                            .into(),
+                    ),
+                    relation: None,
+                    valid: ValidInterval::unknown(),
+                }),
+                None,
+                CommandControl::new("test", "publish", &target),
+            )
+            .unwrap();
+
+        let envelope =
+            Envelope::new("dsh", EventKind::ContextRequest).with_payload(serde_json::json!({
+                "prompt": "修改 skill 脚本文件前要注意 read edit 规则",
+                "allowlist": [target.clone()],
+                "due_limit": 0,
+                "scene_recall": true,
+            }));
+        let result = handle(&mut store, &envelope).unwrap();
+        let returned: Vec<String> = result.hits.iter().map(|h| h.knowledge_id.clone()).collect();
+        assert!(
+            returned.contains(&target),
+            "allowlisted scene rule must survive candidate loading (not truncated globally): {returned:?} route={:?}",
+            result.data
+        );
+        assert!(result.should_inject && !result.injection.is_empty());
+        assert!(result.data.is_some(), "scene diagnostics present");
+    }
+
+    #[test]
+    fn scene_recall_abstains_on_cross_scene_ui_rule_for_order_execution() {
+        let (_d, mut store) = store();
+        use crate::{CanonicalEngine, CommandControl};
+        use gswiki_domain::{
+            AssertionForm, AssertionPayload, CanonicalPayload, KnowledgeId, ValidInterval,
+        };
+        let ui_id = "kno_scene_ui_condition_tree".to_string();
+        CanonicalEngine::new(&mut store)
+            .publish(
+                KnowledgeId::from_value(ui_id.clone()).unwrap(),
+                CanonicalPayload::Assertion(AssertionPayload {
+                    form: AssertionForm::Claim,
+                    claim_text: Some(
+                        "【用户纠正】场景：按需求单截图构造风控规则条件树。误区：第一层挂 OR 容器节点，应先展开条件容器"
+                            .into(),
+                    ),
+                    relation: None,
+                    valid: ValidInterval::unknown(),
+                }),
+                None,
+                CommandControl::new("test", "publish", &ui_id),
+            )
+            .unwrap();
+
+        let envelope =
+            Envelope::new("dsh", EventKind::ContextRequest).with_payload(serde_json::json!({
+                "prompt": "准备给港股账户下风控订单，提交前核对哪些风险和规则",
+                "allowlist": [ui_id],
+                "due_limit": 0,
+                "scene_recall": true,
+            }));
+        let result = handle(&mut store, &envelope).unwrap();
+        assert!(
+            !result.should_inject && result.injection.is_empty() && result.rendered_ids.is_empty(),
+            "cross-scene condition-tree UI rule must not auto-inject into order execution: {result:?}"
+        );
+    }
+
+    #[test]
+    fn context_request_scene_recall_false_keeps_legacy_engine() {
+        let (_d, mut store) = store();
+        // Omitted scene_recall also keeps legacy behavior (MSP backward compatibility).
+        let omitted = Envelope::new("dsh", EventKind::ContextRequest)
+            .with_payload(serde_json::json!({ "prompt": "处理订单异常" }));
+        let omitted_result = handle(&mut store, &omitted).unwrap();
+        assert!(
+            omitted_result.data.is_none(),
+            "omitted scene_recall keeps legacy default"
+        );
+
+        let envelope =
+            Envelope::new("dsh", EventKind::ContextRequest).with_payload(serde_json::json!({
+                "prompt": "处理订单异常",
+                "scene_recall": false,
+            }));
+        let result = handle(&mut store, &envelope).unwrap();
+        assert_eq!(result.event, "context.request");
+        assert!(
+            result.data.is_none(),
+            "legacy path emits no scene_recall diagnostic"
+        );
+        assert!(!result.should_inject || !result.injection.is_empty());
     }
 
     #[test]

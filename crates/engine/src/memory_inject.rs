@@ -414,7 +414,7 @@ fn inject_compute_with_embedder_at(
     Ok((result, Some(search_audit)))
 }
 
-fn prompt_is_informative(prompt: &str, prompt_len: usize) -> bool {
+pub(crate) fn prompt_is_informative(prompt: &str, prompt_len: usize) -> bool {
     prompt_len > SHORT_PROMPT_CHARS || has_informative_anchor(prompt)
 }
 
@@ -780,7 +780,7 @@ pub(crate) fn due_for_hits_scoped(
     due_for_hits_with_scope(store, hit_ids, limit, Some(scope), chrono::Utc::now())
 }
 
-fn due_for_hits_with_scope(
+pub(crate) fn due_for_hits_with_scope(
     store: &Store,
     hit_ids: &HashSet<String>,
     limit: usize,
@@ -859,7 +859,7 @@ fn due_for_hits_with_scope(
 
 // ── 格式化（按行截断）─────────────────────────────────────────────────
 
-fn format_injection(
+pub(crate) fn format_injection(
     hits: &[InjectHit],
     due: &[DueItem],
     max_chars: usize,

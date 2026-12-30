@@ -972,3 +972,61 @@ test("failed active exposure is retried before the next injection and dequeued o
     },
   );
 });
+
+test("sceneRecall true opts into scene_recall and appends injections without operation_id", async () => {
+  await withBridge(
+    {
+      mode: "active",
+      config: { inject: { sceneRecall: true } },
+      respond: () => ({
+        should_inject: true,
+        injection: "[GS Wiki 记忆] 场景规则",
+        hits: [{ knowledge_id: "kno_scene_hit", summary: "场景规则" }],
+        due: [],
+        rendered_ids: ["kno_scene_hit"],
+        data: { scene_recall: { route: "proceed_fast", scene: "coding_edit" } },
+      }),
+    },
+    async ({ calls, runTurn, readLogs }) => {
+      const result = await runTurn(1);
+      const ctxReq = calls.find((c) => c.body.event === "context.request");
+      assert.ok(ctxReq, "context.request sent");
+      assert.equal(ctxReq.body.payload.scene_recall, true, "bridge opts in with scene_recall=true");
+      assert.equal(result.messages.length, 2, "scene injection text appended even without operation_id");
+      const lastText = result.messages[result.messages.length - 1].content?.[0]?.text ?? "";
+      assert.ok(lastText.includes("场景规则"));
+      assert.equal(
+        calls.filter((c) => c.body.event === "memory.access").length,
+        0,
+        "no fake exposure event emitted when operation_id is null",
+      );
+      const loaded = readLogs().find((l) => l.ev === "loaded");
+      assert.equal(loaded.sceneRecall, true, "loaded log records sceneRecall=true");
+    },
+  );
+});
+
+test("sceneRecall true abstains without appending messages when server declines injection", async () => {
+  await withBridge(
+    {
+      mode: "active",
+      config: { inject: { sceneRecall: true } },
+      respond: () => ({
+        should_inject: false,
+        injection: "",
+        hits: [{ knowledge_id: "kno_ptr" }],
+        due: [],
+        rendered_ids: [],
+        data: { scene_recall: { route: "abstain_to_slow", scene: "trading_exec" } },
+      }),
+    },
+    async ({ runTurn, readLogs }) => {
+      const result = await runTurn(1);
+      assert.equal(result.messages.length, 1, "messages untouched on scene abstention");
+      const miss = readLogs().find((l) => l.ev === "inject-miss");
+      assert.ok(miss, "inject-miss logged");
+      assert.equal(miss.scene, "trading_exec");
+      assert.equal(miss.route, "abstain_to_slow");
+    },
+  );
+});

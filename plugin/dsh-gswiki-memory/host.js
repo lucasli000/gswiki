@@ -49,6 +49,9 @@ const DEFAULTS = {
     allowlistFile: null,
     allowlist: null,
     memoryScope: null,
+    // true = 请求服务端四池场景校准召回（context.request scene_recall=true）；
+    // false = 即时退回 legacy SearchService 注入路径（配置热切换即可回退，无需回滚二进制）。
+    sceneRecall: false,
   },
   review: {
     enabled: true,
@@ -113,6 +116,9 @@ function mergeConfig(raw = {}) {
   }
   if (!Number.isInteger(config.trajectory.maxQueue) || config.trajectory.maxQueue < 1) {
     config.trajectory.maxQueue = DEFAULTS.trajectory.maxQueue;
+  }
+  if (typeof config.inject.sceneRecall !== "boolean") {
+    config.inject.sceneRecall = DEFAULTS.inject.sceneRecall;
   }
   for (const key of ["sessionMaxChars", "cooldownTurns"]) {
     const value = config.inject[key];
@@ -627,7 +633,13 @@ function apply(ctx, rawConfig = {}) {
   const config = mergeConfig(rawConfig);
   if (!config.enabled || config.mode === "off") return;
 
-  log(config, { ev: "loaded", mode: config.mode, url: config.url, guardTimeoutMs: config.guard.timeoutMs });
+  log(config, {
+    ev: "loaded",
+    mode: config.mode,
+    url: config.url,
+    guardTimeoutMs: config.guard.timeoutMs,
+    sceneRecall: config.inject.sceneRecall,
+  });
 
   const allowlist = loadAllowlist(config);
   log(config, {
@@ -823,6 +835,7 @@ function apply(ctx, rawConfig = {}) {
           memory_limit: config.inject.memoryLimit,
           due_limit: config.review.enabled ? config.review.maxDue : 0,
           // undefined 字段被 JSON.stringify 丢弃，服务端按 None 处理即全语料。
+          scene_recall: config.inject.sceneRecall === true,
           allowlist: corpus ? undefined : [...allowlist.ids],
           exclude: excludeCount > 0 ? [...recent] : undefined,
           memory_scope: config.inject.memoryScope ?? undefined,
@@ -838,6 +851,8 @@ function apply(ctx, rawConfig = {}) {
           mode: config.mode,
           queryChars: query.length,
           candidates: result?.hits?.length ?? 0,
+          scene: result?.data?.scene_recall?.scene ?? undefined,
+          route: result?.data?.scene_recall?.route ?? undefined,
           excludeCount,
           sessionChars: injectionState.sessionChars,
           remaining,
@@ -901,6 +916,8 @@ function apply(ctx, rawConfig = {}) {
         ev: config.mode === "active" ? "inject" : "shadow",
         key: agentId,
         turn,
+        scene: result?.data?.scene_recall?.scene ?? undefined,
+        route: result?.data?.scene_recall?.route ?? undefined,
         queryChars: query.length,
         hits: Array.isArray(result.hits) ? result.hits.length : 0,
         due: Array.isArray(result.due) ? result.due.length : 0,

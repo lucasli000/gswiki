@@ -61,6 +61,7 @@ pub mod relation;
 pub mod render_feedback;
 pub mod retrieval;
 pub mod sandbox;
+pub mod scene_recall;
 pub mod search;
 pub mod session;
 pub mod signal;
